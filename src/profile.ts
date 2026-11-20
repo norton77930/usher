@@ -19,6 +19,11 @@ export interface Profile {
   systemPrompt: string;
   /** The modes returned by `session/new`; `currentModeId` is the mode a new session starts in. */
   modes: SessionModeState;
+  /**
+   * Modes in which tool calls run without asking. In every other mode, including any mode
+   * id not listed here, each tool call asks the client for permission before it runs.
+   */
+  autoApproveModes: readonly string[];
   // Reserved for later allowlists and signing (spec user story 48). Built-in profiles
   // leave them unset; P0 has no loader for third-party profiles.
   /** Where the profile came from (for example a URL or package name). */
@@ -42,6 +47,8 @@ export const browserProfile: Profile = {
   builtinTools: [],
   toolSources: ["acp-mcp-servers"],
   systemPrompt: BROWSER_SYSTEM_PROMPT,
+  // The ids Hallpass 0.26.3 maps its panel's strict / agent-review modes to for claude-code
+  // (packages/agent-host/src/broker/agents.ts:140-216).
   modes: {
     currentModeId: "default",
     availableModes: [
@@ -49,4 +56,5 @@ export const browserProfile: Profile = {
       { id: "auto", name: "Auto", description: "Run tool calls without asking." },
     ],
   },
+  autoApproveModes: ["auto"],
 };

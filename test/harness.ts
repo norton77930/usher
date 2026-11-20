@@ -106,6 +106,30 @@ for (const name of Object.keys(process.env)) {
   if (/(API_KEY|AUTH_TOKEN|_TOKEN|SECRET|^AWS_|^GOOGLE_|^AZURE_)/i.test(name)) delete process.env[name];
 }
 
+/**
+ * How the test client answers one `session/request_permission`.
+ * - `allow` / `reject`: selects the offered option of kind `allow_once` / `reject_once`, picked
+ *   by kind as Hallpass does (`cancelled` if no option of that kind is offered).
+ * - `cancelled`: outcome `cancelled`.
+ * - `{ optionId }`: selects this option id, offered or not.
+ * - `{ error }`: answers with this JSON-RPC error.
+ * - `{ result }`: answers with this raw value as the result (a malformed answer).
+ * - `{ close: true }`: closes the connection instead of answering.
+ * - `{ delayMs, answer }`: gives `answer` after `delayMs`.
+ * - a function: called with the request; gives the answer it returns (it may first act, for
+ *   example send `session/set_mode`).
+ */
+export type PermissionAnswer =
+  | "allow"
+  | "reject"
+  | "cancelled"
+  | { optionId: string }
+  | { error: { code: number; message: string } }
+  | { result: unknown }
+  | { close: true }
+  | { delayMs: number; answer: PermissionAnswer }
+  | ((request: acp.RequestPermissionRequest) => PermissionAnswer | Promise<PermissionAnswer>);
+
 export interface HarnessOptions {
   /**
    * "default": providers `faux` (faux-1, faux-2) and `faux-b` (b-1) are usable and new sessions
@@ -116,7 +140,10 @@ export interface HarnessOptions {
   profile?: Profile;
   /** MCP timeouts passed to the adapter (defaults: the production values). */
   mcp?: AdapterOptions["mcp"];
-  /** Register more client-side handlers (for example `session/request_permission`). */
+  /**
+   * Register more client-side handlers (for example `fs/*`). `session/request_permission` is
+   * already handled: script it with `answerPermissions`.
+   */
   configureClient?: (app: acp.ClientApp) => acp.ClientApp;
 }
 
@@ -135,6 +162,19 @@ export interface Harness {
   agentOutput(): string;
   /** Every `session/update` notification received, in order. */
   updates: acp.SessionNotification[];
+  /** Every `session/request_permission` request received, in order, recorded on arrival. */
+  permissionRequests: acp.RequestPermissionRequest[];
+  /**
+   * Queue the answers to the next permission requests, one per request in order. With the
+   * queue empty a request is answered `allow`.
+   */
+  answerPermissions(...answers: PermissionAnswer[]): void;
+  /**
+   * What the client received, in order: `<kind>` for a `session/update`
+   * (`tool_call:<toolCallId>:<status>` / `tool_call_update:<toolCallId>:<status>` for tool
+   * calls) and `permission:<toolCallId>` for a permission request, recorded on arrival.
+   */
+  events: string[];
   /** The session working directory passed to `session/new` by `newSession()`. */
   cwd: string;
   /** `initialize` with Hallpass's client capabilities. */
@@ -205,11 +245,45 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   });
 
   const updates: acp.SessionNotification[] = [];
-  let app = acp.client({ name: "usher-test-client" }).onNotification("session/update", ({ params }) => {
-    updates.push(params);
-  });
+  const events: string[] = [];
+  const permissionRequests: acp.RequestPermissionRequest[] = [];
+  const permissionAnswers: PermissionAnswer[] = [];
+  let app = acp
+    .client({ name: "usher-test-client" })
+    .onNotification("session/update", ({ params }) => {
+      updates.push(params);
+      const u = params.update;
+      events.push(
+        u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update"
+          ? `${u.sessionUpdate}:${u.toolCallId}:${u.status ?? ""}`
+          : u.sessionUpdate,
+      );
+    })
+    .onRequest("session/request_permission", async ({ params }) => {
+      permissionRequests.push(params);
+      events.push(`permission:${params.toolCall.toolCallId}`);
+      return answerPermission(params, permissionAnswers.shift() ?? "allow");
+    });
   if (options.configureClient) app = options.configureClient(app);
   const clientConnection = app.connect(clientStream);
+
+  async function answerPermission(request: acp.RequestPermissionRequest, answer: PermissionAnswer): Promise<any> {
+    if (typeof answer === "function") return answerPermission(request, await answer(request));
+    if (answer === "cancelled") return { outcome: { outcome: "cancelled" } };
+    if (answer === "allow" || answer === "reject") {
+      const option = request.options.find((o) => o.kind === (answer === "allow" ? "allow_once" : "reject_once"));
+      return option ? { outcome: { outcome: "selected", optionId: option.optionId } } : { outcome: { outcome: "cancelled" } };
+    }
+    if ("optionId" in answer) return { outcome: { outcome: "selected", optionId: answer.optionId } };
+    if ("error" in answer) throw new acp.RequestError(answer.error.code, answer.error.message);
+    if ("result" in answer) return answer.result;
+    if ("close" in answer) {
+      clientConnection.close();
+      return new Promise(() => undefined);
+    }
+    await new Promise((resolve) => setTimeout(resolve, answer.delayMs));
+    return answerPermission(request, answer.answer);
+  }
   const agent = clientConnection.agent;
 
   let initialized = false;
@@ -221,6 +295,11 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     modelRuntime,
     agentOutput: () => outputChunks.join(""),
     updates,
+    permissionRequests,
+    answerPermissions: (...answers) => {
+      permissionAnswers.push(...answers);
+    },
+    events,
     cwd,
     async initialize() {
       initialized = true;
