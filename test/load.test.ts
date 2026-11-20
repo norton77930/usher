@@ -146,6 +146,11 @@ test("the MCP servers passed to session/load are connected, their tools offered,
   assert.deepEqual(offered, FAKE_MCP_TOOLS.map((tool) => `mcp__hallpass__${tool}`).sort());
   assert.deepEqual(after.calls(), [{ tool: "click", arguments: { selector: "#go" } }]);
   assert.deepEqual(before.calls(), []);
+  // A loaded session starts in mode default, which asks before every tool call.
+  assert.deepEqual(
+    second.permissionRequests.map((r) => r.toolCall.toolCallId),
+    ["call_c"],
+  );
 });
 
 test("loading an unknown or malformed session id fails with -32002 Session not found", async () => {
