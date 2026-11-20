@@ -52,6 +52,8 @@ interface UsherSession {
   updates: UpdateSink;
   /** The model offer the client last saw: sent in a response or in `config_option_update`. */
   offer: ModelOffer;
+  /** The running `session/prompt` turn. `session/cancel` aborts it; unset between turns. */
+  turn?: AbortController;
 }
 
 /** Pi 1.5.2's built-in tools. The ones a profile does not keep are removed from the registry. */
@@ -253,6 +255,31 @@ function promptText(prompt: acp.ContentBlock[]): string {
     .join("\n");
 }
 
+/**
+ * `promise`'s value, or `undefined` as soon as `signal` aborts. The promise is left to settle on
+ * its own; once aborted, its value or error is ignored.
+ */
+function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.resolve(undefined);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** A JSON-RPC internal error whose human-readable reason is also in `data.message`. */
 function internalError(message: string): acp.RequestError {
   return new acp.RequestError(-32603, message, { message });
@@ -349,65 +376,112 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     })
     .onRequest("session/prompt", async ({ params, client }) => {
       const session = getSession(params.sessionId);
-      await announceModelChanges(session, client);
-      const problem = await credentialProblem(options.modelRuntime, session.pi.model);
-      if (problem) throw internalError(problem);
-      // Updates go out in event order, and all of them before the prompt response.
-      let sent: Promise<void> = Promise.resolve();
-      const send = (update: acp.SessionUpdate) => {
-        sent = sent.then(() => client.notify("session/update", { sessionId: session.id, update }));
-      };
-      session.updates.send = send;
-      // Each tool call as its `tool_call` update announced it; its permission request repeats these.
-      const announced = new Map<string, acp.ToolCallUpdate>();
-      let cancelled = false;
-      session.updates.decide = async (toolCallId) => {
-        const decision = await decideToolCall(session, announced.get(toolCallId), client, () => sent);
-        if (decision === "cancelled") cancelled = true;
-        return decision;
-      };
-      const unsubscribe = session.pi.subscribe((event) => {
-        const update = toSessionUpdate(event, (toolName) => toolTitle(session.pi, toolName));
-        if (update?.sessionUpdate === "tool_call") {
-          const { toolCallId, title, kind, rawInput } = update;
-          announced.set(toolCallId, { toolCallId, title, kind, rawInput });
-        }
-        if (update) send(update);
-      });
+      // One turn per session; a second prompt must not take over the running turn's cancel.
+      if (session.turn) throw internalError("This session is already running a prompt turn.");
+      const turn = new AbortController();
+      session.turn = turn;
       try {
-        await session.pi.prompt(promptText(params.prompt));
-      } catch (error) {
-        throw internalError(error instanceof Error ? error.message : String(error));
+        return await runTurn(session, turn.signal, params.prompt, client);
       } finally {
-        unsubscribe();
-        session.updates.send = undefined;
-        session.updates.decide = undefined;
-        await sent;
+        if (session.turn === turn) session.turn = undefined;
       }
-      return { stopReason: cancelled ? "cancelled" : stopReasonOf(session.pi) };
+    })
+    .onNotification("session/cancel", ({ params }) => {
+      // A notification: nothing goes back to the client, whether or not a turn was running.
+      sessions.get(params.sessionId)?.turn?.abort();
     });
+
+  /**
+   * Run one prompt turn and give its stop reason. Once `cancelled` aborts, the turn ends as
+   * `cancelled` whatever the Pi run ends with.
+   */
+  async function runTurn(
+    session: UsherSession,
+    cancelled: AbortSignal,
+    prompt: acp.ContentBlock[],
+    client: acp.AgentContext,
+  ): Promise<acp.PromptResponse> {
+    await announceModelChanges(session, client);
+    const problem = await credentialProblem(options.modelRuntime, session.pi.model);
+    if (problem) throw internalError(problem);
+    // Cancelled before the Pi run started: the model is never asked.
+    if (cancelled.aborted) return { stopReason: "cancelled" };
+    // Updates go out in event order, and all of them before the prompt response.
+    let sent: Promise<void> = Promise.resolve();
+    const send = (update: acp.SessionUpdate) => {
+      sent = sent.then(() => client.notify("session/update", { sessionId: session.id, update }));
+    };
+    session.updates.send = send;
+    // Each tool call as its `tool_call` update announced it; its permission request repeats these.
+    const announced = new Map<string, acp.ToolCallUpdate>();
+    let permissionCancelled = false;
+    session.updates.decide = async (toolCallId) => {
+      const decision = await decideToolCall(session, announced.get(toolCallId), client, () => sent, cancelled);
+      if (decision === "cancelled") permissionCancelled = true;
+      return decision;
+    };
+    const unsubscribe = session.pi.subscribe((event) => {
+      const update = toSessionUpdate(event, (toolName) => toolTitle(session.pi, toolName));
+      if (update?.sessionUpdate === "tool_call") {
+        const { toolCallId, title, kind, rawInput } = update;
+        announced.set(toolCallId, { toolCallId, title, kind, rawInput });
+      }
+      if (update) send(update);
+    });
+    // Not awaited: Pi's abort waits for the run to settle, which `prompt()` below also does.
+    const abortRun = () => void session.pi.abort().catch(() => undefined);
+    cancelled.addEventListener("abort", abortRun, { once: true });
+    try {
+      await session.pi.prompt(promptText(prompt), {
+        // Pi forgets an abort requested before its run is marked started (during its input
+        // hooks and auth check). Once started, an abort aborts the run as soon as it exists.
+        preflightResult: (disposition) => {
+          if (disposition === "started" && cancelled.aborted) abortRun();
+        },
+      });
+    } catch (error) {
+      throw internalError(error instanceof Error ? error.message : String(error));
+    } finally {
+      cancelled.removeEventListener("abort", abortRun);
+      unsubscribe();
+      session.updates.send = undefined;
+      session.updates.decide = undefined;
+      await sent;
+    }
+    return { stopReason: permissionCancelled || cancelled.aborted ? "cancelled" : stopReasonOf(session.pi) };
+  }
 
   /**
    * Whether a tool call that is about to run may run, by the session's mode at this moment.
    * In a mode that asks, the client is asked through `session/request_permission` (after the
    * call's announcement has been sent) and only the allow option lets it run. Waits for the
-   * answer with no timeout. Throws if the request fails; the caller treats that as no answer.
+   * answer with no timeout, unless the turn is cancelled: then the decision is `cancelled` at
+   * once and an answer that comes later is ignored. Throws if the request fails; the caller
+   * treats that as no answer.
    */
   async function decideToolCall(
     session: UsherSession,
     toolCall: acp.ToolCallUpdate | undefined,
     client: acp.AgentContext,
     announcementsSent: () => Promise<void>,
+    cancelled: AbortSignal,
   ): Promise<ToolDecision> {
+    if (cancelled.aborted) return "cancelled";
     if (profile.autoApproveModes.includes(session.modeId)) return "run";
     // Never ask about a call the client was not shown: Hallpass could only reject it.
     if (!toolCall) return "unanswered";
     await announcementsSent();
-    const response = await client.request("session/request_permission", {
-      sessionId: session.id,
-      toolCall,
-      options: [ALLOW_OPTION, REJECT_OPTION],
-    });
+    if (cancelled.aborted) return "cancelled";
+    const response = await unlessAborted(
+      client.request("session/request_permission", {
+        sessionId: session.id,
+        toolCall,
+        options: [ALLOW_OPTION, REJECT_OPTION],
+      }),
+      cancelled,
+    );
+    // Whatever the client answered, an answer after the cancel does not let the call run.
+    if (cancelled.aborted) return "cancelled";
     const outcome = response?.outcome;
     if (outcome?.outcome === "selected" && outcome.optionId === ALLOW_OPTION.optionId) return "run";
     if (outcome?.outcome === "selected" && outcome.optionId === REJECT_OPTION.optionId) return "refused";

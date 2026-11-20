@@ -4,7 +4,13 @@
 //
 // Environment (passed in the `session/new` entry, merged over the agent's environment):
 // - FAKE_MCP_RECORD: file that receives one JSON line per event: `{"event":"start",...}`
-//   when the process starts and `{"event":"call","tool":...,"arguments":...}` per tool call.
+//   when the process starts, `{"event":"call","tool":...,"arguments":...}` per tool call (written
+//   when the call starts), `{"event":"cancelled","requestId":...}` per MCP
+//   `notifications/cancelled` received, and `{"event":"answered","tool":"hold"}` when a `hold`
+//   call has sent its result.
+// - The `hold` tool blocks until a file named like FAKE_MCP_RECORD plus `.release` exists, then
+//   answers. Like a browser tool waiting for the owner, it keeps blocking after the client
+//   cancels the request, and still answers once released (a late result).
 // - FAKE_MCP_MODE: `exit` exits with an error before answering anything; `silent` never
 //   answers `initialize`. Unset: a working server.
 import fs from "node:fs";
@@ -59,7 +65,25 @@ const tools = [
     description: "Wait for a number of milliseconds.",
     inputSchema: { type: "object", properties: { ms: { type: "number" } }, required: ["ms"] },
   },
+  {
+    name: "hold",
+    description: "Block until the test releases the call.",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
+
+/** Resolves once the test has created the release file. */
+function released(): Promise<void> {
+  const releaseFile = `${recordFile}.release`;
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (fs.existsSync(releaseFile)) {
+        clearInterval(timer);
+        resolve();
+      }
+    }, 10);
+  });
+}
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
@@ -83,6 +107,9 @@ async function callTool(name: string, args: Record<string, unknown>): Promise<{ 
     case "wait":
       await new Promise((resolve) => setTimeout(resolve, Number(args.ms)));
       return { content: [{ type: "text", text: `Waited ${String(args.ms)} ms` }] };
+    case "hold":
+      await released();
+      return { content: [{ type: "text", text: "Held call released" }] };
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -117,9 +144,14 @@ rl.on("line", (line) => {
     const args = (m.params?.arguments ?? {}) as Record<string, unknown>;
     record({ event: "call", tool: name, arguments: args });
     callTool(name, args).then(
-      (result) => send({ jsonrpc: "2.0", id: m.id, result }),
+      (result) => {
+        send({ jsonrpc: "2.0", id: m.id, result });
+        if (name === "hold") record({ event: "answered", tool: name });
+      },
       (error: Error) => send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: error.message } }),
     );
+  } else if (m.method === "notifications/cancelled") {
+    record({ event: "cancelled", requestId: m.params?.requestId ?? null });
   } else if (m.method === "ping") {
     send({ jsonrpc: "2.0", id: m.id, result: {} });
   } else if (m.id !== undefined && m.method !== undefined) {

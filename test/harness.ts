@@ -29,7 +29,7 @@ export function tempDir(prefix: string): string {
 }
 
 /** The tools `test/fake-mcp-server.ts` offers, as the server names them. */
-export const FAKE_MCP_TOOLS = ["navigate", "click", "get_page_text", "screenshot", "find_missing", "wait"];
+export const FAKE_MCP_TOOLS = ["navigate", "click", "get_page_text", "screenshot", "find_missing", "wait", "hold"];
 
 /** The image the fake `screenshot` tool returns (same value as in fake-mcp-server.ts). */
 export const FAKE_SCREENSHOT_PNG_BASE64 =
@@ -41,10 +41,16 @@ process.env.USHER_TEST_PARENT_MARKER = "inherited";
 export interface FakeMcpServer {
   /** The `session/new` entry, in the shape Hallpass sends (stdio, `env` as an array). */
   entry: acp.McpServerStdio;
-  /** Tool calls the server ran, in order. */
+  /** Tool calls the server ran, in order, each recorded as it started. */
   calls(): { tool: string; arguments: Record<string, unknown> }[];
   /** Process starts the server recorded, in order. */
   starts(): { pid: number; parentMarker: string | null }[];
+  /** MCP requests the client cancelled (`notifications/cancelled`), in order. */
+  cancellations(): { requestId: unknown }[];
+  /** How many `hold` calls have sent their result. */
+  holdsAnswered(): number;
+  /** Let every `hold` call (running or later) answer. */
+  releaseHolds(): void;
 }
 
 /**
@@ -72,7 +78,35 @@ export function fakeMcpServer(options: { name?: string; mode?: "exit" | "silent"
     },
     calls: () => read().filter((e) => e.event === "call").map(({ tool, arguments: args }) => ({ tool, arguments: args })),
     starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker }) => ({ pid, parentMarker })),
+    cancellations: () => read().filter((e) => e.event === "cancelled").map(({ requestId }) => ({ requestId })),
+    holdsAnswered: () => read().filter((e) => e.event === "answered").length,
+    releaseHolds: () => fs.writeFileSync(`${recordFile}.release`, ""),
   };
+}
+
+/**
+ * Wait until `condition` holds (checked every 10 ms). After `ms` it throws naming `what`, so a
+ * missing event fails the test instead of hanging the suite.
+ */
+export async function waitUntil(what: string, condition: () => boolean, ms = 10_000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > until) throw new Error(`timed out after ${ms} ms waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/** `promise`, or a rejection naming `what` if it has not settled after `ms`. */
+export async function within<T>(what: string, promise: Promise<T>, ms = 10_000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Whether a process with this id is still running. */
@@ -141,6 +175,11 @@ export interface HarnessOptions {
   /** MCP timeouts passed to the adapter (defaults: the production values). */
   mcp?: AdapterOptions["mcp"];
   /**
+   * Streaming speed of the `faux` provider, in tokens (about 4 characters) per second. Unset:
+   * a reply streams at once. Set it low to have a long reply still streaming when a test acts.
+   */
+  tokensPerSecond?: number;
+  /**
    * Register more client-side handlers (for example `fs/*`). `session/request_permission` is
    * already handled: script it with `answerPermissions`.
    */
@@ -183,6 +222,8 @@ export interface Harness {
   newSession(params?: Partial<acp.NewSessionRequest>): Promise<acp.NewSessionResponse>;
   /** `session/prompt` with one text block. */
   prompt(sessionId: string, text: string): Promise<acp.PromptResponse>;
+  /** The `session/cancel` notification. */
+  cancel(sessionId: string): Promise<void>;
   /** Updates of one session, optionally filtered by kind. */
   updatesFor(sessionId: string, kind?: acp.SessionUpdate["sessionUpdate"]): acp.SessionUpdate[];
   close(): Promise<void>;
@@ -218,6 +259,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const faux = fauxProvider({
     provider: "faux",
     models: [{ id: "faux-1", name: "Faux One", reasoning: true }, { id: "faux-2", name: "Faux Two" }],
+    tokensPerSecond: options.tokensPerSecond,
   });
   const fauxB = fauxProvider({ provider: "faux-b", models: [{ id: "b-1", name: "Faux B One" }] });
   const vault = vaultProvider();
@@ -311,6 +353,9 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     },
     prompt(sessionId, text) {
       return agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+    },
+    cancel(sessionId) {
+      return agent.notify("session/cancel", { sessionId });
     },
     updatesFor(sessionId, kind) {
       return updates
