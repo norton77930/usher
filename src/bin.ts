@@ -29,4 +29,5 @@ const connection = serveAcp(stream, {
   agentDir: path.join(usherHome, "pi-agent"),
 });
 process.stderr.write("usher: serving ACP on stdio\n");
-void connection.closed.then(() => process.exit(0));
+// Exit once the client closed the connection and every session's MCP servers stopped.
+void connection.stopped.then(() => process.exit(0));
