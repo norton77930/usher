@@ -1,0 +1,29 @@
+// Preloaded into a bin subprocess (`node --import <this file> dist/bin.js`) so that it runs
+// offline with a scripted model, as the in-process harness does: Pi's faux provider is
+// registered on the model runtime the bin creates. The bin itself is unchanged.
+//
+// Every reply lists the user and assistant text the model was given, so a test can see
+// which earlier turns reached the model as context.
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, type Message } from "@earendil-works/pi-ai";
+
+function text(message: Message): string {
+  if (typeof message.content === "string") return message.content;
+  return message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+}
+
+const create = ModelRuntime.create.bind(ModelRuntime);
+ModelRuntime.create = async (...args: Parameters<typeof create>) => {
+  const runtime = await create(...args);
+  const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1", name: "Faux One" }] });
+  const reply = (context: { messages: Message[] }) =>
+    fauxAssistantMessage(
+      `Seen: ${context.messages
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .map(text)
+        .join(" | ")}`,
+    );
+  faux.setResponses(Array.from({ length: 20 }, () => reply));
+  runtime.registerNativeProvider(faux.provider);
+  return runtime;
+};
