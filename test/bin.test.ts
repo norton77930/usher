@@ -6,69 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HALLPASS_INITIALIZE, tempDir } from "./harness.ts";
+import { BIN, type Message, startUsher } from "./bin-client.ts";
+import { HALLPASS_INITIALIZE, tempDir, within } from "./harness.ts";
 
-const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
-const SCRIPTED_MODEL = new URL("./bin-scripted-model.ts", import.meta.url).href;
-
-interface Message {
-  id?: number;
-  method?: string;
-  params?: any;
-  result?: any;
-  error?: { code: number; message: string };
-}
-
-/**
- * One bin subprocess with the scripted model, over `home` (its HOME and USHER_HOME parent).
- * `call` sends a request and resolves with its reply; `received` holds every line in order.
- */
-function startUsher(home: string) {
-  const child = spawn(process.execPath, ["--import", SCRIPTED_MODEL, BIN], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") },
-  });
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
-  const received: Message[] = [];
-  const pending = new Map<number, (msg: Message) => void>();
-  let stderr = "";
-  let buffer = "";
-  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-  child.stdout.setEncoding("utf8").on("data", (d: string) => {
-    buffer += d;
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      const msg = JSON.parse(buffer.slice(0, nl)) as Message;
-      buffer = buffer.slice(nl + 1);
-      received.push(msg);
-      if (typeof msg.id === "number" && !msg.method) pending.get(msg.id)?.(msg);
-    }
-  });
-  let nextId = 1;
-  return {
-    received,
-    stderr: () => stderr,
-    call(method: string, params: unknown): Promise<Message> {
-      const id = nextId++;
-      const reply = new Promise<Message>((resolve) => pending.set(id, resolve));
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      return reply;
-    },
-    /** Kill the process without warning and wait for it to be gone. */
-    async kill(): Promise<void> {
-      child.kill("SIGKILL");
-      await exited;
-    },
-    /** Close stdin and wait for the process to exit; kills it after 15 s. */
-    async close(): Promise<number | null | "killed"> {
-      child.stdin.end();
-      const timer = setTimeout(() => child.kill(), 15000);
-      const code = await exited;
-      clearTimeout(timer);
-      return child.killed ? "killed" : code;
-    },
-  };
-}
+const ABANDONED_FIXTURE = fileURLToPath(new URL("./bin-abandoned-fixture.ts", import.meta.url));
 
 /** The text of the `user_message_chunk` / `agent_message_chunk` updates among `messages`. */
 function chunks(messages: Message[]): string[] {
@@ -87,7 +28,7 @@ test("a session created in one bin process is loaded by id in a new one, and the
     for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  const first = startUsher(home);
+  const first = startUsher(t, home);
   await first.call("initialize", HALLPASS_INITIALIZE);
   const created = (await first.call("session/new", { cwd, mcpServers: [] })).result;
   const sessionId: string = created.sessionId;
@@ -95,7 +36,7 @@ test("a session created in one bin process is loaded by id in a new one, and the
   assert.equal(turn.result?.stopReason, "end_turn", JSON.stringify(turn.error));
   assert.equal(await first.close(), 0, `first process exit; stderr:\n${first.stderr()}`);
 
-  const second = startUsher(home);
+  const second = startUsher(t, home);
   await second.call("initialize", HALLPASS_INITIALIZE);
   const loadReply = second.call("session/load", { sessionId, cwd, mcpServers: [] });
   const loaded = await loadReply;
@@ -191,7 +132,7 @@ test("a bin process killed between turns loses nothing: a new process replays ev
     for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  const first = startUsher(home);
+  const first = startUsher(t, home);
   await first.call("initialize", HALLPASS_INITIALIZE);
   const { sessionId } = (await first.call("session/new", { cwd, mcpServers: [] })).result;
   for (const text of ["One", "Two"]) {
@@ -200,10 +141,48 @@ test("a bin process killed between turns loses nothing: a new process replays ev
   }
   await first.kill();
 
-  const second = startUsher(home);
+  const second = startUsher(t, home);
   await second.call("initialize", HALLPASS_INITIALIZE);
   const loaded = await second.call("session/load", { sessionId, cwd, mcpServers: [] });
   assert.ok(loaded.result, JSON.stringify(loaded.error));
   assert.deepEqual(chunks(second.received), ["user:One", "agent:Seen: One", "user:Two", "agent:Seen: One | Seen: One | Two"]);
   assert.equal(await second.close(), 0, `stderr:\n${second.stderr()}`);
+});
+
+// A timed-out test's body keeps running after its after-hooks; a bin it leaves running holds the
+// test file's process open, and the suite then hangs instead of failing.
+test("a bin test that times out leaves no bin running, not even one its abandoned body starts later", { timeout: 120_000 }, async (t) => {
+  const dir = tempDir("abandoned");
+  const pidFile = path.join(dir, "pids");
+  fs.writeFileSync(pidFile, "");
+  const bins = () => fs.readFileSync(pidFile, "utf8").split("\n").filter(Boolean).map(Number);
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // Without NODE_TEST_CONTEXT (set for this file by the test runner) the fixture runs as a plain process.
+  const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+  const fixture = spawn(process.execPath, [ABANDONED_FIXTURE], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...env, USHER_FIXTURE_PIDS: pidFile },
+  });
+  const exited = new Promise<number | null>((resolve) => fixture.on("exit", (code) => resolve(code)));
+  t.after(() => {
+    fixture.kill("SIGKILL");
+    for (const pid of bins()) if (alive(pid)) process.kill(pid, "SIGKILL");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let output = "";
+  fixture.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
+  fixture.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
+
+  const code = await within("the fixture process to exit", exited, 90_000);
+  assert.equal(code, 1, output);
+  assert.match(output, /test timed out after 500ms/);
+  assert.ok(bins().length > 0, "the fixture started a bin");
+  assert.deepEqual(bins().filter(alive), [], "bins still running");
 });
