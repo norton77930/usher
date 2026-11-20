@@ -54,7 +54,14 @@ export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api
 export async function credentialProblem(runtime: ModelRuntime, sessionModel: Model<Api> | undefined): Promise<string | undefined> {
   const model = chosenModel(sessionModel);
   if (!model) {
-    return "No model is usable: no provider has an API key or login. Add an API key for a provider (or log in to one) in Pi's credential settings, then start a new session.";
+    // The providers that have models but no credential, in the runtime's order.
+    const usable = new Set((await runtime.getAvailable()).map((available) => available.provider));
+    const lacking = runtime
+      .getProviders()
+      .map((provider) => provider.id)
+      .filter((id) => !usable.has(id) && runtime.getModels(id).length > 0);
+    const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
+    return `No model is usable: no provider has an API key or login. Add an API key for a provider (or log in to one) in Pi's credential settings, then start a new session.${named}`;
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}). Add an API key for ${model.provider} (or log in to it) in Pi's credential settings, or choose another model.`;

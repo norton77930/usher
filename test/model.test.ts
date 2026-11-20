@@ -120,7 +120,8 @@ test("with no usable model, session/new succeeds without a model option and the 
   await assert.rejects(h.prompt(created.sessionId, "Hello"), (error: { code: number; message: string; data: { message: string } }) => {
     assert.match(error.message, /No model is usable/);
     assert.match(error.message, /API key or login/);
-    assert.equal(error.data.message, error.message);
+    const [, named = ""] = /Providers without an API key or login: (.*)\.$/.exec(error.message) ?? [];
+    assert.ok(named.split(", ").includes("vault"), `names the provider that lacks a login: ${named}`);    assert.equal(error.data.message, error.message);
     return true;
   });
   // and a client that sets a model anyway is refused: nothing was offered

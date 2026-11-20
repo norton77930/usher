@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { afterEach, test } from "node:test";
 import * as acp from "@agentclientprotocol/sdk";
+import { browserProfile, type Profile } from "../src/profile.ts";
 import { fauxAssistantMessage, HALLPASS_INITIALIZE, startHarness, type Harness } from "./harness.ts";
 
 let h: Harness;
@@ -18,6 +20,27 @@ test("initialize with Hallpass's client capabilities returns the protocol versio
   assert.equal(res.agentCapabilities.sessionCapabilities?.resume, undefined);
   assert.deepEqual(res.agentCapabilities.mcpCapabilities, { http: false, sse: false });
   assert.equal(res.agentInfo?.name, "usher");
+});
+
+test("initialize names the agent usher with the package's version", async () => {
+  h = await startHarness();
+  const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const res = await h.initialize();
+  assert.deepEqual(res.agentInfo, { name: "usher", version });
+});
+
+test("the built-in profile leaves the reserved source, version and signature unset, and a profile that sets them still serves", async () => {
+  // Spec user story 48: the fields are reserved for later allowlists and signing; P0 has no loader.
+  assert.equal(browserProfile.source, undefined);
+  assert.equal(browserProfile.version, undefined);
+  assert.equal(browserProfile.signature, undefined);
+
+  const declared: Profile = { ...browserProfile, source: "https://example.com/profiles/browser.json", version: "1.2.3", signature: "c2lnbmF0dXJl" };
+  h = await startHarness({ profile: declared });
+  const { sessionId, modes } = await h.newSession();
+  assert.deepEqual(modes?.availableModes, browserProfile.modes.availableModes);
+  h.faux.setResponses([fauxAssistantMessage("ok")]);
+  assert.equal((await h.prompt(sessionId, "Hello")).stopReason, "end_turn");
 });
 
 test("an unknown method gets the standard method-not-found error", async () => {

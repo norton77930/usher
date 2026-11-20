@@ -384,6 +384,35 @@ function internalError(message: string): acp.RequestError {
   return new acp.RequestError(-32603, message, { message });
 }
 
+/** A model error's text sent to the client, at most (longer text is cut, with a trailing "…"). */
+const MODEL_ERROR_CHARS = 500;
+
+/**
+ * Patterns of credential values in a provider's error text (often a raw HTTP body). Usher holds
+ * no credential values itself (Pi's model runtime does), so it cannot replace known values; this
+ * is a mitigation for common shapes, not a guarantee.
+ */
+const CREDENTIAL_PATTERNS: [RegExp, string][] = [
+  // Authorization: Bearer <token>
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]"],
+  // JSON fields and headers named like a credential: "api_key": "...", x-api-key: ...
+  [
+    /((?:api[_-]?key|x-api-key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|token)["']?\s*[:=]\s*["']?)[^"'\s,;}]{8,}/gi,
+    "$1[redacted]",
+  ],
+  // Common key prefixes: OpenAI / Anthropic (sk-), xAI, Groq, Google, AWS, GitHub, GitLab, Hugging Face, Perplexity, Slack.
+  [
+    /\b(?:sk-|sk_|rk_|xai-|gsk_|AIza|AKIA|ASIA|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|hf_|pplx-|xox[abprs]-)[A-Za-z0-9_-]{8,}/g,
+    "[redacted]",
+  ],
+];
+
+/** A model error's text as the client may see it: credential-shaped values replaced, then capped. */
+function clientSafeModelError(text: string): string {
+  const redacted = CREDENTIAL_PATTERNS.reduce((t, [pattern, replacement]) => t.replace(pattern, replacement), text);
+  return redacted.length > MODEL_ERROR_CHARS ? `${redacted.slice(0, MODEL_ERROR_CHARS)}…` : redacted;
+}
+
 /** The ACP stop reason of a finished Pi run, or a JSON-RPC error for a failed one. */
 function stopReasonOf(pi: AgentSession): acp.StopReason {
   const last = [...pi.messages].reverse().find((m) => m.role === "assistant");
@@ -396,7 +425,7 @@ function stopReasonOf(pi: AgentSession): acp.StopReason {
     case "aborted":
       return "cancelled";
     case "error":
-      throw internalError(last.errorMessage ?? "The model request failed.");
+      throw internalError(last.errorMessage ? clientSafeModelError(last.errorMessage) : "The model request failed.");
     default:
       throw internalError(`Unexpected model stop reason: ${last.stopReason}`);
   }
@@ -444,7 +473,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         const open = sessions.get(params.sessionId);
         if (open) {
           sessions.delete(open.id);
-          await closePiSession(open.pi);
+          await stopSession(open);
         }
         const store = openSessionStore(options, params.sessionId, params.cwd);
         const model = (await lastUsedModel(options, store)) ?? options.model;
@@ -538,6 +567,9 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     cancelled.addEventListener("abort", abortRun, { once: true });
     try {
       await session.pi.prompt(promptText(prompt), {
+        // The user's text goes to the model verbatim: never run as a Pi command ("/mcp") or
+        // expanded as a skill or prompt template.
+        expandPromptTemplates: false,
         // Pi forgets an abort requested before its run is marked started (during its input
         // hooks and auth check). Once started, an abort aborts the run as soon as it exists.
         preflightResult: (disposition) => {
@@ -557,10 +589,46 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   }
 
   /**
+   * Stop a session that has left the session table: end its running turn first (a turn waiting
+   * for a permission answer would otherwise keep Pi's run, and so the stop, waiting forever),
+   * then stop the Pi session and its MCP servers.
+   */
+  async function stopSession(session: UsherSession): Promise<void> {
+    session.turn?.abort();
+    await closePiSession(session.pi);
+  }
+
+  // Set once the connection has closed. A session that finishes starting after that is stopped
+  // instead of joining the session table, and `stopped` waits for the starts still running.
+  let connectionClosed = false;
+  let markConnectionClosed!: () => void;
+  const whenConnectionClosed = new Promise<never>((_, reject) => {
+    markConnectionClosed = () => reject(internalError("The connection closed while the session was starting."));
+  });
+  whenConnectionClosed.catch(() => undefined);
+  const starting = new Set<Promise<unknown>>();
+
+  /**
    * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
-   * session table. On failure nothing is left running: no Pi session, no MCP server process.
+   * session table. On failure, or when the connection closes first, nothing is left running:
+   * no Pi session, no MCP server process.
    */
   async function startSession(
+    cwd: string,
+    mcpServers: readonly acp.McpServer[],
+    store: SessionManager,
+    model: Model<Api> | undefined,
+  ): Promise<UsherSession> {
+    const run = buildSession(cwd, mcpServers, store, model);
+    starting.add(run);
+    try {
+      return await run;
+    } finally {
+      starting.delete(run);
+    }
+  }
+
+  async function buildSession(
     cwd: string,
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
@@ -578,8 +646,9 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     });
     let offer: ModelOffer;
     try {
-      await mcp.ready();
+      await Promise.race([mcp.ready(), whenConnectionClosed]);
       offer = await offerModels(options.modelRuntime, pi.model);
+      if (connectionClosed) await whenConnectionClosed;
     } catch (error) {
       // No half-built session: stop it and its MCP server processes.
       await closePiSession(pi);
@@ -666,9 +735,11 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
 
   const connection = app.connect(stream);
   const stopped = connection.closed.then(async () => {
+    connectionClosed = true;
+    markConnectionClosed();
     const open = [...sessions.values()];
     sessions.clear();
-    await Promise.allSettled(open.map((session) => closePiSession(session.pi)));
+    await Promise.allSettled([...open.map(stopSession), ...starting]);
   });
   return Object.assign(connection, { stopped });
 }

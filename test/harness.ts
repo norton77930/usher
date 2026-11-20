@@ -51,16 +51,25 @@ export interface FakeMcpServer {
   holdsAnswered(): number;
   /** Let every `hold` call (running or later) answer. */
   releaseHolds(): void;
+  /** Whether the server has received MCP `initialize`. */
+  initializeReceived(): boolean;
 }
 
 /**
  * A fake browser MCP server (test/fake-mcp-server.ts). `mode`: `exit` fails before
- * answering anything, `silent` never answers `initialize`.
+ * answering anything, `silent` never answers `initialize`, `leak` prints `secret` to stderr and
+ * fails before answering anything. `initDelayMs`: the server answers `initialize` that long after
+ * it arrived. `resources`: the server also declares the `resources` capability.
  */
-export function fakeMcpServer(options: { name?: string; mode?: "exit" | "silent" } = {}): FakeMcpServer {
+export function fakeMcpServer(
+  options: { name?: string; mode?: "exit" | "silent" | "leak"; secret?: string; initDelayMs?: number; resources?: boolean } = {},
+): FakeMcpServer {
   const recordFile = path.join(tempDir("mcp"), "record.jsonl");
   const env = [{ name: "FAKE_MCP_RECORD", value: recordFile }];
   if (options.mode) env.push({ name: "FAKE_MCP_MODE", value: options.mode });
+  if (options.secret) env.push({ name: "FAKE_MCP_SECRET", value: options.secret });
+  if (options.initDelayMs) env.push({ name: "FAKE_MCP_INIT_DELAY_MS", value: String(options.initDelayMs) });
+  if (options.resources) env.push({ name: "FAKE_MCP_RESOURCES", value: "1" });
   const read = (): Record<string, any>[] =>
     fs.existsSync(recordFile)
       ? fs
@@ -81,6 +90,7 @@ export function fakeMcpServer(options: { name?: string; mode?: "exit" | "silent"
     cancellations: () => read().filter((e) => e.event === "cancelled").map(({ requestId }) => ({ requestId })),
     holdsAnswered: () => read().filter((e) => e.event === "answered").length,
     releaseHolds: () => fs.writeFileSync(`${recordFile}.release`, ""),
+    initializeReceived: () => read().some((e) => e.event === "initialize"),
   };
 }
 
@@ -235,6 +245,13 @@ export interface Harness {
   cancel(sessionId: string): Promise<void>;
   /** Updates of one session, optionally filtered by kind. */
   updatesFor(sessionId: string, kind?: acp.SessionUpdate["sessionUpdate"]): acp.SessionUpdate[];
+  /**
+   * Close the client's end of the connection and end the agent's input at once, as a client
+   * that closes the bin's stdin and goes away does.
+   */
+  closeClient(): void;
+  /** The adapter's `stopped`: settles after the connection closed and every session stopped. */
+  stopped: Promise<void>;
   close(): Promise<void>;
 }
 
@@ -245,10 +262,17 @@ function pipePair(onAgentOutput: (chunk: Uint8Array) => void) {
       controller.enqueue(chunk);
     },
   });
-  const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
+  let toAgent!: TransformStreamDefaultController<Uint8Array>;
+  const clientToAgent = new TransformStream<Uint8Array, Uint8Array>({
+    start(controller) {
+      toAgent = controller;
+    },
+  });
   return {
     agentStream: acp.ndJsonStream(agentToClient.writable, clientToAgent.readable),
     clientStream: acp.ndJsonStream(clientToAgent.writable, agentToClient.readable),
+    /** End the agent's input, as the end of stdin does for the bin. */
+    endAgentInput: () => toAgent.terminate(),
   };
 }
 
@@ -287,7 +311,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
 
   const outputChunks: string[] = [];
   const decoder = new TextDecoder();
-  const { agentStream, clientStream } = pipePair((chunk) => outputChunks.push(decoder.decode(chunk, { stream: true })));
+  const { agentStream, clientStream, endAgentInput } = pipePair((chunk) => outputChunks.push(decoder.decode(chunk, { stream: true })));
   const agentConnection = serveAcp(agentStream, {
     profile: options.profile ?? browserProfile,
     modelRuntime,
@@ -377,6 +401,11 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
         .map((n) => n.update)
         .filter((u) => kind === undefined || u.sessionUpdate === kind);
     },
+    closeClient() {
+      clientConnection.close();
+      endAgentInput();
+    },
+    stopped: agentConnection.stopped,
     async close() {
       clientConnection.close();
       agentConnection.close();

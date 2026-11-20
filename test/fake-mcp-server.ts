@@ -12,12 +12,18 @@
 //   answers. Like a browser tool waiting for the owner, it keeps blocking after the client
 //   cancels the request, and still answers once released (a late result).
 // - FAKE_MCP_MODE: `exit` exits with an error before answering anything; `silent` never
-//   answers `initialize`. Unset: a working server.
+//   answers `initialize`; `leak` writes the value of FAKE_MCP_SECRET to stderr, then exits with
+//   an error before answering anything. Unset: a working server.
+// - FAKE_MCP_INIT_DELAY_MS: answer `initialize` this long after it arrived. The server records
+//   `{"event":"initialize"}` when the request arrives and `{"event":"initialized"}` when it answers.
+// - FAKE_MCP_RESOURCES=1: also declare the `resources` capability (and answer `resources/list`).
 import fs from "node:fs";
 import readline from "node:readline";
 
 const recordFile = process.env.FAKE_MCP_RECORD;
 const mode = process.env.FAKE_MCP_MODE;
+const initDelayMs = Number(process.env.FAKE_MCP_INIT_DELAY_MS ?? 0);
+const withResources = process.env.FAKE_MCP_RESOURCES === "1";
 
 function record(entry: Record<string, unknown>): void {
   if (recordFile) fs.appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
@@ -27,6 +33,10 @@ record({ event: "start", pid: process.pid, parentMarker: process.env.USHER_TEST_
 
 if (mode === "exit") {
   process.stderr.write("fake-mcp: cannot reach the browser (scripted startup failure)\n");
+  process.exit(3);
+}
+if (mode === "leak") {
+  process.stderr.write(`fake-mcp: login refused for token ${process.env.FAKE_MCP_SECRET ?? ""}\n`);
   process.exit(3);
 }
 
@@ -127,18 +137,26 @@ rl.on("line", (line) => {
   }
   if (m.method === "initialize") {
     if (mode === "silent") return;
-    send({
-      jsonrpc: "2.0",
-      id: m.id,
-      result: {
-        protocolVersion: m.params?.protocolVersion ?? "2025-06-18",
-        capabilities: { tools: {} },
-        serverInfo: { name: "fake-browser", version: "0.0.1" },
-        instructions: "Fake browser tools for Usher tests.",
-      },
-    });
+    record({ event: "initialize" });
+    const answer = () => {
+      send({
+        jsonrpc: "2.0",
+        id: m.id,
+        result: {
+          protocolVersion: m.params?.protocolVersion ?? "2025-06-18",
+          capabilities: withResources ? { tools: {}, resources: {} } : { tools: {} },
+          serverInfo: { name: "fake-browser", version: "0.0.1" },
+          instructions: "Fake browser tools for Usher tests.",
+        },
+      });
+      record({ event: "initialized" });
+    };
+    if (initDelayMs > 0) setTimeout(answer, initDelayMs);
+    else answer();
   } else if (m.method === "tools/list") {
     send({ jsonrpc: "2.0", id: m.id, result: { tools } });
+  } else if (m.method === "resources/list" && withResources) {
+    send({ jsonrpc: "2.0", id: m.id, result: { resources: [{ uri: "page://current", name: "Current page" }] } });
   } else if (m.method === "tools/call") {
     const name = String(m.params?.name);
     const args = (m.params?.arguments ?? {}) as Record<string, unknown>;
