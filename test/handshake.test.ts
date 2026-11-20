@@ -13,7 +13,9 @@ test("initialize with Hallpass's client capabilities returns the protocol versio
   const res = await h.initialize();
   assert.equal(res.protocolVersion, acp.PROTOCOL_VERSION);
   assert.ok(res.agentCapabilities, "agentCapabilities present");
-  assert.equal(res.agentCapabilities.loadSession, false);
+  // Hallpass resumes through session/load when loadSession is true and no resume capability is set.
+  assert.equal(res.agentCapabilities.loadSession, true);
+  assert.equal(res.agentCapabilities.sessionCapabilities?.resume, undefined);
   assert.deepEqual(res.agentCapabilities.mcpCapabilities, { http: false, sse: false });
   assert.equal(res.agentInfo?.name, "usher");
 });

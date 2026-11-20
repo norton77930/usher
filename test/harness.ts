@@ -184,6 +184,13 @@ export interface HarnessOptions {
    * already handled: script it with `answerPermissions`.
    */
   configureClient?: (app: acp.ClientApp) => acp.ClientApp;
+  /**
+   * Usher's Pi agent directory (where sessions are stored). Pass the same folder to a second
+   * harness to stand in for a restarted Usher. A folder passed here is not removed on close.
+   */
+  agentDir?: string;
+  /** The session working directory. A folder passed here is not removed on close. */
+  cwd?: string;
 }
 
 export interface Harness {
@@ -220,6 +227,8 @@ export interface Harness {
   initialize(): Promise<acp.InitializeResponse>;
   /** `initialize` (if not done yet) then `session/new` with no MCP servers. */
   newSession(params?: Partial<acp.NewSessionRequest>): Promise<acp.NewSessionResponse>;
+  /** `initialize` (if not done yet) then `session/load` of `sessionId` with no MCP servers. */
+  loadSession(sessionId: string, params?: Partial<acp.LoadSessionRequest>): Promise<acp.LoadSessionResponse>;
   /** `session/prompt` with one text block. */
   prompt(sessionId: string, text: string): Promise<acp.PromptResponse>;
   /** The `session/cancel` notification. */
@@ -254,8 +263,9 @@ function vaultProvider(): FauxProviderHandle {
 }
 
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
-  const agentDir = tempDir("agent");
-  const cwd = tempDir("cwd");
+  const agentDir = options.agentDir ?? tempDir("agent");
+  const cwd = options.cwd ?? tempDir("cwd");
+  const ownDirs = [options.agentDir ? undefined : agentDir, options.cwd ? undefined : cwd].filter((d) => d !== undefined);
   const faux = fauxProvider({
     provider: "faux",
     models: [{ id: "faux-1", name: "Faux One", reasoning: true }, { id: "faux-2", name: "Faux Two" }],
@@ -351,6 +361,10 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       if (!initialized) await harness.initialize();
       return agent.request("session/new", { cwd, mcpServers: [], ...params });
     },
+    async loadSession(sessionId, params = {}) {
+      if (!initialized) await harness.initialize();
+      return agent.request("session/load", { sessionId, cwd, mcpServers: [], ...params });
+    },
     prompt(sessionId, text) {
       return agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
     },
@@ -367,7 +381,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
       clientConnection.close();
       agentConnection.close();
       await agentConnection.stopped;
-      for (const dir of [agentDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+      for (const dir of ownDirs) fs.rmSync(dir, { recursive: true, force: true });
     },
   };
   return harness;
