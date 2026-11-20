@@ -3,9 +3,10 @@
 // registered on the model runtime the bin creates. The bin itself is unchanged.
 //
 // Every reply lists the user and assistant text the model was given, so a test can see
-// which earlier turns reached the model as context.
+// which earlier turns reached the model as context. With USHER_TEST_FIRST_TOOL=<tool name>, the
+// first reply calls that tool instead.
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, type Message } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type Message } from "@earendil-works/pi-ai";
 
 function text(message: Message): string {
   if (typeof message.content === "string") return message.content;
@@ -23,7 +24,9 @@ ModelRuntime.create = async (...args: Parameters<typeof create>) => {
         .map(text)
         .join(" | ")}`,
     );
-  faux.setResponses(Array.from({ length: 20 }, () => reply));
+  const firstTool = process.env.USHER_TEST_FIRST_TOOL;
+  const first = firstTool ? [fauxAssistantMessage([fauxToolCall(firstTool, {}, { id: "call_first" })], { stopReason: "toolUse" })] : [];
+  faux.setResponses([...first, ...Array.from({ length: 20 }, () => reply)]);
   runtime.registerNativeProvider(faux.provider);
   return runtime;
 };

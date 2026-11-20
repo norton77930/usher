@@ -24,20 +24,28 @@ export interface Message {
 const CALL_BOUND_MS = 45_000;
 
 /**
- * One bin subprocess with the scripted model, over `home` (its HOME and USHER_HOME parent).
- * `call` sends a request and resolves with its reply; `received` holds every line in order.
+ * One bin subprocess with the scripted model, over `home` (its HOME and USHER_HOME parent), with
+ * `env` added to its environment. `call` sends a request and resolves with its reply; `received`
+ * holds every line in order.
  *
  * The subprocess never outlives the test `t`. A bin left running keeps the test file's process
  * alive, and the suite then hangs instead of failing. A test that times out goes on running its
  * body after its after-hooks, so the bin is killed when the test ends (after-hook) or times out
  * (its signal), every pending call rejects once the bin exits, and no bin starts once `t` is over.
  */
-export function startUsher(t: TestContext, home: string) {
+export function startUsher(t: TestContext, home: string, env: Record<string, string> = {}) {
   if (t.signal.aborted) throw new Error("not starting a bin: the test has already timed out or been cancelled");
   const startedAt = Date.now();
   const child = spawn(process.execPath, ["--import", SCRIPTED_MODEL, BIN], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") },
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      PI_CODING_AGENT_DIR: path.join(home, "pi-agent"),
+      USHER_HOME: path.join(home, "usher"),
+      ...env,
+    },
   });
   // Writing to a bin that already exited fails the pending call (below), not the test process.
   child.stdin.on("error", () => undefined);

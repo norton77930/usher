@@ -444,7 +444,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         const open = sessions.get(params.sessionId);
         if (open) {
           sessions.delete(open.id);
-          await closePiSession(open.pi);
+          await stopSession(open);
         }
         const store = openSessionStore(options, params.sessionId, params.cwd);
         const model = (await lastUsedModel(options, store)) ?? options.model;
@@ -557,10 +557,46 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   }
 
   /**
+   * Stop a session that has left the session table: end its running turn first (a turn waiting
+   * for a permission answer would otherwise keep Pi's run, and so the stop, waiting forever),
+   * then stop the Pi session and its MCP servers.
+   */
+  async function stopSession(session: UsherSession): Promise<void> {
+    session.turn?.abort();
+    await closePiSession(session.pi);
+  }
+
+  // Set once the connection has closed. A session that finishes starting after that is stopped
+  // instead of joining the session table, and `stopped` waits for the starts still running.
+  let connectionClosed = false;
+  let markConnectionClosed!: () => void;
+  const whenConnectionClosed = new Promise<never>((_, reject) => {
+    markConnectionClosed = () => reject(internalError("The connection closed while the session was starting."));
+  });
+  whenConnectionClosed.catch(() => undefined);
+  const starting = new Set<Promise<unknown>>();
+
+  /**
    * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
-   * session table. On failure nothing is left running: no Pi session, no MCP server process.
+   * session table. On failure, or when the connection closes first, nothing is left running:
+   * no Pi session, no MCP server process.
    */
   async function startSession(
+    cwd: string,
+    mcpServers: readonly acp.McpServer[],
+    store: SessionManager,
+    model: Model<Api> | undefined,
+  ): Promise<UsherSession> {
+    const run = buildSession(cwd, mcpServers, store, model);
+    starting.add(run);
+    try {
+      return await run;
+    } finally {
+      starting.delete(run);
+    }
+  }
+
+  async function buildSession(
     cwd: string,
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
@@ -578,8 +614,9 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     });
     let offer: ModelOffer;
     try {
-      await mcp.ready();
+      await Promise.race([mcp.ready(), whenConnectionClosed]);
       offer = await offerModels(options.modelRuntime, pi.model);
+      if (connectionClosed) await whenConnectionClosed;
     } catch (error) {
       // No half-built session: stop it and its MCP server processes.
       await closePiSession(pi);
@@ -666,9 +703,11 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
 
   const connection = app.connect(stream);
   const stopped = connection.closed.then(async () => {
+    connectionClosed = true;
+    markConnectionClosed();
     const open = [...sessions.values()];
     sessions.clear();
-    await Promise.allSettled(open.map((session) => closePiSession(session.pi)));
+    await Promise.allSettled([...open.map(stopSession), ...starting]);
   });
   return Object.assign(connection, { stopped });
 }
