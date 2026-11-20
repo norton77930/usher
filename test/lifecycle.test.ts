@@ -20,8 +20,13 @@ import {
 
 const open: Harness[] = [];
 const dirs: string[] = [];
+/** MCP server processes a test started that may outlive it (servers that ignore stdin closing). */
+const spawned: number[] = [];
 afterEach(async () => {
   for (const h of open.splice(0)) await h.close();
+  for (const pid of spawned.splice(0)) {
+    if (isRunning(pid)) process.kill(pid);
+  }
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -109,6 +114,55 @@ test("session/load of a session whose turn waits for permission cancels that tur
   assert.equal((await h.prompt(sessionId, "Hi")).stopReason, "end_turn");
   assert.deepEqual(before.calls(), [], "the tool did not run later either");
   assert.deepEqual(after.calls(), []);
+});
+
+test("a connection that closes while session/load still stops the session it replaces waits for that stop", async () => {
+  const shared = sharedDirs();
+  const h = await usher(shared);
+  // Ignores stdin closing, so stopping it takes until Pi kills it: the close lands mid-stop.
+  const before = fakeMcpServer({ name: "stubborn", ignoreEof: true });
+  const { sessionId } = await h.newSession({ mcpServers: [before.entry] });
+  const pids = before.starts().map((s) => s.pid);
+  spawned.push(...pids);
+  h.answerPermissions(() => new Promise<PermissionAnswer>(() => undefined));
+  h.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("mcp__stubborn__click", { selector: "#buy" }, { id: "call_p" })], { stopReason: "toolUse" }),
+  ]);
+  const prompt = h.prompt(sessionId, "Buy it");
+  await waitUntil("the permission request", () => h.permissionRequests.length === 1);
+  const loaded = h.loadSession(sessionId);
+  loaded.catch(() => undefined);
+  // The load has taken the session out of the table and is stopping it.
+  assert.equal((await within("the prompt of the replaced session", prompt, STOP_BOUND_MS)).stopReason, "cancelled");
+
+  h.closeClient();
+
+  await within("Usher to stop after the connection closed", h.stopped, STOP_BOUND_MS);
+  assert.equal(pids.length, 1);
+  assert.deepEqual(pids.filter(isRunning), [], "the replaced session's MCP server is gone once Usher has stopped");
+});
+
+test("a session/load queued behind another load of the same session starts nothing once the connection closed", async () => {
+  const shared = sharedDirs();
+  const first = await usher(shared);
+  const { sessionId } = await first.newSession();
+  await first.close();
+
+  const h = await usher(shared);
+  await h.initialize();
+  const slow = fakeMcpServer({ name: "slow", initDelayMs: 1000 });
+  const queued = fakeMcpServer({ name: "queued" });
+  const loads = [h.loadSession(sessionId, { mcpServers: [slow.entry] }), h.loadSession(sessionId, { mcpServers: [queued.entry] })];
+  for (const load of loads) load.catch(() => undefined);
+  await waitUntil("the first load's MCP server to receive initialize", () => slow.initializeReceived());
+
+  h.closeClient();
+
+  await within("Usher to stop after the connection closed", h.stopped, STOP_BOUND_MS);
+  const pids = slow.starts().map((s) => s.pid);
+  assert.equal(pids.length, 1);
+  assert.deepEqual(pids.filter(isRunning), [], "the first load's MCP server is gone once Usher has stopped");
+  assert.deepEqual(queued.starts(), [], "the queued load started no MCP server");
 });
 
 test("a bin whose stdin closes while a tool call runs exits with 0, reports no error, and its MCP server stops", async (t) => {

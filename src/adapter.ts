@@ -26,7 +26,13 @@ import {
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { Profile } from "./profile.ts";
-import { MCP_CALL_TIMEOUT_SECONDS, MCP_STARTUP_TIMEOUT_MS, McpServerStartError, sessionMcpServers } from "./mcp-servers.ts";
+import {
+  envValueRedactor,
+  MCP_CALL_TIMEOUT_SECONDS,
+  MCP_STARTUP_TIMEOUT_MS,
+  McpServerStartError,
+  sessionMcpServers,
+} from "./mcp-servers.ts";
 
 export interface AdapterOptions {
   /** The agent flavour every session is built from. */
@@ -55,7 +61,12 @@ interface UsherSession {
   offer: ModelOffer;
   /** The running `session/prompt` turn. `session/cancel` aborts it; unset between turns. */
   turn?: AbortController;
+  /** Replaces the env values of this session's MCP servers in text sent to the client. */
+  redact: Redact;
 }
+
+type Redact = (text: string) => string;
+const NO_REDACTION: Redact = (text) => text;
 
 /** Pi 1.5.2's built-in tools. The ones a profile does not keep are removed from the registry. */
 const PI_BUILTIN_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
@@ -304,6 +315,29 @@ function toolCallContent(content: unknown): acp.ToolCallContent[] {
 }
 
 /**
+ * A tool call update as the client may see it: `redact` applied to its title and its text
+ * content, the text an MCP server authors (tool names, results, error messages, Pi's reports of
+ * a failed reconnect with the server's stderr). Other updates pass unchanged.
+ */
+function redactToolCall<T extends acp.SessionUpdate | acp.ToolCallUpdate>(update: T, redact: Redact): T {
+  if ("sessionUpdate" in update && update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return update;
+  const call = update as T & { title?: string | null; content?: acp.ToolCallContent[] | null };
+  return {
+    ...call,
+    ...(typeof call.title === "string" ? { title: redact(call.title) } : {}),
+    ...(Array.isArray(call.content)
+      ? {
+          content: call.content.map((block) =>
+            block.type === "content" && block.content.type === "text"
+              ? { ...block, content: { ...block.content, text: redact(block.content.text) } }
+              : block,
+          ),
+        }
+      : {}),
+  };
+}
+
+/**
  * Map one Pi session event to the ACP update it produces, if any. Events Pi emits for the
  * system and user messages, turn boundaries and settling produce nothing. `titleOf` names a
  * tool for a `tool_call` announcement.
@@ -407,14 +441,56 @@ const CREDENTIAL_PATTERNS: [RegExp, string][] = [
   ],
 ];
 
+/** `text` cut to MODEL_ERROR_CHARS, with a trailing "…" when cut. */
+function capped(text: string): string {
+  return text.length > MODEL_ERROR_CHARS ? `${text.slice(0, MODEL_ERROR_CHARS)}…` : text;
+}
+
 /** A model error's text as the client may see it: credential-shaped values replaced, then capped. */
 function clientSafeModelError(text: string): string {
-  const redacted = CREDENTIAL_PATTERNS.reduce((t, [pattern, replacement]) => t.replace(pattern, replacement), text);
-  return redacted.length > MODEL_ERROR_CHARS ? `${redacted.slice(0, MODEL_ERROR_CHARS)}…` : redacted;
+  return capped(CREDENTIAL_PATTERNS.reduce((t, [pattern, replacement]) => t.replace(pattern, replacement), text));
+}
+
+/** Every string in a JSON value with `redact` applied; the same value when nothing changed. */
+function redactStrings(value: unknown, redact: Redact): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) {
+    const items = value.map((item) => redactStrings(item, redact));
+    return items.some((item, i) => item !== value[i]) ? items : value;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value).map(([key, item]) => [key, redactStrings(item, redact)] as const);
+    return entries.some(([key, item]) => item !== (value as Record<string, unknown>)[key]) ? Object.fromEntries(entries) : value;
+  }
+  return value;
+}
+
+/**
+ * An error thrown by a request handler as the client may see it: `redact` applied to the message
+ * and data the SDK sends. An error with nothing to replace is returned as it is.
+ */
+function redactedError(error: unknown, redact: Redact): unknown {
+  if (error instanceof acp.RequestError) {
+    const message = redact(error.message);
+    const data = redactStrings(error.data, redact);
+    return message === error.message && data === error.data ? error : new acp.RequestError(error.code, message, data);
+  }
+  const text = (error as { message?: unknown } | null)?.message;
+  if (typeof text === "string" && redact(text) !== text) return internalError(redact(text));
+  return error;
+}
+
+/** `handle()`, with any error it throws passed through redactedError. */
+async function redactingErrors<T>(redact: Redact, handle: () => Promise<T>): Promise<T> {
+  try {
+    return await handle();
+  } catch (error) {
+    throw redactedError(error, redact);
+  }
 }
 
 /** The ACP stop reason of a finished Pi run, or a JSON-RPC error for a failed one. */
-function stopReasonOf(pi: AgentSession): acp.StopReason {
+function stopReasonOf(pi: AgentSession, redact: Redact): acp.StopReason {
   const last = [...pi.messages].reverse().find((m) => m.role === "assistant");
   if (!last || last.role !== "assistant") throw internalError("The model returned no reply.");
   switch (last.stopReason) {
@@ -425,7 +501,8 @@ function stopReasonOf(pi: AgentSession): acp.StopReason {
     case "aborted":
       return "cancelled";
     case "error":
-      throw internalError(last.errorMessage ? clientSafeModelError(last.errorMessage) : "The model request failed.");
+      // Redacted before the cap, so a cut cannot leave part of a value behind.
+      throw internalError(last.errorMessage ? clientSafeModelError(redact(last.errorMessage)) : "The model request failed.");
     default:
       throw internalError(`Unexpected model stop reason: ${last.stopReason}`);
   }
@@ -451,6 +528,10 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       agentInfo: { name: "usher", version: USHER_VERSION },
       authMethods: [],
     }))
+    // Errors of every handler that acts on a running session go through redactingErrors with that
+    // session's redaction. A session's own startup (session/new, and the new servers of a
+    // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
+    // Usher's wording as it is.
     .onRequest("session/new", async ({ params }) => {
       const store = newSessionStore(options, params.cwd);
       let session: UsherSession;
@@ -467,63 +548,78 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         configOptions: session.offer.configOptions,
       };
     })
-    .onRequest("session/load", async ({ params, client }) => {
-      const session = await oneLoadAtATime(params.sessionId, async () => {
-        // Already open here: replace it, so that one live Pi session writes the file.
-        const open = sessions.get(params.sessionId);
-        if (open) {
-          sessions.delete(open.id);
-          await stopSession(open);
+    // A load stops the open session it replaces: that session's text is redacted.
+    .onRequest("session/load", ({ params, client }) => redactingErrors(redactorOf(params.sessionId), () => loadSession(params, client)))
+    .onRequest("session/set_mode", ({ params, client }) =>
+      redactingErrors(redactorOf(params.sessionId), async () => {
+        const session = getSession(params.sessionId);
+        if (!profile.modes.availableModes.some((mode) => mode.id === params.modeId)) {
+          throw acp.RequestError.invalidParams({ modeId: params.modeId }, `Unknown mode: ${params.modeId}`);
         }
-        const store = openSessionStore(options, params.sessionId, params.cwd);
-        const model = (await lastUsedModel(options, store)) ?? options.model;
-        return startSession(params.cwd, params.mcpServers, store, model);
-      });
-      for (const update of replayUpdates(session.pi)) {
-        await client.notify("session/update", { sessionId: session.id, update });
-      }
-      return {
-        modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
-        configOptions: session.offer.configOptions,
-      };
-    })
-    .onRequest("session/set_mode", async ({ params, client }) => {
-      const session = getSession(params.sessionId);
-      if (!profile.modes.availableModes.some((mode) => mode.id === params.modeId)) {
-        throw acp.RequestError.invalidParams({ modeId: params.modeId }, `Unknown mode: ${params.modeId}`);
-      }
-      // Read by the permission hook when each tool call is about to run.
-      session.modeId = params.modeId;
-      await client.notify("session/update", {
-        sessionId: session.id,
-        update: { sessionUpdate: "current_mode_update", currentModeId: session.modeId },
-      });
-      return {};
-    })
-    .onRequest("session/set_config_option", async ({ params }) => {
-      const session = getSession(params.sessionId);
-      const model = params.configId === MODEL_CONFIG_ID && typeof params.value === "string" ? session.offer.models.get(params.value) : undefined;
-      if (!model) throw acp.RequestError.invalidParams({ configId: params.configId, value: params.value }, "Unknown option or value");
-      await session.pi.setModel(model);
-      session.offer = await offerModels(options.modelRuntime, session.pi.model);
-      return { configOptions: session.offer.configOptions };
-    })
-    .onRequest("session/prompt", async ({ params, client }) => {
-      const session = getSession(params.sessionId);
-      // One turn per session; a second prompt must not take over the running turn's cancel.
-      if (session.turn) throw internalError("This session is already running a prompt turn.");
-      const turn = new AbortController();
-      session.turn = turn;
-      try {
-        return await runTurn(session, turn.signal, params.prompt, client);
-      } finally {
-        if (session.turn === turn) session.turn = undefined;
-      }
-    })
+        // Read by the permission hook when each tool call is about to run.
+        session.modeId = params.modeId;
+        await client.notify("session/update", {
+          sessionId: session.id,
+          update: { sessionUpdate: "current_mode_update", currentModeId: session.modeId },
+        });
+        return {};
+      }),
+    )
+    .onRequest("session/set_config_option", ({ params }) =>
+      redactingErrors(redactorOf(params.sessionId), async () => {
+        const session = getSession(params.sessionId);
+        const model = params.configId === MODEL_CONFIG_ID && typeof params.value === "string" ? session.offer.models.get(params.value) : undefined;
+        if (!model) throw acp.RequestError.invalidParams({ configId: params.configId, value: params.value }, "Unknown option or value");
+        await session.pi.setModel(model);
+        session.offer = await offerModels(options.modelRuntime, session.pi.model);
+        return { configOptions: session.offer.configOptions };
+      }),
+    )
+    .onRequest("session/prompt", ({ params, client }) =>
+      redactingErrors(redactorOf(params.sessionId), async () => {
+        const session = getSession(params.sessionId);
+        // One turn per session; a second prompt must not take over the running turn's cancel.
+        if (session.turn) throw internalError("This session is already running a prompt turn.");
+        const turn = new AbortController();
+        session.turn = turn;
+        try {
+          return await runTurn(session, turn.signal, params.prompt, client);
+        } finally {
+          if (session.turn === turn) session.turn = undefined;
+        }
+      }),
+    )
     .onNotification("session/cancel", ({ params }) => {
       // A notification: nothing goes back to the client, whether or not a turn was running.
       sessions.get(params.sessionId)?.turn?.abort();
     });
+
+  /** The redaction of the open session `sessionId` (none if no such session is open). */
+  function redactorOf(sessionId: string): Redact {
+    return sessions.get(sessionId)?.redact ?? NO_REDACTION;
+  }
+
+  /** `session/load`: replace the session if it is open here, reopen it, replay its transcript. */
+  async function loadSession(params: acp.LoadSessionRequest, client: acp.AgentContext): Promise<acp.LoadSessionResponse> {
+    const session = await oneLoadAtATime(params.sessionId, async () => {
+      // Already open here: replace it, so that one live Pi session writes the file.
+      const open = sessions.get(params.sessionId);
+      if (open) {
+        sessions.delete(open.id);
+        await stopSession(open);
+      }
+      const store = openSessionStore(options, params.sessionId, params.cwd);
+      const model = (await lastUsedModel(options, store)) ?? options.model;
+      return startSession(params.cwd, params.mcpServers, store, model);
+    });
+    for (const update of replayUpdates(session.pi)) {
+      await client.notify("session/update", { sessionId: session.id, update });
+    }
+    return {
+      modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
+      configOptions: session.offer.configOptions,
+    };
+  }
 
   /**
    * Run one prompt turn and give its stop reason. Once `cancelled` aborts, the turn ends as
@@ -540,13 +636,15 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     if (problem) throw internalError(problem);
     // Cancelled before the Pi run started: the model is never asked.
     if (cancelled.aborted) return { stopReason: "cancelled" };
-    // Updates go out in event order, and all of them before the prompt response.
+    // Updates go out in event order, and all of them before the prompt response. Every update of
+    // the turn goes out here, redacted, whichever code path produced it.
     let sent: Promise<void> = Promise.resolve();
     const send = (update: acp.SessionUpdate) => {
-      sent = sent.then(() => client.notify("session/update", { sessionId: session.id, update }));
+      const safe = redactToolCall(update, session.redact);
+      sent = sent.then(() => client.notify("session/update", { sessionId: session.id, update: safe }));
     };
     session.updates.send = send;
-    // Each tool call as its `tool_call` update announced it; its permission request repeats these.
+    // Each tool call as its `tool_call` update announced it (redacted); its permission request repeats these.
     const announced = new Map<string, acp.ToolCallUpdate>();
     let permissionCancelled = false;
     session.updates.decide = async (toolCallId) => {
@@ -558,7 +656,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       const update = toSessionUpdate(event, (toolName) => toolTitle(session.pi, toolName));
       if (update?.sessionUpdate === "tool_call") {
         const { toolCallId, title, kind, rawInput } = update;
-        announced.set(toolCallId, { toolCallId, title, kind, rawInput });
+        announced.set(toolCallId, redactToolCall({ toolCallId, title, kind, rawInput }, session.redact));
       }
       if (update) send(update);
     });
@@ -577,7 +675,10 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         },
       });
     } catch (error) {
-      throw internalError(error instanceof Error ? error.message : String(error));
+      // A cancelled turn ends as cancelled, however Pi's run came to an end.
+      if (permissionCancelled || cancelled.aborted) return { stopReason: "cancelled" };
+      // Redacted before the cap, so a cut cannot leave part of a value behind.
+      throw internalError(capped(session.redact(error instanceof Error ? error.message : String(error))));
     } finally {
       cancelled.removeEventListener("abort", abortRun);
       unsubscribe();
@@ -585,7 +686,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       session.updates.decide = undefined;
       await sent;
     }
-    return { stopReason: permissionCancelled || cancelled.aborted ? "cancelled" : stopReasonOf(session.pi) };
+    return { stopReason: permissionCancelled || cancelled.aborted ? "cancelled" : stopReasonOf(session.pi, session.redact) };
   }
 
   /**
@@ -598,34 +699,40 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     await closePiSession(session.pi);
   }
 
-  // Set once the connection has closed. A session that finishes starting after that is stopped
-  // instead of joining the session table, and `stopped` waits for the starts still running.
+  // Set once the connection has closed. From then on no session starts: a start that has not
+  // begun is refused, and one still running is stopped instead of joining the session table.
   let connectionClosed = false;
   let markConnectionClosed!: () => void;
   const whenConnectionClosed = new Promise<never>((_, reject) => {
     markConnectionClosed = () => reject(internalError("The connection closed while the session was starting."));
   });
   whenConnectionClosed.catch(() => undefined);
-  const starting = new Set<Promise<unknown>>();
+
+  /**
+   * Session work in flight: every operation that starts or stops a session, or may go on to
+   * (a whole `session/load` run, queued ones included). `stopped` waits until it is empty.
+   */
+  const sessionWork = new Set<Promise<unknown>>();
+  function tracked<T>(work: Promise<T>): Promise<T> {
+    sessionWork.add(work);
+    const done = () => sessionWork.delete(work);
+    work.then(done, done);
+    return work;
+  }
 
   /**
    * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
    * session table. On failure, or when the connection closes first, nothing is left running:
    * no Pi session, no MCP server process.
    */
-  async function startSession(
+  function startSession(
     cwd: string,
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
   ): Promise<UsherSession> {
-    const run = buildSession(cwd, mcpServers, store, model);
-    starting.add(run);
-    try {
-      return await run;
-    } finally {
-      starting.delete(run);
-    }
+    if (connectionClosed) return Promise.reject(internalError("The connection closed before the session could start."));
+    return tracked(buildSession(cwd, mcpServers, store, model));
   }
 
   async function buildSession(
@@ -655,15 +762,25 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       if (error instanceof McpServerStartError) throw internalError(error.message);
       throw error;
     }
-    const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, updates, offer };
+    const session: UsherSession = {
+      id: pi.sessionId,
+      pi,
+      modeId: profile.modes.currentModeId,
+      updates,
+      offer,
+      redact: envValueRedactor(mcpServers),
+    };
     sessions.set(session.id, session);
     return session;
   }
 
-  /** Loads of one session id run one after another, so two never open the same file. */
+  /**
+   * Loads of one session id run one after another, so two never open the same file. Each run is
+   * session work from the moment it is queued: it may stop an open session and start another.
+   */
   const loading = new Map<string, Promise<unknown>>();
   async function oneLoadAtATime<T>(sessionId: string, load: () => Promise<T>): Promise<T> {
-    const run = (loading.get(sessionId) ?? Promise.resolve()).catch(() => undefined).then(load);
+    const run = tracked((loading.get(sessionId) ?? Promise.resolve()).catch(() => undefined).then(load));
     loading.set(sessionId, run);
     try {
       return await run;
@@ -734,12 +851,17 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   }
 
   const connection = app.connect(stream);
+  // Once closed, no session joins the table (startSession, buildSession), so after the first pass
+  // only work already in flight remains; each pass waits for it all, until none is left.
   const stopped = connection.closed.then(async () => {
     connectionClosed = true;
     markConnectionClosed();
-    const open = [...sessions.values()];
-    sessions.clear();
-    await Promise.allSettled([...open.map(stopSession), ...starting]);
+    while (sessions.size > 0 || sessionWork.size > 0) {
+      const open = [...sessions.values()];
+      sessions.clear();
+      for (const session of open) tracked(stopSession(session));
+      await Promise.allSettled([...sessionWork]);
+    }
   });
   return Object.assign(connection, { stopped });
 }
