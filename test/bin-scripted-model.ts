@@ -28,5 +28,8 @@ ModelRuntime.create = async (...args: Parameters<typeof create>) => {
   const first = firstTool ? [fauxAssistantMessage([fauxToolCall(firstTool, {}, { id: "call_first" })], { stopReason: "toolUse" })] : [];
   faux.setResponses([...first, ...Array.from({ length: 20 }, () => reply)]);
   runtime.registerNativeProvider(faux.provider);
+  // Registering refreshes the available models in the background, and a new session picks its
+  // model from that snapshot: without this wait, a loaded machine starts sessions with no model.
+  await runtime.getAvailable();
   return runtime;
 };
