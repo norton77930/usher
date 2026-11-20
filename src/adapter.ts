@@ -5,7 +5,8 @@
 // - createPiSession(): how a Pi session is built (extensions such as the permission hook,
 //   persistent session storage). The session's MCP servers come from mcp-servers.ts.
 // - toSessionUpdate(): how Pi session events become ACP `session/update` notifications.
-// - AdapterOptions.modelRuntime / model: which models a session can use.
+// - AdapterOptions.modelRuntime / model: which models a session can use. model-options.ts
+//   turns them into the ACP model option and the missing-credential error.
 // - serveAcp(): the table of ACP methods. Unregistered methods answer "method not found".
 import fs from "node:fs";
 import path from "node:path";
@@ -21,6 +22,7 @@ import {
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { credentialProblem, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { Profile } from "./profile.ts";
 import { MCP_CALL_TIMEOUT_SECONDS, MCP_STARTUP_TIMEOUT_MS, McpServerStartError, sessionMcpServers } from "./mcp-servers.ts";
 
@@ -47,6 +49,8 @@ interface UsherSession {
   modeId: string;
   /** Where Pi extensions of this session send updates during a prompt. */
   updates: UpdateSink;
+  /** The model offer the client last saw: sent in a response or in `config_option_update`. */
+  offer: ModelOffer;
 }
 
 /** Pi 1.5.2's built-in tools. The ones a profile does not keep are removed from the registry. */
@@ -251,22 +255,37 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       });
       const updates: UpdateSink = {};
       const pi = await createPiSession(options, params.cwd, [mcp.extension, toolProgressExtension(updates)]);
+      let offer: ModelOffer;
       try {
         await mcp.ready();
+        offer = await offerModels(options.modelRuntime, pi.model);
       } catch (error) {
+        // No half-built session: stop it and its MCP server processes.
         await closePiSession(pi);
         if (error instanceof McpServerStartError) throw internalError(error.message);
         throw error;
       }
-      const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, updates };
+      const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, updates, offer };
       sessions.set(session.id, session);
       return {
         sessionId: session.id,
         modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
+        configOptions: offer.configOptions,
       };
+    })
+    .onRequest("session/set_config_option", async ({ params }) => {
+      const session = getSession(params.sessionId);
+      const model = params.configId === MODEL_CONFIG_ID && typeof params.value === "string" ? session.offer.models.get(params.value) : undefined;
+      if (!model) throw acp.RequestError.invalidParams({ configId: params.configId, value: params.value }, "Unknown option or value");
+      await session.pi.setModel(model);
+      session.offer = await offerModels(options.modelRuntime, session.pi.model);
+      return { configOptions: session.offer.configOptions };
     })
     .onRequest("session/prompt", async ({ params, client }) => {
       const session = getSession(params.sessionId);
+      await announceModelChanges(session, client);
+      const problem = await credentialProblem(options.modelRuntime, session.pi.model);
+      if (problem) throw internalError(problem);
       // Updates go out in event order, and all of them before the prompt response.
       let sent: Promise<void> = Promise.resolve();
       const send = (update: acp.SessionUpdate) => {
@@ -288,6 +307,23 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       }
       return { stopReason: stopReasonOf(session.pi) };
     });
+
+  /**
+   * Models can become usable or unusable outside ACP (a login or an expired credential in Pi's
+   * own store). Tell the client when the offer differs from the one it last saw; a change the
+   * client asked for itself is answered in that response and never announced here.
+   */
+  async function announceModelChanges(session: UsherSession, client: acp.AgentContext): Promise<void> {
+    const offer = await offerModels(options.modelRuntime, session.pi.model);
+    const changed = JSON.stringify(offer.configOptions) !== JSON.stringify(session.offer.configOptions);
+    session.offer = offer;
+    if (changed) {
+      await client.notify("session/update", {
+        sessionId: session.id,
+        update: { sessionUpdate: "config_option_update", configOptions: offer.configOptions },
+      });
+    }
+  }
 
   function getSession(sessionId: string): UsherSession {
     const session = sessions.get(sessionId);

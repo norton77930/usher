@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { fauxProvider, type FauxProviderHandle } from "@earendil-works/pi-ai";
+import { fauxProvider, type FauxProviderHandle, type Provider } from "@earendil-works/pi-ai";
 import { serveAcp, type AdapterOptions } from "../src/adapter.ts";
 import { browserProfile, type Profile } from "../src/profile.ts";
 
@@ -100,7 +100,19 @@ export function toolsOffered(messages: readonly { role: string }[]): string[] {
   return [...tools].sort();
 }
 
+// Keep the suite offline and credential-free whatever the developer's shell holds: Pi
+// reads provider keys from environment variables, so drop the ones that look like keys.
+for (const name of Object.keys(process.env)) {
+  if (/(API_KEY|AUTH_TOKEN|_TOKEN|SECRET|^AWS_|^GOOGLE_|^AZURE_)/i.test(name)) delete process.env[name];
+}
+
 export interface HarnessOptions {
+  /**
+   * "default": providers `faux` (faux-1, faux-2) and `faux-b` (b-1) are usable and new sessions
+   * start on faux/faux-1; provider `vault` (vault-1) is usable only once a key is set for it.
+   * "none": only `vault` exists, so no model is usable and new sessions have no model.
+   */
+  models?: "default" | "none";
   profile?: Profile;
   /** MCP timeouts passed to the adapter (defaults: the production values). */
   mcp?: AdapterOptions["mcp"];
@@ -113,6 +125,14 @@ export interface Harness {
   agent: acp.ClientContext;
   /** The scripted model. Call `faux.setResponses([...])` before a prompt. */
   faux: FauxProviderHandle;
+  /** The second scripted provider (`faux-b`), to show a model switch across providers. */
+  fauxB: FauxProviderHandle;
+  /** The scripted provider that needs a key (`vault`). */
+  vault: FauxProviderHandle;
+  /** The model runtime the adapter uses: `setRuntimeApiKey("vault", key)` simulates a login. */
+  modelRuntime: ModelRuntime;
+  /** Everything the agent wrote to the client, as the raw JSON-RPC lines. */
+  agentOutput(): string;
   /** Every `session/update` notification received, in order. */
   updates: acp.SessionNotification[];
   /** The session working directory passed to `session/new` by `newSession()`. */
@@ -128,8 +148,13 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-function pipePair() {
-  const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
+function pipePair(onAgentOutput: (chunk: Uint8Array) => void) {
+  const agentToClient = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      onAgentOutput(chunk);
+      controller.enqueue(chunk);
+    },
+  });
   const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
   return {
     agentStream: acp.ndJsonStream(agentToClient.writable, clientToAgent.readable),
@@ -137,22 +162,44 @@ function pipePair() {
   };
 }
 
+/** A scripted provider that is usable only once a key is stored or set for it. */
+function vaultProvider(): FauxProviderHandle {
+  const handle = fauxProvider({ provider: "vault", models: [{ id: "vault-1", name: "Vault One" }] });
+  const provider: Provider = {
+    ...handle.provider,
+    auth: { apiKey: { name: "Vault", resolve: async ({ credential }) => (credential?.key ? { auth: {} } : undefined) } },
+  };
+  return { ...handle, provider };
+}
+
 export async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
   const agentDir = tempDir("agent");
   const cwd = tempDir("cwd");
-  const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1", name: "Faux One", reasoning: true }] });
+  const faux = fauxProvider({
+    provider: "faux",
+    models: [{ id: "faux-1", name: "Faux One", reasoning: true }, { id: "faux-2", name: "Faux Two" }],
+  });
+  const fauxB = fauxProvider({ provider: "faux-b", models: [{ id: "b-1", name: "Faux B One" }] });
+  const vault = vaultProvider();
+  const noModels = options.models === "none";
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
     modelsPath: null,
     refreshOnCreate: false,
   });
-  modelRuntime.registerNativeProvider(faux.provider);
+  if (!noModels) {
+    modelRuntime.registerNativeProvider(faux.provider);
+    modelRuntime.registerNativeProvider(fauxB.provider);
+  }
+  modelRuntime.registerNativeProvider(vault.provider);
 
-  const { agentStream, clientStream } = pipePair();
+  const outputChunks: string[] = [];
+  const decoder = new TextDecoder();
+  const { agentStream, clientStream } = pipePair((chunk) => outputChunks.push(decoder.decode(chunk, { stream: true })));
   const agentConnection = serveAcp(agentStream, {
     profile: options.profile ?? browserProfile,
     modelRuntime,
-    model: faux.getModel("faux-1"),
+    model: noModels ? undefined : faux.getModel("faux-1"),
     agentDir,
     mcp: options.mcp,
   });
@@ -169,6 +216,10 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const harness: Harness = {
     agent,
     faux,
+    fauxB,
+    vault,
+    modelRuntime,
+    agentOutput: () => outputChunks.join(""),
     updates,
     cwd,
     async initialize() {
