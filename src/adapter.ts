@@ -2,8 +2,9 @@
 // a Pi session built from a profile. It knows nothing about browsers.
 //
 // Where later work plugs in:
-// - createPiSession(): how a Pi session is built (extensions such as the permission hook,
-//   persistent session storage). The session's MCP servers come from mcp-servers.ts.
+// - createPiSession(): how a Pi session is built (extensions such as the permission hook).
+//   startSession() runs it for both `session/new` and `session/load`. The session's MCP
+//   servers come from mcp-servers.ts; its storage from newSessionStore() / openSessionStore().
 // - toSessionUpdate(): how Pi session events become ACP `session/update` notifications.
 // - AdapterOptions.modelRuntime / model: which models a session can use. model-options.ts
 //   turns them into the ACP model option and the missing-credential error.
@@ -66,6 +67,7 @@ async function createPiSession(
   options: AdapterOptions,
   cwd: string,
   extensionFactories: ExtensionFactory[],
+  store: { sessionManager: SessionManager; model: Model<Api> | undefined },
 ): Promise<AgentSession> {
   const { profile } = options;
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
@@ -89,10 +91,10 @@ async function createPiSession(
     cwd,
     agentDir: options.agentDir,
     modelRuntime: options.modelRuntime,
-    model: options.model,
+    model: store.model,
     resourceLoader,
     settingsManager,
-    sessionManager: SessionManager.inMemory(cwd),
+    sessionManager: store.sessionManager,
     noTools: profile.builtinTools.length === 0 ? "builtin" : undefined,
     excludeTools: PI_BUILTIN_TOOLS.filter((name) => !profile.builtinTools.includes(name)),
   });
@@ -109,6 +111,103 @@ async function closePiSession(pi: AgentSession): Promise<void> {
   } finally {
     pi.dispose();
   }
+}
+
+// Session storage: one Pi session file per session, `<agentDir>/sessions/<session id>.jsonl`,
+// whatever the session's cwd. Pi appends every entry (each user message, assistant message
+// and tool result) to the file synchronously as it is produced.
+
+/** The ids Usher hands out (Pi's UUIDv7, lowercase). Any other id names no session file. */
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function sessionNotFound(sessionId: string): acp.RequestError {
+  return new acp.RequestError(-32002, `Session not found: ${sessionId}`);
+}
+
+function sessionsDir(options: AdapterOptions): string {
+  return path.join(options.agentDir, "sessions");
+}
+
+/**
+ * A new persistent session. Pi writes a session file only once it holds a message, so the
+ * header is written here: a session that was opened but never prompted can still be loaded.
+ */
+function newSessionStore(options: AdapterOptions, cwd: string): SessionManager {
+  const dir = sessionsDir(options);
+  fs.mkdirSync(dir, { recursive: true });
+  const header = SessionManager.inMemory(cwd).getHeader();
+  if (!header) throw internalError("Pi created a session without a header.");
+  const file = path.join(dir, `${header.id}.jsonl`);
+  fs.writeFileSync(file, `${JSON.stringify(header)}\n`, { flag: "wx" });
+  return SessionManager.open(file, dir, cwd);
+}
+
+/**
+ * Reopen the stored session `sessionId`, running in `cwd`. The id is checked before the file
+ * system is touched, and the file is checked whole before Pi reads it: Pi silently starts a
+ * new session over an empty file and skips lines it cannot parse.
+ */
+function openSessionStore(options: AdapterOptions, sessionId: string, cwd: string): SessionManager {
+  if (!SESSION_ID.test(sessionId)) throw sessionNotFound(sessionId);
+  const dir = sessionsDir(options);
+  const file = path.join(dir, `${sessionId}.jsonl`);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw sessionNotFound(sessionId);
+    throw internalError(`Session ${sessionId} cannot be read: ${(error as Error).message}`);
+  }
+  const problem = sessionFileProblem(text, sessionId);
+  if (problem) throw internalError(`Session ${sessionId} cannot be loaded: its file is damaged (${problem}).`);
+  return SessionManager.open(file, dir, cwd);
+}
+
+/** Why `text` is not a complete Pi session file for `sessionId`, or undefined when it is. */
+function sessionFileProblem(text: string, sessionId: string): string | undefined {
+  if (text.length === 0) return "it is empty";
+  if (!text.endsWith("\n")) return "its last entry is cut off";
+  const lines = text.slice(0, -1).split("\n");
+  for (const [index, line] of lines.entries()) {
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      return `line ${index + 1} is not a JSON entry`;
+    }
+    const { type, id } = (entry ?? {}) as { type?: unknown; id?: unknown };
+    if (index === 0 && (type !== "session" || id !== sessionId)) return "it does not start with this session's header";
+    if (typeof type !== "string" || typeof id !== "string") return `line ${index + 1} is not a session entry`;
+  }
+  return undefined;
+}
+
+/** The model the stored session last used, if it is still usable. */
+async function lastUsedModel(options: AdapterOptions, store: SessionManager): Promise<Model<Api> | undefined> {
+  const last = store
+    .getBranch()
+    .filter((entry) => entry.type === "model_change")
+    .at(-1);
+  if (!last) return undefined;
+  const available = await options.modelRuntime.getAvailable();
+  return available.find((model) => model.provider === last.provider && model.id === last.modelId);
+}
+
+/** The user and assistant text of a session's history, as ACP replay updates in order. */
+function replayUpdates(pi: AgentSession): acp.SessionUpdate[] {
+  const texts = (content: unknown): string[] =>
+    typeof content === "string"
+      ? [content]
+      : Array.isArray(content)
+        ? content.filter((block) => block?.type === "text").map((block) => block.text as string)
+        : [];
+  return pi.messages.flatMap((message): acp.SessionUpdate[] => {
+    if (message.role !== "user" && message.role !== "assistant") return [];
+    const sessionUpdate = message.role === "user" ? "user_message_chunk" : "agent_message_chunk";
+    return texts(message.content)
+      .filter((text) => text.length > 0)
+      .map((text) => ({ sessionUpdate, content: { type: "text", text } }));
+  });
 }
 
 /** Sends updates of the session's running prompt, if one is running. */
@@ -240,7 +339,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     .onRequest("initialize", async () => ({
       protocolVersion: acp.PROTOCOL_VERSION,
       agentCapabilities: {
-        loadSession: false,
+        loadSession: true,
         promptCapabilities: { image: false, audio: false, embeddedContext: false },
         mcpCapabilities: { http: false, sse: false },
       },
@@ -248,29 +347,39 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       authMethods: [],
     }))
     .onRequest("session/new", async ({ params }) => {
-      const mcp = sessionMcpServers(params.mcpServers, {
-        callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
-        startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
-        logPath: path.join(options.agentDir, "mcp.log"),
-      });
-      const updates: UpdateSink = {};
-      const pi = await createPiSession(options, params.cwd, [mcp.extension, toolProgressExtension(updates)]);
-      let offer: ModelOffer;
+      const store = newSessionStore(options, params.cwd);
+      let session: UsherSession;
       try {
-        await mcp.ready();
-        offer = await offerModels(options.modelRuntime, pi.model);
+        session = await startSession(params.cwd, params.mcpServers, store, options.model);
       } catch (error) {
-        // No half-built session: stop it and its MCP server processes.
-        await closePiSession(pi);
-        if (error instanceof McpServerStartError) throw internalError(error.message);
+        // The client never learns this id: leave no session file behind.
+        fs.rmSync(store.getSessionFile()!, { force: true });
         throw error;
       }
-      const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, updates, offer };
-      sessions.set(session.id, session);
       return {
         sessionId: session.id,
         modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
-        configOptions: offer.configOptions,
+        configOptions: session.offer.configOptions,
+      };
+    })
+    .onRequest("session/load", async ({ params, client }) => {
+      const session = await oneLoadAtATime(params.sessionId, async () => {
+        // Already open here: replace it, so that one live Pi session writes the file.
+        const open = sessions.get(params.sessionId);
+        if (open) {
+          sessions.delete(open.id);
+          await closePiSession(open.pi);
+        }
+        const store = openSessionStore(options, params.sessionId, params.cwd);
+        const model = (await lastUsedModel(options, store)) ?? options.model;
+        return startSession(params.cwd, params.mcpServers, store, model);
+      });
+      for (const update of replayUpdates(session.pi)) {
+        await client.notify("session/update", { sessionId: session.id, update });
+      }
+      return {
+        modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
+        configOptions: session.offer.configOptions,
       };
     })
     .onRequest("session/set_config_option", async ({ params }) => {
@@ -307,6 +416,50 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       }
       return { stopReason: stopReasonOf(session.pi) };
     });
+
+  /**
+   * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
+   * session table. On failure nothing is left running: no Pi session, no MCP server process.
+   */
+  async function startSession(
+    cwd: string,
+    mcpServers: readonly acp.McpServer[],
+    store: SessionManager,
+    model: Model<Api> | undefined,
+  ): Promise<UsherSession> {
+    const mcp = sessionMcpServers(mcpServers, {
+      callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
+      startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
+      logPath: path.join(options.agentDir, "mcp.log"),
+    });
+    const updates: UpdateSink = {};
+    const pi = await createPiSession(options, cwd, [mcp.extension, toolProgressExtension(updates)], { sessionManager: store, model });
+    let offer: ModelOffer;
+    try {
+      await mcp.ready();
+      offer = await offerModels(options.modelRuntime, pi.model);
+    } catch (error) {
+      // No half-built session: stop it and its MCP server processes.
+      await closePiSession(pi);
+      if (error instanceof McpServerStartError) throw internalError(error.message);
+      throw error;
+    }
+    const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, updates, offer };
+    sessions.set(session.id, session);
+    return session;
+  }
+
+  /** Loads of one session id run one after another, so two never open the same file. */
+  const loading = new Map<string, Promise<unknown>>();
+  async function oneLoadAtATime<T>(sessionId: string, load: () => Promise<T>): Promise<T> {
+    const run = (loading.get(sessionId) ?? Promise.resolve()).catch(() => undefined).then(load);
+    loading.set(sessionId, run);
+    try {
+      return await run;
+    } finally {
+      if (loading.get(sessionId) === run) loading.delete(sessionId);
+    }
+  }
 
   /**
    * Models can become usable or unusable outside ACP (a login or an expired credential in Pi's
