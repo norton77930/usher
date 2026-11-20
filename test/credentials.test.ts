@@ -82,6 +82,34 @@ test("a key in Pi's environment makes that provider's models selectable and appe
   assert.ok(!output.includes(SECRET), "the key must not appear on stdout or stderr");
 });
 
+test("a subscription login stored in Pi's auth.json makes that provider's models selectable and appears nowhere in the output", async () => {
+  // A temporary Pi agent directory, never the real ~/.pi: the bin reads <PI_CODING_AGENT_DIR>/auth.json.
+  const piDir = tempDir("cred-pi");
+  const cwd = tempDir("cred-cwd-3");
+  const access = "sk-ant-oat01-usher-login-check-5c2e9a17f04b";
+  const refresh = "sk-ant-ort01-usher-login-check-8d61b3e2a9c7";
+  fs.writeFileSync(
+    path.join(piDir, "auth.json"),
+    JSON.stringify({ anthropic: { type: "oauth", access, refresh, expires: Date.now() + 24 * 3600_000 } }),
+  );
+  let output = "";
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
+      assert.ok(option, "a model option");
+      assert.match(option.currentValue, /^anthropic\//);
+      const values: string[] = option.options.map((o: { value: string }) => o.value);
+      assert.ok(values.length > 0 && values.every((v) => v.startsWith("anthropic/")), `only the logged-in provider: ${values.join(", ")}`);
+    });
+    output = run.all();
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.ok(output.length > 0);
+  for (const token of [access, refresh]) assert.ok(!output.includes(token), "no token on stdout or stderr");
+});
+
 test("with no credential at all, session/new succeeds with no model option and the prompt names the problem", async () => {
   const cwd = tempDir("cred-cwd-2");
   try {
@@ -92,6 +120,9 @@ test("with no credential at all, session/new succeeds with no model option and t
       assert.equal(failed?.code, -32603);
       assert.match(failed!.message, /No model is usable/);
       assert.match(failed!.message, /API key or login/);
+      // Names the providers that lack a login, among them the common ones.
+      const [, named = ""] = /Providers without an API key or login: (.*)\.$/.exec(failed!.message) ?? [];
+      for (const provider of ["anthropic", "openai", "google"]) assert.ok(named.split(", ").includes(provider), `${provider} in: ${named}`);
       assert.equal(failed!.data?.message, failed!.message);
     });
     assert.ok(!run.all().includes(SECRET));

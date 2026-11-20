@@ -35,6 +35,23 @@ test("the tools offered to the model are exactly the session MCP server's tools,
   assert.deepEqual(offered, FAKE_MCP_TOOLS.map((tool) => `mcp__fake__${tool}`).sort());
 });
 
+test("a server that also declares resources adds no tool of Pi's own: the model gets exactly the listed tools", async () => {
+  h = await startHarness();
+  const server = fakeMcpServer({ resources: true });
+  const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
+  let offered: string[] = [];
+  h.faux.setResponses([
+    (context) => {
+      offered = toolsOffered(context.messages);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+
+  assert.equal((await h.prompt(sessionId, "What can you do?")).stopReason, "end_turn");
+
+  assert.deepEqual(offered, FAKE_MCP_TOOLS.map((tool) => `mcp__fake__${tool}`).sort());
+});
+
 test("a session with no MCP servers offers the model no tools at all", async () => {
   h = await startHarness();
   const { sessionId } = await h.newSession({ mcpServers: [] });
@@ -202,6 +219,18 @@ test("session/new fails naming the server when an MCP server exits before answer
     assertNamesServer(error, /MCP server "hallpass" failed to start: .*exited before answering MCP initialize[\s\S]*cannot reach the browser/),
   );
   assert.equal(server.starts().length, 1);
+});
+
+test("an env value an MCP server prints before it fails is replaced in the error that names the server", async () => {
+  h = await startHarness();
+  const secret = "hp-panel-token-3f9a7c21d84e6b05";
+  const server = fakeMcpServer({ name: "hallpass", mode: "leak", secret });
+  await assert.rejects(h.newSession({ mcpServers: [server.entry] }), (error: any) => {
+    assertNamesServer(error, /MCP server "hallpass" failed to start: [\s\S]*login refused for token \[redacted\]/);
+    assert.ok(!JSON.stringify(error).includes(secret), "the env value is not in the error");
+    return true;
+  });
+  assert.ok(!h.agentOutput().includes(secret), "the env value never reaches the wire");
 });
 
 test("session/new fails naming the server when its command cannot be started", async () => {

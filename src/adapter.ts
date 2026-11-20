@@ -384,6 +384,35 @@ function internalError(message: string): acp.RequestError {
   return new acp.RequestError(-32603, message, { message });
 }
 
+/** A model error's text sent to the client, at most (longer text is cut, with a trailing "…"). */
+const MODEL_ERROR_CHARS = 500;
+
+/**
+ * Patterns of credential values in a provider's error text (often a raw HTTP body). Usher holds
+ * no credential values itself (Pi's model runtime does), so it cannot replace known values; this
+ * is a mitigation for common shapes, not a guarantee.
+ */
+const CREDENTIAL_PATTERNS: [RegExp, string][] = [
+  // Authorization: Bearer <token>
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]"],
+  // JSON fields and headers named like a credential: "api_key": "...", x-api-key: ...
+  [
+    /((?:api[_-]?key|x-api-key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|token)["']?\s*[:=]\s*["']?)[^"'\s,;}]{8,}/gi,
+    "$1[redacted]",
+  ],
+  // Common key prefixes: OpenAI / Anthropic (sk-), xAI, Groq, Google, AWS, GitHub, GitLab, Hugging Face, Perplexity, Slack.
+  [
+    /\b(?:sk-|sk_|rk_|xai-|gsk_|AIza|AKIA|ASIA|ghp_|gho_|ghu_|ghs_|github_pat_|glpat-|hf_|pplx-|xox[abprs]-)[A-Za-z0-9_-]{8,}/g,
+    "[redacted]",
+  ],
+];
+
+/** A model error's text as the client may see it: credential-shaped values replaced, then capped. */
+function clientSafeModelError(text: string): string {
+  const redacted = CREDENTIAL_PATTERNS.reduce((t, [pattern, replacement]) => t.replace(pattern, replacement), text);
+  return redacted.length > MODEL_ERROR_CHARS ? `${redacted.slice(0, MODEL_ERROR_CHARS)}…` : redacted;
+}
+
 /** The ACP stop reason of a finished Pi run, or a JSON-RPC error for a failed one. */
 function stopReasonOf(pi: AgentSession): acp.StopReason {
   const last = [...pi.messages].reverse().find((m) => m.role === "assistant");
@@ -396,7 +425,7 @@ function stopReasonOf(pi: AgentSession): acp.StopReason {
     case "aborted":
       return "cancelled";
     case "error":
-      throw internalError(last.errorMessage ?? "The model request failed.");
+      throw internalError(last.errorMessage ? clientSafeModelError(last.errorMessage) : "The model request failed.");
     default:
       throw internalError(`Unexpected model stop reason: ${last.stopReason}`);
   }
@@ -538,6 +567,9 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     cancelled.addEventListener("abort", abortRun, { once: true });
     try {
       await session.pi.prompt(promptText(prompt), {
+        // The user's text goes to the model verbatim: never run as a Pi command ("/mcp") or
+        // expanded as a skill or prompt template.
+        expandPromptTemplates: false,
         // Pi forgets an abort requested before its run is marked started (during its input
         // hooks and auth check). Once started, an abort aborts the run as soon as it exists.
         preflightResult: (disposition) => {

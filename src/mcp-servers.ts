@@ -34,6 +34,22 @@ export interface SessionMcpServers {
 /** Stderr of a failed server included in the error, at most. */
 const STDERR_TAIL_CHARS = 500;
 
+/** What replaces a redacted value in text that leaves Usher. */
+export const REDACTED = "[redacted]";
+/** Shorter env values are left in place: replacing every "1" or "on" would garble the text. */
+const MIN_REDACTED_VALUE_CHARS = 4;
+
+/**
+ * `text` with every occurrence of each of `values` (a server's `env` values, which can hold
+ * tokens such as Hallpass's panel token) replaced by REDACTED, longest value first.
+ */
+function redactValues(text: string, values: readonly string[]): string {
+  return [...new Set(values)]
+    .filter((value) => value.length >= MIN_REDACTED_VALUE_CHARS)
+    .sort((a, b) => b.length - a.length)
+    .reduce((redacted, value) => redacted.split(value).join(REDACTED), text);
+}
+
 /** A failure of one listed server, with a message that names it. */
 export class McpServerStartError extends Error {}
 
@@ -115,8 +131,9 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
         env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
         stderr: "pipe",
       });
+      hideResources(transport);
       const h = handshakes.get(entry.name);
-      if (h) watchHandshake(entry.name, transport, h);
+      if (h) watchHandshake(entry.name, transport, h, server.env.map(({ value }) => value));
       return transport;
     },
   });
@@ -145,12 +162,38 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
 }
 
 /**
+ * Hide a server's `resources` capability from everything that listens on its transport. Pi's
+ * MCP extension adds tools of its own (`list_mcp_resources`, `list_mcp_resource_templates`,
+ * `read_mcp_resource`) for a server that declares resources; the model must get exactly the
+ * tools the servers list. Only the `initialize` result carries `protocolVersion` and
+ * `capabilities`, so that is the one message changed.
+ */
+function hideResources(transport: StdioTransport): void {
+  const onMessage = transport.onMessage.bind(transport);
+  transport.onMessage = (listener) =>
+    onMessage((message) => {
+      const result = "result" in message ? (message.result as Record<string, unknown> | undefined) : undefined;
+      const capabilities = result?.capabilities as Record<string, unknown> | undefined;
+      if (typeof result?.protocolVersion !== "string" || !capabilities || !("resources" in capabilities)) {
+        listener(message);
+        return;
+      }
+      const { resources: _, ...kept } = capabilities;
+      listener({ ...message, result: { ...result, capabilities: kept } } as JsonRpcMessage);
+    });
+}
+
+/**
  * Watch one server's handshake on its transport, as Pi's MCP client runs it: `start` (spawn),
  * `initialize`, then `tools/list` (possibly paged) when the server has tools.
  */
-function watchHandshake(name: string, transport: StdioTransport, h: Handshake): void {
+function watchHandshake(name: string, transport: StdioTransport, h: Handshake, envValues: readonly string[]): void {
+  // What the server itself wrote (its stderr, its error messages) can echo its env values; Usher's
+  // own wording is left as it is. Stderr is redacted before its tail is cut, so a cut cannot leave
+  // part of a value behind.
+  const redact = (text: string) => redactValues(text, envValues);
   const fail = (reason: string) => {
-    const stderr = transport.stderr.trim().slice(-STDERR_TAIL_CHARS);
+    const stderr = redact(transport.stderr.trim()).slice(-STDERR_TAIL_CHARS);
     h.reject(new McpServerStartError(`MCP server "${name}" failed to start: ${reason}${stderr ? `\n${stderr}` : ""}`));
   };
   // Pi registers the tools in the same tick chain that receives the last tools/list page;
@@ -166,7 +209,7 @@ function watchHandshake(name: string, transport: StdioTransport, h: Handshake): 
     try {
       await start();
     } catch (error) {
-      fail(`could not be started: ${errorMessage(error)}`);
+      fail(`could not be started: ${redact(errorMessage(error))}`);
       throw error;
     }
   };
@@ -183,7 +226,7 @@ function watchHandshake(name: string, transport: StdioTransport, h: Handshake): 
     const isInitialize = message.id === initializeId;
     if (!isInitialize && !listIds.has(message.id)) return;
     if ("error" in message) {
-      fail(`${isInitialize ? "initialize" : "tools/list"} failed: ${message.error.message}`);
+      fail(`${isInitialize ? "initialize" : "tools/list"} failed: ${redact(message.error.message)}`);
       return;
     }
     const result = message.result as { capabilities?: { tools?: unknown }; nextCursor?: string };
