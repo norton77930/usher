@@ -50,6 +50,15 @@ function redactValues(text: string, values: readonly string[]): string {
     .reduce((redacted, value) => redacted.split(value).join(REDACTED), text);
 }
 
+/**
+ * Redaction for text that leaves Usher toward the client from a session with these MCP servers:
+ * every `env` value of its stdio servers is replaced, as during their startup.
+ */
+export function envValueRedactor(servers: readonly acp.McpServer[]): (text: string) => string {
+  const values = servers.flatMap((server) => ("env" in server && Array.isArray(server.env) ? server.env.map(({ value }) => value) : []));
+  return (text) => redactValues(text, values);
+}
+
 /** A failure of one listed server, with a message that names it. */
 export class McpServerStartError extends Error {}
 

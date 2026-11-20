@@ -13,7 +13,10 @@
 //   cancels the request, and still answers once released (a late result).
 // - FAKE_MCP_MODE: `exit` exits with an error before answering anything; `silent` never
 //   answers `initialize`; `leak` writes the value of FAKE_MCP_SECRET to stderr, then exits with
-//   an error before answering anything. Unset: a working server.
+//   an error before answering anything; `leak-on-restart` works the first time it starts, and
+//   every later start (another `start` already in FAKE_MCP_RECORD) behaves like `leak`. Unset: a
+//   working server.
+// - FAKE_MCP_IGNORE_EOF=1: keep running after the client closes stdin, until killed.
 // - FAKE_MCP_INIT_DELAY_MS: answer `initialize` this long after it arrived. The server records
 //   `{"event":"initialize"}` when the request arrives and `{"event":"initialized"}` when it answers.
 // - FAKE_MCP_RESOURCES=1: also declare the `resources` capability (and answer `resources/list`).
@@ -29,13 +32,14 @@ function record(entry: Record<string, unknown>): void {
   if (recordFile) fs.appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
 }
 
+const restarted = recordFile !== undefined && fs.existsSync(recordFile) && fs.readFileSync(recordFile, "utf8").includes('"event":"start"');
 record({ event: "start", pid: process.pid, parentMarker: process.env.USHER_TEST_PARENT_MARKER ?? null });
 
 if (mode === "exit") {
   process.stderr.write("fake-mcp: cannot reach the browser (scripted startup failure)\n");
   process.exit(3);
 }
-if (mode === "leak") {
+if (mode === "leak" || (mode === "leak-on-restart" && restarted)) {
   process.stderr.write(`fake-mcp: login refused for token ${process.env.FAKE_MCP_SECRET ?? ""}\n`);
   process.exit(3);
 }
@@ -176,5 +180,8 @@ rl.on("line", (line) => {
     send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Method not found" } });
   }
 });
-// Exit when the client closes stdin, like a well-behaved stdio server.
-rl.on("close", () => process.exit(0));
+// Exit when the client closes stdin, like a well-behaved stdio server; a stubborn one stays until killed.
+rl.on("close", () => {
+  if (process.env.FAKE_MCP_IGNORE_EOF === "1") setInterval(() => undefined, 60_000);
+  else process.exit(0);
+});

@@ -10,6 +10,7 @@ import {
   isRunning,
   startHarness,
   toolsOffered,
+  waitUntil,
   type Harness,
 } from "./harness.ts";
 
@@ -230,6 +231,35 @@ test("an env value an MCP server prints before it fails is replaced in the error
     assert.ok(!JSON.stringify(error).includes(secret), "the env value is not in the error");
     return true;
   });
+  assert.ok(!h.agentOutput().includes(secret), "the env value never reaches the wire");
+});
+
+test("an env value an MCP server prints when it fails to restart is replaced in the failed tool call update", async () => {
+  h = await startHarness();
+  const secret = "hp-panel-token-9c4e1b7a20f35d68";
+  const server = fakeMcpServer({ name: "hallpass", mode: "leak-on-restart", secret });
+  const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
+  await h.agent.request("session/set_mode", { sessionId, modeId: "auto" });
+  // The server dies during a call: that call fails once Pi has seen the connection close, so the
+  // next call reconnects, which starts the server again.
+  h.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("mcp__hallpass__hold", {}, { id: "call_1" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage([fauxToolCall("mcp__hallpass__navigate", { url: "https://b.example" }, { id: "call_2" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage("The browser is gone."),
+  ]);
+  const prompt = h.prompt(sessionId, "Open the page");
+  prompt.catch(() => undefined);
+  await waitUntil("the hold call to reach the server", () => server.calls().length === 1);
+  const [first] = server.starts();
+  process.kill(first.pid);
+
+  assert.equal((await prompt).stopReason, "end_turn");
+
+  assert.ok(server.starts().length >= 2, "the server was started again");
+  const failed = toolUpdates(h.updatesFor(sessionId)).calls.filter((u) => u.status === "failed");
+  const texts = JSON.stringify(failed.map((u) => u.content));
+  assert.match(texts, /failed to connect[\s\S]*login refused for token \[redacted\]/, "the restart failure reaches the client, redacted");
+  assert.ok(!texts.includes(secret), "the env value is not in the failed tool call update");
   assert.ok(!h.agentOutput().includes(secret), "the env value never reaches the wire");
 });
 

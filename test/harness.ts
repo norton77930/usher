@@ -58,11 +58,20 @@ export interface FakeMcpServer {
 /**
  * A fake browser MCP server (test/fake-mcp-server.ts). `mode`: `exit` fails before
  * answering anything, `silent` never answers `initialize`, `leak` prints `secret` to stderr and
- * fails before answering anything. `initDelayMs`: the server answers `initialize` that long after
- * it arrived. `resources`: the server also declares the `resources` capability.
+ * fails before answering anything, `leak-on-restart` works when it first starts and acts like
+ * `leak` on every later start. `initDelayMs`: the server answers `initialize` that long after
+ * it arrived. `resources`: the server also declares the `resources` capability. `ignoreEof`: the
+ * server keeps running after its stdin closes, until it is killed.
  */
 export function fakeMcpServer(
-  options: { name?: string; mode?: "exit" | "silent" | "leak"; secret?: string; initDelayMs?: number; resources?: boolean } = {},
+  options: {
+    name?: string;
+    mode?: "exit" | "silent" | "leak" | "leak-on-restart";
+    secret?: string;
+    initDelayMs?: number;
+    resources?: boolean;
+    ignoreEof?: boolean;
+  } = {},
 ): FakeMcpServer {
   const recordFile = path.join(tempDir("mcp"), "record.jsonl");
   const env = [{ name: "FAKE_MCP_RECORD", value: recordFile }];
@@ -70,6 +79,7 @@ export function fakeMcpServer(
   if (options.secret) env.push({ name: "FAKE_MCP_SECRET", value: options.secret });
   if (options.initDelayMs) env.push({ name: "FAKE_MCP_INIT_DELAY_MS", value: String(options.initDelayMs) });
   if (options.resources) env.push({ name: "FAKE_MCP_RESOURCES", value: "1" });
+  if (options.ignoreEof) env.push({ name: "FAKE_MCP_IGNORE_EOF", value: "1" });
   const read = (): Record<string, any>[] =>
     fs.existsSync(recordFile)
       ? fs
