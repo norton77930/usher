@@ -4,10 +4,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as acp from "@agentclientprotocol/sdk";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { fauxProvider, type FauxProviderHandle, type Provider } from "@earendil-works/pi-ai";
-import { serveAcp } from "../src/adapter.ts";
+import { serveAcp, type AdapterOptions } from "../src/adapter.ts";
 import { browserProfile, type Profile } from "../src/profile.ts";
 
 export { fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
@@ -27,6 +28,78 @@ export function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), `usher-test-${prefix}-`));
 }
 
+/** The tools `test/fake-mcp-server.ts` offers, as the server names them. */
+export const FAKE_MCP_TOOLS = ["navigate", "click", "get_page_text", "screenshot", "find_missing", "wait"];
+
+/** The image the fake `screenshot` tool returns (same value as in fake-mcp-server.ts). */
+export const FAKE_SCREENSHOT_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+// Set in the test process, so a fake server can show it inherited the agent's environment.
+process.env.USHER_TEST_PARENT_MARKER = "inherited";
+
+export interface FakeMcpServer {
+  /** The `session/new` entry, in the shape Hallpass sends (stdio, `env` as an array). */
+  entry: acp.McpServerStdio;
+  /** Tool calls the server ran, in order. */
+  calls(): { tool: string; arguments: Record<string, unknown> }[];
+  /** Process starts the server recorded, in order. */
+  starts(): { pid: number; parentMarker: string | null }[];
+}
+
+/**
+ * A fake browser MCP server (test/fake-mcp-server.ts). `mode`: `exit` fails before
+ * answering anything, `silent` never answers `initialize`.
+ */
+export function fakeMcpServer(options: { name?: string; mode?: "exit" | "silent" } = {}): FakeMcpServer {
+  const recordFile = path.join(tempDir("mcp"), "record.jsonl");
+  const env = [{ name: "FAKE_MCP_RECORD", value: recordFile }];
+  if (options.mode) env.push({ name: "FAKE_MCP_MODE", value: options.mode });
+  const read = (): Record<string, any>[] =>
+    fs.existsSync(recordFile)
+      ? fs
+          .readFileSync(recordFile, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line))
+      : [];
+  return {
+    entry: {
+      name: options.name ?? "fake",
+      command: process.execPath,
+      args: [fileURLToPath(new URL("./fake-mcp-server.ts", import.meta.url))],
+      env,
+    },
+    calls: () => read().filter((e) => e.event === "call").map(({ tool, arguments: args }) => ({ tool, arguments: args })),
+    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker }) => ({ pid, parentMarker })),
+  };
+}
+
+/** Whether a process with this id is still running. */
+export function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The names of the tools declared to the model in a request: Pi declares tools through
+ * `toolsAdded` / `toolsRemoved` on system messages, so replay them in order.
+ */
+export function toolsOffered(messages: readonly { role: string }[]): string[] {
+  const tools = new Set<string>();
+  for (const m of messages) {
+    if (m.role !== "system") continue;
+    const s = m as { toolsAdded?: { name: string }[]; toolsRemoved?: { name: string }[] };
+    for (const t of s.toolsRemoved ?? []) tools.delete(t.name);
+    for (const t of s.toolsAdded ?? []) tools.add(t.name);
+  }
+  return [...tools].sort();
+}
+
 // Keep the suite offline and credential-free whatever the developer's shell holds: Pi
 // reads provider keys from environment variables, so drop the ones that look like keys.
 for (const name of Object.keys(process.env)) {
@@ -41,6 +114,8 @@ export interface HarnessOptions {
    */
   models?: "default" | "none";
   profile?: Profile;
+  /** MCP timeouts passed to the adapter (defaults: the production values). */
+  mcp?: AdapterOptions["mcp"];
   /** Register more client-side handlers (for example `session/request_permission`). */
   configureClient?: (app: acp.ClientApp) => acp.ClientApp;
 }
@@ -126,6 +201,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     modelRuntime,
     model: noModels ? undefined : faux.getModel("faux-1"),
     agentDir,
+    mcp: options.mcp,
   });
 
   const updates: acp.SessionNotification[] = [];
@@ -166,7 +242,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     async close() {
       clientConnection.close();
       agentConnection.close();
-      await agentConnection.closed;
+      await agentConnection.stopped;
       for (const dir of [agentDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
     },
   };

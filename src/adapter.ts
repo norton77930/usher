@@ -2,13 +2,14 @@
 // a Pi session built from a profile. It knows nothing about browsers.
 //
 // Where later work plugs in:
-// - createPiSession(): how a Pi session is built (MCP servers, extensions such as the
-//   permission hook, persistent session storage).
+// - createPiSession(): how a Pi session is built (extensions such as the permission hook,
+//   persistent session storage). The session's MCP servers come from mcp-servers.ts.
 // - toSessionUpdate(): how Pi session events become ACP `session/update` notifications.
 // - AdapterOptions.modelRuntime / model: which models a session can use. model-options.ts
 //   turns them into the ACP model option and the missing-credential error.
 // - serveAcp(): the table of ACP methods. Unregistered methods answer "method not found".
 import fs from "node:fs";
+import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import {
   createAgentSession,
@@ -23,6 +24,7 @@ import {
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { Profile } from "./profile.ts";
+import { MCP_CALL_TIMEOUT_SECONDS, MCP_STARTUP_TIMEOUT_MS, McpServerStartError, sessionMcpServers } from "./mcp-servers.ts";
 
 export interface AdapterOptions {
   /** The agent flavour every session is built from. */
@@ -36,6 +38,8 @@ export interface AdapterOptions {
   model?: Model<Api>;
   /** Usher-owned Pi agent directory. Never the user's `~/.pi/agent`. */
   agentDir: string;
+  /** MCP timeouts. Defaults: 600 s per call, 30 s for a server to start and list its tools. */
+  mcp?: { callTimeoutSeconds?: number; startupTimeoutMs?: number };
 }
 
 /** One ACP session and the Pi session behind it. */
@@ -43,6 +47,8 @@ interface UsherSession {
   id: string;
   pi: AgentSession;
   modeId: string;
+  /** Where Pi extensions of this session send updates during a prompt. */
+  updates: UpdateSink;
   /** The model offer the client last saw: sent in a response or in `config_option_update`. */
   offer: ModelOffer;
 }
@@ -56,11 +62,13 @@ const USHER_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.jso
  * Build a Pi session for `profile` that loads nothing implicitly from disk: no extensions,
  * skills, prompt templates, themes, context files, settings or system prompt files.
  */
-async function createPiSession(options: AdapterOptions, cwd: string): Promise<AgentSession> {
+async function createPiSession(
+  options: AdapterOptions,
+  cwd: string,
+  extensionFactories: ExtensionFactory[],
+): Promise<AgentSession> {
   const { profile } = options;
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
-  // Pi extensions for this session (later: MCP servers, permission hook).
-  const extensionFactories: ExtensionFactory[] = [];
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir: options.agentDir,
@@ -88,14 +96,90 @@ async function createPiSession(options: AdapterOptions, cwd: string): Promise<Ag
     noTools: profile.builtinTools.length === 0 ? "builtin" : undefined,
     excludeTools: PI_BUILTIN_TOOLS.filter((name) => !profile.builtinTools.includes(name)),
   });
+  // Starts the extensions (session_start), which connects the MCP servers.
+  await session.bindExtensions({});
   return session;
+}
+
+/** Stop a Pi session: abort its run, let extensions shut down (MCP servers stop), dispose it. */
+async function closePiSession(pi: AgentSession): Promise<void> {
+  try {
+    await pi.abort();
+    await pi.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  } finally {
+    pi.dispose();
+  }
+}
+
+/** Sends updates of the session's running prompt, if one is running. */
+interface UpdateSink {
+  send?: (update: acp.SessionUpdate) => void;
+}
+
+/**
+ * Reports a tool call as `in_progress` when it is about to run. Pi announces the call
+ * (`tool_execution_start`, sent as a pending `tool_call`) before its `tool_call` hooks run;
+ * this hook belongs last in the extension list, so any earlier hook that blocks the call
+ * (a permission prompt) keeps it from being reported as running.
+ */
+function toolProgressExtension(sink: UpdateSink): ExtensionFactory {
+  return (pi) => {
+    pi.on("tool_call", (event) => {
+      sink.send?.({ sessionUpdate: "tool_call_update", toolCallId: event.toolCallId, status: "in_progress" });
+      return undefined;
+    });
+  };
+}
+
+/** ACP title of a tool: `<server> - <tool> (MCP)` for MCP tools, else the tool's name. */
+function toolTitle(pi: AgentSession, toolName: string): string {
+  const namespace = pi.getAllTools().find((tool) => tool.name === toolName)?.namespace;
+  const server = namespace?.aliases?.[0];
+  if (namespace && server && toolName.startsWith(`${namespace.name}__`)) {
+    return `${server} - ${toolName.slice(namespace.name.length + 2)} (MCP)`;
+  }
+  return toolName;
+}
+
+/** A Pi tool result's text and image blocks as ACP tool call content. */
+function toolCallContent(content: unknown): acp.ToolCallContent[] {
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((block): acp.ToolCallContent[] => {
+    if (block?.type === "text") return [{ type: "content", content: { type: "text", text: block.text } }];
+    if (block?.type === "image") {
+      return [{ type: "content", content: { type: "image", data: block.data, mimeType: block.mimeType } }];
+    }
+    return [];
+  });
 }
 
 /**
  * Map one Pi session event to the ACP update it produces, if any. Events Pi emits for the
- * system and user messages, turn boundaries and settling produce nothing.
+ * system and user messages, turn boundaries and settling produce nothing. `titleOf` names a
+ * tool for a `tool_call` announcement.
  */
-export function toSessionUpdate(event: AgentSessionEvent): acp.SessionUpdate | undefined {
+export function toSessionUpdate(
+  event: AgentSessionEvent,
+  titleOf: (toolName: string) => string = (name) => name,
+): acp.SessionUpdate | undefined {
+  if (event.type === "tool_execution_start") {
+    return {
+      sessionUpdate: "tool_call",
+      toolCallId: event.toolCallId,
+      title: titleOf(event.toolName),
+      kind: "other",
+      status: "pending",
+      rawInput: event.args,
+    };
+  }
+  if (event.type === "tool_execution_end") {
+    return {
+      sessionUpdate: "tool_call_update",
+      toolCallId: event.toolCallId,
+      status: event.isError ? "failed" : "completed",
+      content: toolCallContent(event.result?.content),
+    };
+  }
   if (event.type === "message_update") {
     const e = event.assistantMessageEvent;
     if (e.type === "text_delta") {
@@ -143,8 +227,11 @@ function stopReasonOf(pi: AgentSession): acp.StopReason {
   }
 }
 
+/** The ACP connection, plus `stopped`: settles after it closed and every session (and its MCP servers) stopped. */
+export type UsherConnection = acp.AgentConnection & { stopped: Promise<void> };
+
 /** Serve ACP on `stream` until the connection closes. */
-export function serveAcp(stream: acp.Stream, options: AdapterOptions): acp.AgentConnection {
+export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConnection {
   const { profile } = options;
   const sessions = new Map<string, UsherSession>();
 
@@ -161,9 +248,24 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): acp.Agent
       authMethods: [],
     }))
     .onRequest("session/new", async ({ params }) => {
-      const pi = await createPiSession(options, params.cwd);
-      const offer = await offerModels(options.modelRuntime, pi.model);
-      const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, offer };
+      const mcp = sessionMcpServers(params.mcpServers, {
+        callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
+        startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
+        logPath: path.join(options.agentDir, "mcp.log"),
+      });
+      const updates: UpdateSink = {};
+      const pi = await createPiSession(options, params.cwd, [mcp.extension, toolProgressExtension(updates)]);
+      let offer: ModelOffer;
+      try {
+        await mcp.ready();
+        offer = await offerModels(options.modelRuntime, pi.model);
+      } catch (error) {
+        // No half-built session: stop it and its MCP server processes.
+        await closePiSession(pi);
+        if (error instanceof McpServerStartError) throw internalError(error.message);
+        throw error;
+      }
+      const session: UsherSession = { id: pi.sessionId, pi, modeId: profile.modes.currentModeId, updates, offer };
       sessions.set(session.id, session);
       return {
         sessionId: session.id,
@@ -186,10 +288,13 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): acp.Agent
       if (problem) throw internalError(problem);
       // Updates go out in event order, and all of them before the prompt response.
       let sent: Promise<void> = Promise.resolve();
-      const unsubscribe = session.pi.subscribe((event) => {
-        const update = toSessionUpdate(event);
-        if (!update) return;
+      const send = (update: acp.SessionUpdate) => {
         sent = sent.then(() => client.notify("session/update", { sessionId: session.id, update }));
+      };
+      session.updates.send = send;
+      const unsubscribe = session.pi.subscribe((event) => {
+        const update = toSessionUpdate(event, (toolName) => toolTitle(session.pi, toolName));
+        if (update) send(update);
       });
       try {
         await session.pi.prompt(promptText(params.prompt));
@@ -197,6 +302,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): acp.Agent
         throw internalError(error instanceof Error ? error.message : String(error));
       } finally {
         unsubscribe();
+        session.updates.send = undefined;
         await sent;
       }
       return { stopReason: stopReasonOf(session.pi) };
@@ -226,9 +332,10 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): acp.Agent
   }
 
   const connection = app.connect(stream);
-  void connection.closed.then(() => {
-    for (const session of sessions.values()) session.pi.dispose();
+  const stopped = connection.closed.then(async () => {
+    const open = [...sessions.values()];
     sessions.clear();
+    await Promise.allSettled(open.map((session) => closePiSession(session.pi)));
   });
-  return connection;
+  return Object.assign(connection, { stopped });
 }
