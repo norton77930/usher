@@ -316,8 +316,8 @@ function toolCallContent(content: unknown): acp.ToolCallContent[] {
 
 /**
  * A tool call update as the client may see it: `redact` applied to its title and its text
- * content, the text an MCP server authors (tool names, results, error messages, Pi's reports of
- * a failed reconnect with the server's stderr). Other updates pass unchanged.
+ * content, the text an MCP server authors (tool names, results, error messages). A server's stderr
+ * never gets here: it goes to the MCP log only (mcp-servers.ts). Other updates pass unchanged.
  */
 function redactToolCall<T extends acp.SessionUpdate | acp.ToolCallUpdate>(update: T, redact: Redact): T {
   if ("sessionUpdate" in update && update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return update;

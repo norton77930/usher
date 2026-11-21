@@ -6,9 +6,14 @@
 // each server's handshake on its transport: `ready()` resolves once every server answered
 // MCP `initialize` and listed its tools, and rejects naming the first server that could not
 // be started, closed early, answered with an error or did not answer in time.
+//
+// A server's stderr goes to the MCP log file and nowhere else (LoggedStdioTransport): never to
+// the client, the model, or Usher's own stdout and stderr.
+import fs from "node:fs";
+import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import { createMcpExtension, type ExtensionFactory, type McpServerEntry } from "@earendil-works/pi-coding-agent";
-import { StdioTransport, type JsonRpcMessage } from "@earendil-works/pi-mcp";
+import { StdioTransport, type JsonRpcMessage, type StdioTransportOptions } from "@earendil-works/pi-mcp";
 
 /** MCP tool calls may wait minutes for the owner's consent in the browser. */
 export const MCP_CALL_TIMEOUT_SECONDS = 600;
@@ -20,7 +25,7 @@ export interface McpConnectOptions {
   callTimeoutSeconds: number;
   /** How long a server may take to answer `initialize` and list its tools. */
   startupTimeoutMs: number;
-  /** File Pi appends server log notifications to. */
+  /** File Pi appends server log notifications to, and Usher every server's stderr. */
   logPath: string;
 }
 
@@ -31,8 +36,76 @@ export interface SessionMcpServers {
   ready(): Promise<void>;
 }
 
-/** Stderr of a failed server included in the error, at most. */
-const STDERR_TAIL_CHARS = 500;
+/** What a report of a failed server says in place of its stderr. */
+export const STDERR_IN_LOG = "Any stderr output of the server is in mcp.log in Usher's home directory.";
+
+/** A line of stderr longer than this is logged in parts, so a server cannot grow it without bound. */
+const MAX_STDERR_LINE_CHARS = 64 * 1024;
+
+/**
+ * One server's stderr, appended to the MCP log file a whole line at a time, in the format of the
+ * log lines Pi writes there (`<time> [<server>] <level> <text>`). Write errors are ignored: the log
+ * is best effort, and nothing about it may reach Usher's own stdout or stderr.
+ */
+class StderrLog {
+  private readonly file: string;
+  private readonly server: string;
+  private partial = "";
+  private dirReady = false;
+
+  constructor(file: string, server: string) {
+    this.file = file;
+    this.server = server;
+  }
+
+  write(chunk: string): void {
+    const lines = (this.partial + chunk).split(/\r?\n/);
+    this.partial = lines.pop() ?? "";
+    if (this.partial.length > MAX_STDERR_LINE_CHARS) {
+      lines.push(this.partial);
+      this.partial = "";
+    }
+    this.append(lines);
+  }
+
+  /** The server's stderr ended: log a last line that had no newline. */
+  end(): void {
+    this.append([this.partial]);
+    this.partial = "";
+  }
+
+  private append(lines: readonly string[]): void {
+    const kept = lines.filter((line) => line.trim().length > 0);
+    if (kept.length === 0) return;
+    const now = new Date().toISOString();
+    try {
+      if (!this.dirReady) {
+        fs.mkdirSync(path.dirname(this.file), { recursive: true });
+        this.dirReady = true;
+      }
+      fs.appendFileSync(this.file, kept.map((line) => `${now} [${this.server}] stderr ${line}\n`).join(""));
+    } catch {
+      // Ignore: the log is best effort.
+    }
+  }
+}
+
+/**
+ * Usher's stdio transport for a server: its stderr is piped (never inherited into Usher's own
+ * stderr) into the MCP log, and `stderr`, the only place Pi reads it from to build its failure
+ * reports (a failed connect or reconnect, a dropped connection), gives STDERR_IN_LOG instead. So
+ * no stderr text reaches the client or the model, whatever Pi builds from it.
+ */
+class LoggedStdioTransport extends StdioTransport {
+  constructor(options: Omit<StdioTransportOptions, "stderr" | "onStderr">, log: StderrLog) {
+    super({ ...options, stderr: "pipe", onStderr: (chunk) => log.write(chunk) });
+    this.onClose(() => log.end());
+  }
+
+  override get stderr(): string {
+    return STDERR_IN_LOG;
+  }
+}
 
 /** What replaces a redacted value in text that leaves Usher. */
 export const REDACTED = "[redacted]";
@@ -133,13 +206,15 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
     createTransport: (entry, cwd) => {
       const server = stdio.find((s) => s.name === entry.name);
       if (!server) throw new Error(`MCP server "${entry.name}" was not listed in session/new`);
-      const transport = new StdioTransport({
-        command: server.command,
-        args: server.args,
-        cwd,
-        env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
-        stderr: "pipe",
-      });
+      const transport = new LoggedStdioTransport(
+        {
+          command: server.command,
+          args: server.args,
+          cwd,
+          env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
+        },
+        new StderrLog(options.logPath, server.name),
+      );
       hideResources(transport);
       const h = handshakes.get(entry.name);
       if (h) watchHandshake(entry.name, transport, h, server.env.map(({ value }) => value));
@@ -197,13 +272,11 @@ function hideResources(transport: StdioTransport): void {
  * `initialize`, then `tools/list` (possibly paged) when the server has tools.
  */
 function watchHandshake(name: string, transport: StdioTransport, h: Handshake, envValues: readonly string[]): void {
-  // What the server itself wrote (its stderr, its error messages) can echo its env values; Usher's
-  // own wording is left as it is. Stderr is redacted before its tail is cut, so a cut cannot leave
-  // part of a value behind.
+  // The server's error messages (and a spawn error naming its command) can echo its env values;
+  // Usher's own wording is left as it is. Its stderr is never included: it is in the log.
   const redact = (text: string) => redactValues(text, envValues);
   const fail = (reason: string) => {
-    const stderr = redact(transport.stderr.trim()).slice(-STDERR_TAIL_CHARS);
-    h.reject(new McpServerStartError(`MCP server "${name}" failed to start: ${reason}${stderr ? `\n${stderr}` : ""}`));
+    h.reject(new McpServerStartError(`MCP server "${name}" failed to start: ${reason}. ${STDERR_IN_LOG}`));
   };
   // Pi registers the tools in the same tick chain that receives the last tools/list page;
   // resolving after setImmediate lets that finish first.

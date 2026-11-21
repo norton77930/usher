@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
@@ -213,54 +215,106 @@ function assertNamesServer(error: { code: number; message: string; data: { messa
   return true;
 }
 
-test("session/new fails naming the server when an MCP server exits before answering initialize", async () => {
+/** Usher's MCP log: every server's stderr, in full. */
+function mcpLog(): string {
+  const file = path.join(h.agentDir, "mcp.log");
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+}
+
+test("session/new fails naming the server when an MCP server exits before answering initialize; its stderr goes to mcp.log only", async () => {
   h = await startHarness();
   const server = fakeMcpServer({ name: "hallpass", mode: "exit" });
   await assert.rejects(h.newSession({ mcpServers: [server.entry] }), (error: any) =>
-    assertNamesServer(error, /MCP server "hallpass" failed to start: .*exited before answering MCP initialize[\s\S]*cannot reach the browser/),
+    assertNamesServer(error, /^MCP server "hallpass" failed to start: it exited before answering MCP initialize\. .*mcp\.log/),
   );
   assert.equal(server.starts().length, 1);
+  assert.doesNotMatch(h.agentOutput(), /cannot reach the browser/, "the server's stderr never reaches the client");
+  assert.match(mcpLog(), /\[hallpass\] stderr fake-mcp: cannot reach the browser \(scripted startup failure\)/);
 });
 
-test("an env value an MCP server prints before it fails is replaced in the error that names the server", async () => {
+test("the stderr of an MCP server that fails to start, env values included, reaches mcp.log and never the client", async () => {
   h = await startHarness();
   const secret = "hp-panel-token-3f9a7c21d84e6b05";
   const server = fakeMcpServer({ name: "hallpass", mode: "leak", secret });
-  await assert.rejects(h.newSession({ mcpServers: [server.entry] }), (error: any) => {
-    assertNamesServer(error, /MCP server "hallpass" failed to start: [\s\S]*login refused for token \[redacted\]/);
-    assert.ok(!JSON.stringify(error).includes(secret), "the env value is not in the error");
-    return true;
-  });
+  await assert.rejects(h.newSession({ mcpServers: [server.entry] }), (error: any) =>
+    assertNamesServer(error, /^MCP server "hallpass" failed to start: .*mcp\.log/),
+  );
+  assert.doesNotMatch(h.agentOutput(), /login refused/, "the server's stderr never reaches the client");
   assert.ok(!h.agentOutput().includes(secret), "the env value never reaches the wire");
+  assert.ok(mcpLog().includes(`[hallpass] stderr fake-mcp: login refused for token ${secret}`), "the stderr is logged in full");
 });
 
-test("an env value an MCP server prints when it fails to restart is replaced in the failed tool call update", async () => {
+test("session/load fails naming an MCP server that fails to start, without its stderr", async () => {
   h = await startHarness();
-  const secret = "hp-panel-token-9c4e1b7a20f35d68";
-  const server = fakeMcpServer({ name: "hallpass", mode: "leak-on-restart", secret });
-  const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
+  const { sessionId } = await h.newSession();
+  const server = fakeMcpServer({ name: "hallpass", mode: "leak", secret: "hp-panel-token-6e0d2b9f41a7c358" });
+  await assert.rejects(h.loadSession(sessionId, { mcpServers: [server.entry] }), (error: any) =>
+    assertNamesServer(error, /^MCP server "hallpass" failed to start: .*mcp\.log/),
+  );
+  assert.doesNotMatch(h.agentOutput(), /login refused/, "the server's stderr never reaches the client");
+  assert.match(mcpLog(), /\[hallpass\] stderr fake-mcp: login refused/);
+});
+
+/**
+ * Run a turn whose MCP server `hallpass` dies during its first call and fails to restart on the
+ * second (a `leak-on-restart` server); gives the tool result the model received for that second call.
+ */
+async function failedRestartTurn(server: ReturnType<typeof fakeMcpServer>, sessionId: string): Promise<string> {
   await h.agent.request("session/set_mode", { sessionId, modeId: "auto" });
+  let seen = "";
   // The server dies during a call: that call fails once Pi has seen the connection close, so the
   // next call reconnects, which starts the server again.
   h.faux.setResponses([
     fauxAssistantMessage([fauxToolCall("mcp__hallpass__hold", {}, { id: "call_1" })], { stopReason: "toolUse" }),
     fauxAssistantMessage([fauxToolCall("mcp__hallpass__navigate", { url: "https://b.example" }, { id: "call_2" })], { stopReason: "toolUse" }),
-    fauxAssistantMessage("The browser is gone."),
+    (context) => {
+      seen = JSON.stringify(context.messages.at(-1));
+      return fauxAssistantMessage("The browser is gone.");
+    },
   ]);
   const prompt = h.prompt(sessionId, "Open the page");
   prompt.catch(() => undefined);
   await waitUntil("the hold call to reach the server", () => server.calls().length === 1);
-  const [first] = server.starts();
-  process.kill(first.pid);
+  process.kill(server.starts()[0].pid);
 
   assert.equal((await prompt).stopReason, "end_turn");
-
   assert.ok(server.starts().length >= 2, "the server was started again");
-  const failed = toolUpdates(h.updatesFor(sessionId)).calls.filter((u) => u.status === "failed");
-  const texts = JSON.stringify(failed.map((u) => u.content));
-  assert.match(texts, /failed to connect[\s\S]*login refused for token \[redacted\]/, "the restart failure reaches the client, redacted");
-  assert.ok(!texts.includes(secret), "the env value is not in the failed tool call update");
+  return seen;
+}
+
+test("the stderr of an MCP server that fails to restart reaches mcp.log, and neither the client nor the model", async () => {
+  h = await startHarness();
+  const secret = "hp-panel-token-9c4e1b7a20f35d68";
+  const server = fakeMcpServer({ name: "hallpass", mode: "leak-on-restart", secret });
+  const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
+
+  const modelSaw = await failedRestartTurn(server, sessionId);
+
+  const failed = toolUpdates(h.updatesFor(sessionId)).calls.filter((u) => u.toolCallId === "call_2" && u.status === "failed");
+  assert.equal(failed.length, 1);
+  assert.match(JSON.stringify(failed[0].content), /MCP server \\"hallpass\\" failed to connect.*mcp\.log/, "names the server and the log");
+  assert.doesNotMatch(h.agentOutput(), /login refused/, "the server's stderr never reaches the client");
   assert.ok(!h.agentOutput().includes(secret), "the env value never reaches the wire");
+  assert.match(modelSaw, /mcp\.log/);
+  assert.doesNotMatch(modelSaw, /login refused/, "the server's stderr never reaches the model");
+  assert.ok(mcpLog().includes(`[hallpass] stderr fake-mcp: login refused for token ${secret}`), "the stderr is logged in full");
+});
+
+test("no part of an env value straddling the cut of a failed restart's stderr reaches the client", async () => {
+  h = await startHarness();
+  // Ends in letters no id or hex string carries, so a match can only come from the value.
+  const secret = "hp-panel-token-straddle-Qw7Zk2Rv9Lm4";
+  // Pi keeps the last 2000 characters of the stderr: the cut falls 10 characters before the value's end.
+  const server = fakeMcpServer({ name: "hallpass", mode: "leak-on-restart", secret, stderrPad: 1990 });
+  const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
+
+  await failedRestartTurn(server, sessionId);
+
+  const output = h.agentOutput();
+  for (let i = 0; i <= secret.length - 4; i++) {
+    const suffix = secret.slice(i);
+    assert.ok(!output.includes(suffix), `the value's suffix "${suffix}" reached the client`);
+  }
 });
 
 test("session/new fails naming the server when its command cannot be started", async () => {

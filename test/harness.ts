@@ -61,13 +61,15 @@ export interface FakeMcpServer {
  * fails before answering anything, `leak-on-restart` works when it first starts and acts like
  * `leak` on every later start. `initDelayMs`: the server answers `initialize` that long after
  * it arrived. `resources`: the server also declares the `resources` capability. `ignoreEof`: the
- * server keeps running after its stdin closes, until it is killed.
+ * server keeps running after its stdin closes, until it is killed. `stderrPad`: in the leak modes,
+ * this many non-whitespace characters follow `secret` on its stderr line.
  */
 export function fakeMcpServer(
   options: {
     name?: string;
     mode?: "exit" | "silent" | "leak" | "leak-on-restart";
     secret?: string;
+    stderrPad?: number;
     initDelayMs?: number;
     resources?: boolean;
     ignoreEof?: boolean;
@@ -77,6 +79,7 @@ export function fakeMcpServer(
   const env = [{ name: "FAKE_MCP_RECORD", value: recordFile }];
   if (options.mode) env.push({ name: "FAKE_MCP_MODE", value: options.mode });
   if (options.secret) env.push({ name: "FAKE_MCP_SECRET", value: options.secret });
+  if (options.stderrPad) env.push({ name: "FAKE_MCP_STDERR_PAD", value: String(options.stderrPad) });
   if (options.initDelayMs) env.push({ name: "FAKE_MCP_INIT_DELAY_MS", value: String(options.initDelayMs) });
   if (options.resources) env.push({ name: "FAKE_MCP_RESOURCES", value: "1" });
   if (options.ignoreEof) env.push({ name: "FAKE_MCP_IGNORE_EOF", value: "1" });
@@ -243,6 +246,8 @@ export interface Harness {
   events: string[];
   /** The session working directory passed to `session/new` by `newSession()`. */
   cwd: string;
+  /** Usher's Pi agent directory (sessions, `mcp.log`). */
+  agentDir: string;
   /** `initialize` with Hallpass's client capabilities. */
   initialize(): Promise<acp.InitializeResponse>;
   /** `initialize` (if not done yet) then `session/new` with no MCP servers. */
@@ -387,6 +392,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     },
     events,
     cwd,
+    agentDir,
     async initialize() {
       initialized = true;
       return agent.request("initialize", HALLPASS_INITIALIZE);

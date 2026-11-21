@@ -16,6 +16,8 @@
 //   an error before answering anything; `leak-on-restart` works the first time it starts, and
 //   every later start (another `start` already in FAKE_MCP_RECORD) behaves like `leak`. Unset: a
 //   working server.
+// - FAKE_MCP_STDERR_PAD: in `leak`, this many non-whitespace characters follow the value on the
+//   same stderr line, so the value can straddle a cut of the stderr's tail.
 // - FAKE_MCP_IGNORE_EOF=1: keep running after the client closes stdin, until killed.
 // - FAKE_MCP_INIT_DELAY_MS: answer `initialize` this long after it arrived. The server records
 //   `{"event":"initialize"}` when the request arrives and `{"event":"initialized"}` when it answers.
@@ -40,7 +42,8 @@ if (mode === "exit") {
   process.exit(3);
 }
 if (mode === "leak" || (mode === "leak-on-restart" && restarted)) {
-  process.stderr.write(`fake-mcp: login refused for token ${process.env.FAKE_MCP_SECRET ?? ""}\n`);
+  const pad = ".".repeat(Number(process.env.FAKE_MCP_STDERR_PAD ?? 0));
+  process.stderr.write(`fake-mcp: login refused for token ${process.env.FAKE_MCP_SECRET ?? ""}${pad}\n`);
   process.exit(3);
 }
 
