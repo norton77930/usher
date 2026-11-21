@@ -255,6 +255,24 @@ test("session/load fails naming an MCP server that fails to start, without its s
   assert.match(mcpLog(), /\[hallpass\] stderr fake-mcp: login refused/);
 });
 
+test("mcp.log stays bounded by rotation: past 5 MiB it moves to mcp.log.1 and a new file starts", async () => {
+  h = await startHarness();
+  const limit = 5 * 1024 * 1024;
+  // Each failed startup logs about 6 MB of stderr.
+  const server = fakeMcpServer({ name: "hallpass", mode: "leak", secret: "x", stderrPad: 6_000_000 });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(h.newSession({ mcpServers: [server.entry] }), (error: any) =>
+      assertNamesServer(error, /^MCP server "hallpass" failed to start: .*mcp\.log/),
+    );
+  }
+  const file = path.join(h.agentDir, "mcp.log");
+  const rotated = `${file}.1`;
+  assert.ok(fs.existsSync(rotated), "the full log was moved to mcp.log.1");
+  assert.ok(fs.statSync(file).size <= limit + 7_000_000, "mcp.log holds at most the limit plus one write");
+  assert.ok(fs.statSync(file).size < 2 * 6_000_000, "mcp.log did not take both startups' stderr");
+  assert.ok(fs.statSync(rotated).size > limit, "mcp.log.1 is the log that outgrew the limit");
+});
+
 /**
  * Run a turn whose MCP server `hallpass` dies during its first call and fails to restart on the
  * second (a `leak-on-restart` server); gives the tool result the model received for that second call.
@@ -331,7 +349,7 @@ test("session/new fails naming the server when it never answers initialize, and 
   const good = fakeMcpServer({ name: "good" });
   const silent = fakeMcpServer({ name: "silent", mode: "silent" });
   await assert.rejects(h.newSession({ mcpServers: [good.entry, silent.entry] }), (error: any) =>
-    assertNamesServer(error, /MCP server "silent" did not answer MCP initialize within 2 s/),
+    assertNamesServer(error, /MCP server "silent" did not answer MCP initialize within 2 s\. .*mcp\.log/),
   );
   const pids = [...good.starts(), ...silent.starts()].map((s) => s.pid);
   assert.equal(pids.length, 2);

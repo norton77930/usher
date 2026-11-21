@@ -39,13 +39,18 @@ export interface SessionMcpServers {
 /** What a report of a failed server says in place of its stderr. */
 export const STDERR_IN_LOG = "Any stderr output of the server is in mcp.log in Usher's home directory.";
 
+/** The MCP log rotates at this size, as Pi's own writer of the file does. */
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
 /** A line of stderr longer than this is logged in parts, so a server cannot grow it without bound. */
 const MAX_STDERR_LINE_CHARS = 64 * 1024;
 
 /**
  * One server's stderr, appended to the MCP log file a whole line at a time, in the format of the
- * log lines Pi writes there (`<time> [<server>] <level> <text>`). Write errors are ignored: the log
- * is best effort, and nothing about it may reach Usher's own stdout or stderr.
+ * log lines Pi writes there (`<time> [<server>] <level> <text>`). Like Pi, it moves a file past
+ * MAX_LOG_BYTES to `mcp.log.1` before appending, reading the size from disk each time because Pi
+ * and every StderrLog write the same file. Write errors are ignored: the log is best effort, and
+ * nothing about it may reach Usher's own stdout or stderr.
  */
 class StderrLog {
   private readonly file: string;
@@ -83,9 +88,18 @@ class StderrLog {
         fs.mkdirSync(path.dirname(this.file), { recursive: true });
         this.dirReady = true;
       }
+      this.rotate();
       fs.appendFileSync(this.file, kept.map((line) => `${now} [${this.server}] stderr ${line}\n`).join(""));
     } catch {
       // Ignore: the log is best effort.
+    }
+  }
+
+  private rotate(): void {
+    try {
+      if (fs.statSync(this.file).size > MAX_LOG_BYTES) fs.renameSync(this.file, `${this.file}.1`);
+    } catch {
+      // No file yet, or it cannot be rotated: append anyway.
     }
   }
 }
@@ -231,7 +245,7 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
           const late = [...handshakes].find(([, h]) => !h.settled)?.[0] ?? "";
           reject(
             new McpServerStartError(
-              `MCP server "${late}" did not answer MCP initialize within ${Math.round(options.startupTimeoutMs / 1000)} s.`,
+              `MCP server "${late}" did not answer MCP initialize within ${Math.round(options.startupTimeoutMs / 1000)} s. ${STDERR_IN_LOG}`,
             ),
           );
         }, options.startupTimeoutMs);
