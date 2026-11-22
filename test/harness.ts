@@ -197,6 +197,10 @@ export interface HarnessOptions {
   profile?: Profile;
   /** MCP timeouts passed to the adapter (defaults: the production values). */
   mcp?: AdapterOptions["mcp"];
+  /** Retry settings passed to the adapter (defaults: the production values). */
+  retry?: AdapterOptions["retry"];
+  /** Compaction settings passed to the adapter (defaults: the production values). */
+  compaction?: AdapterOptions["compaction"];
   /**
    * Streaming speed of the `faux` provider, in tokens (about 4 characters) per second. Unset:
    * a reply streams at once. Set it low to have a long reply still streaming when a test acts.
@@ -254,6 +258,8 @@ export interface Harness {
   cwd: string;
   /** Usher's Pi agent directory (sessions, `mcp.log`). */
   agentDir: string;
+  /** The entries of a session's stored file (`<agentDir>/sessions/<id>.jsonl`), header first. */
+  sessionEntries(sessionId: string): Record<string, any>[];
   /** `initialize` with Hallpass's client capabilities. */
   initialize(): Promise<acp.InitializeResponse>;
   /** `initialize` (if not done yet) then `session/new` with no MCP servers. */
@@ -339,6 +345,8 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     model: noModels ? undefined : faux.getModel("faux-1"),
     agentDir,
     mcp: options.mcp,
+    retry: options.retry,
+    compaction: options.compaction,
   });
 
   const updates: acp.SessionNotification[] = [];
@@ -399,6 +407,15 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     events,
     cwd,
     agentDir,
+    sessionEntries(sessionId) {
+      const file = path.join(agentDir, "sessions", `${sessionId}.jsonl`);
+      if (!fs.existsSync(file)) return [];
+      return fs
+        .readFileSync(file, "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => JSON.parse(line));
+    },
     async initialize() {
       initialized = true;
       return agent.request("initialize", HALLPASS_INITIALIZE);

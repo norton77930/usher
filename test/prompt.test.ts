@@ -80,11 +80,11 @@ test("a model that stops at its token limit ends the turn with max_tokens", asyn
 test("a model request failure becomes a JSON-RPC error carrying the reason in data.message", async () => {
   h = await startHarness();
   const { sessionId } = await h.newSession();
-  h.faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "429 rate limited (scripted)" })]);
+  h.faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "400 bad request (scripted)" })]);
   await assert.rejects(h.prompt(sessionId, "Hello"), (error: { code: number; message: string; data: { message: string } }) => {
     assert.equal(error.code, -32603);
-    assert.match(error.message, /429 rate limited \(scripted\)/);
-    assert.equal(error.data.message, "429 rate limited (scripted)");
+    assert.match(error.message, /400 bad request \(scripted\)/);
+    assert.equal(error.data.message, "400 bad request (scripted)");
     return true;
   });
 });
