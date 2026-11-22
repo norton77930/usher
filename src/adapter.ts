@@ -779,8 +779,9 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     const abortRun = () => void session.pi.abort().catch(() => undefined);
     const unsubscribe = session.pi.subscribe((event) => {
       // Pi can compact before the prompt's run is marked started, so a cancel it forgot (see
-      // preflightResult below) would let the summary request go out: stop it as it starts.
-      if (event.type === "compaction_start" && cancelled.aborted) abortRun();
+      // preflightResult below) would let the summary request go out: stop it as it starts. The same
+      // holds for a cancel given through a permission answer, which does not set the signal.
+      if (event.type === "compaction_start" && (cancelled.aborted || permissionCancelled)) abortRun();
       if (event.type === "message_start" && event.message.role === "assistant") replyShown = false;
       if (event.type === "message_end" && event.message.role === "assistant") lastReply = event.message;
       // Pi retries after a temporary error, or after compacting for a reply cut at a length limit.

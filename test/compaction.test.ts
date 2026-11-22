@@ -12,7 +12,7 @@ import fs from "node:fs";
 import { afterEach, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import { RETRY_NOTE } from "../src/adapter.ts";
-import { fauxAssistantMessage, startHarness, tempDir, waitUntil, within, type Harness } from "./harness.ts";
+import { fakeMcpServer, fauxAssistantMessage, fauxToolCall, startHarness, tempDir, waitUntil, within, type Harness } from "./harness.ts";
 
 const open: Harness[] = [];
 const dirs: string[] = [];
@@ -166,6 +166,38 @@ test("session/cancel while a compaction is running ends the turn as cancelled pr
   assert.equal((await h.prompt(sessionId, question(4))).stopReason, "end_turn");
   assert.ok(compactions(h, sessionId).length >= 1);
   assert.ok(model.requests.at(-1)!.some((line) => line.includes(SUMMARY)), "turn 4's request came after the compaction");
+});
+
+test("a turn cancelled through a permission answer, with no session/cancel, makes no summary request at its tool round", async () => {
+  const h = await usher();
+  const server = fakeMcpServer();
+  const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
+  scriptedModel(h);
+  for (const n of [1, 2]) assert.equal((await h.prompt(sessionId, question(n))).stopReason, "end_turn");
+  // The tool definitions count toward the context, so Pi may already have compacted by now.
+  const compactionsBefore = compactions(h, sessionId).length;
+  // Turn 3's first reply is a tool call, and the client answers its permission request as
+  // cancelled. The context is over the threshold at that tool round, where Pi checks it before
+  // its next (aborted) request: no summary request may go out.
+  let requests = 0;
+  let summaryRequests = 0;
+  const step = (context: Context) => {
+    if (isSummaryRequest(context)) {
+      summaryRequests++;
+      return fauxAssistantMessage(SUMMARY);
+    }
+    requests++;
+    return fauxAssistantMessage([fauxToolCall("mcp__fake__click", { selector: "#buy" }, { id: "call_n4" })], { stopReason: "toolUse" });
+  };
+  h.faux.setResponses(Array.from({ length: 10 }, () => step));
+  h.answerPermissions("cancelled");
+
+  assert.equal((await within("the cancelled prompt", h.prompt(sessionId, question(3)), PROMPTLY_MS)).stopReason, "cancelled");
+
+  assert.deepEqual(server.calls(), [], "the tool did not run");
+  assert.equal(requests, 1, "the model was asked once, for the tool call");
+  assert.equal(summaryRequests, 0, "no summary request was made");
+  assert.equal(compactions(h, sessionId).length, compactionsBefore, "and nothing was compacted in turn 3");
 });
 
 const CUT = "Answer 3: aaaa";
