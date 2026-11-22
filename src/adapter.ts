@@ -24,7 +24,7 @@ import type {
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { credentialProblem, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
+import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
 import {
@@ -52,7 +52,10 @@ export interface AdapterOptions {
    * gets for lack of a credential. Unset: none.
    */
   refusedSignIns?: () => Promise<readonly RefusedSignIn[]>;
-  /** Model for new sessions. Unset: Pi picks a default among models with a credential. */
+  /**
+   * Model for new sessions. Unset: Usher's default table (model-options.ts DEFAULT_MODELS), else
+   * Pi picks a default among models with a credential.
+   */
   model?: Model<Api>;
   /** Usher-owned Pi agent directory. Never the user's `~/.pi/agent`. */
   agentDir: string;
@@ -576,11 +579,12 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
     // Usher's wording as it is.
     .onRequest("session/new", async ({ params }) => {
-      await modelRuntime();
+      const runtime = await modelRuntime();
+      const model = options.model ?? (await defaultModel(runtime));
       const store = await newSessionStore(options, params.cwd);
       let session: UsherSession;
       try {
-        session = await startSession(params.cwd, params.mcpServers, store, options.model);
+        session = await startSession(params.cwd, params.mcpServers, store, model);
       } catch (error) {
         // The client never learns this id: leave no session file behind.
         fs.rmSync(store.getSessionFile()!, { force: true });
@@ -654,7 +658,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         await stopSession(open);
       }
       const store = await openSessionStore(options, params.sessionId, params.cwd);
-      const model = (await lastUsedModel(runtime, store)) ?? options.model;
+      const model = (await lastUsedModel(runtime, store)) ?? options.model ?? (await defaultModel(runtime));
       return startSession(params.cwd, params.mcpServers, store, model);
     });
     for (const update of replayUpdates(session.pi)) {

@@ -49,6 +49,28 @@ export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api
 }
 
 /**
+ * Usher's default model for a session with no chosen model: the first entry, in this order, whose
+ * provider has a credential Usher uses. Each is the provider's newest general model at its middle
+ * price (Pi 1.5.2's own default for anthropic is the costliest tier, Opus). Review when Pi's
+ * catalogue changes; an entry Pi no longer lists is skipped. None usable: Pi picks.
+ */
+export const DEFAULT_MODELS: readonly { provider: string; id: string }[] = [
+  { provider: "anthropic", id: "claude-sonnet-5-5" },
+  { provider: "openai", id: "gpt-6.1-sol" },
+  { provider: "google", id: "gemini-4-argon" },
+];
+
+/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks). */
+export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | undefined> {
+  const available = await runtime.getAvailable();
+  for (const entry of DEFAULT_MODELS) {
+    const model = available.find((m) => m.provider === entry.provider && m.id === entry.id);
+    if (model) return model;
+  }
+  return undefined;
+}
+
+/**
  * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
  * It names the provider and says an API key or login is missing, and names the stored sign-ins
  * Usher does not use (`refused`) by provider and kind; it never carries a credential.

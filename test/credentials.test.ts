@@ -183,3 +183,22 @@ test("with no credential at all, session/new succeeds with no model option and t
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("a new session's default model comes from Usher's table: the first provider with a key, in a fixed order", async () => {
+  const cwd = tempDir("cred-cwd-6");
+  const current = async (env: Record<string, string>) => {
+    let value = "";
+    await withBin(env, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      value = created.configOptions.find((o: { category: string }) => o.category === "model")?.currentValue;
+    });
+    return value;
+  };
+  try {
+    assert.equal(await current({ ANTHROPIC_API_KEY: SECRET }), "anthropic/claude-sonnet-5-5");
+    assert.equal(await current({ OPENAI_API_KEY: SECRET }), "openai/gpt-6.1-sol");
+    assert.equal(await current({ OPENAI_API_KEY: SECRET, ANTHROPIC_API_KEY: SECRET }), "anthropic/claude-sonnet-5-5", "anthropic comes first");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

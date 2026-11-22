@@ -28,6 +28,8 @@ printf '%s\n' "$KEY" | node dist/bin.js login anthropic   # or reads it from std
 node dist/bin.js login openai-chatgpt   # Sign in with ChatGPT: prints an address to open
 ```
 
+A new session with no model chosen starts with the first usable entry of a small table in `src/model-options.ts`: Claude Sonnet, then OpenAI's and Google's current general models. When none of them is usable, Pi picks.
+
 To see which providers Usher can use:
 
 ```sh
