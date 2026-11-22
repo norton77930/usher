@@ -18,12 +18,13 @@ import * as acp from "@agentclientprotocol/sdk";
 import type {
   AgentSession,
   AgentSessionEvent,
+  ContextEditEntry,
   ExtensionFactory,
   ModelRuntime,
   SessionManager,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
@@ -61,7 +62,36 @@ export interface AdapterOptions {
   agentDir: string;
   /** MCP timeouts. Defaults: 600 s per call, 30 s for a server to start and list its tools. */
   mcp?: { callTimeoutSeconds?: number; startupTimeoutMs?: number };
+  /** Pi's automatic retry of a failed model request. Defaults: RETRY. */
+  retry?: { maxRetries?: number; baseDelayMs?: number };
+  /** Pi's automatic context compaction. Defaults: COMPACTION. */
+  compaction?: { reserveTokens?: number; keepRecentTokens?: number };
 }
+
+/**
+ * Pi's automatic retry (Hallpass 042 U4, Usher issue #10). A model request that fails with a
+ * temporary provider error (rate limit, overload, a 5xx status, a dropped stream: pi-ai's
+ * isRetryableAssistantError) is sent again after 2 s, 4 s, then 8 s: at most 14 s of waiting per
+ * model request. Other errors fail the turn at once. Pi retries only after the failed request has
+ * ended its run, so the wait never holds a tool call or a permission request; `session/cancel`
+ * ends the wait at once and no further request is made.
+ */
+const RETRY = { maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 8000 };
+
+/**
+ * Pi's automatic compaction, at Pi's own defaults: once the context comes within `reserveTokens`
+ * of the model's context window, the older part of the conversation is replaced in the model's
+ * context by a summary the model writes, keeping about the last `keepRecentTokens`. The session
+ * file keeps every message; `session/load` replays them all (replayUpdates).
+ */
+const COMPACTION = { reserveTokens: 16384, keepRecentTokens: 20000 };
+
+/**
+ * Sent when a reply that has already shown text is cut off and Pi retries it (after a temporary
+ * error, or after compacting for a reply cut at a length limit): the client cannot take back the
+ * text it has shown, so the retried reply follows this note.
+ */
+export const RETRY_NOTE = "\n\n(The reply was cut off; retrying it.)\n\n";
 
 /** One ACP session and the Pi session behind it. */
 interface UsherSession {
@@ -104,7 +134,10 @@ async function createPiSession(
 ): Promise<AgentSession> {
   const { profile } = options;
   const { createAgentSession, DefaultResourceLoader, SettingsManager } = await loadPi();
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  const settingsManager = SettingsManager.inMemory({
+    compaction: { enabled: true, ...COMPACTION, ...options.compaction },
+    retry: { enabled: true, ...RETRY, ...options.retry },
+  });
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir: options.agentDir,
@@ -229,18 +262,43 @@ async function lastUsedModel(modelRuntime: ModelRuntime, store: SessionManager):
   return available.find((model) => model.provider === last.provider && model.id === last.modelId);
 }
 
-/** The user and assistant text of a session's history, as ACP replay updates in order. */
-function replayUpdates(pi: AgentSession): acp.SessionUpdate[] {
+/**
+ * The user and assistant text of a session's stored history, as ACP replay updates in order.
+ * Read from the session file's entries rather than from what the model sees: after a compaction
+ * the model sees a summary instead of the older messages, but the client is shown every message
+ * once, as stored. A compaction's summary is never replayed. Pi's context edits apply as for the
+ * model, with one exception: a reply Pi edited out (one it retried, or one cut at a length limit)
+ * is not replayed when a later reply of the same turn replaced it, and is replayed when none did,
+ * since the client was shown it and nothing took its place.
+ */
+function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
   const texts = (content: unknown): string[] =>
     typeof content === "string"
       ? [content]
       : Array.isArray(content)
         ? content.filter((block) => block?.type === "text").map((block) => block.text as string)
         : [];
-  return pi.messages.flatMap((message): acp.SessionUpdate[] => {
+  const branch = store.getBranch();
+  // The latest edit of each entry; `null` takes it out.
+  const edits = new Map<string, ContextEditEntry["replacement"]>();
+  for (const entry of branch) if (entry.type === "context_edit") edits.set(entry.targetId, entry.replacement);
+  const messages = branch.flatMap((entry) => {
+    if (entry.type !== "message") return [];
+    const { message } = entry;
     if (message.role !== "user" && message.role !== "assistant") return [];
-    const sessionUpdate = message.role === "user" ? "user_message_chunk" : "agent_message_chunk";
-    return texts(message.content)
+    const edit = edits.get(entry.id);
+    return [{ role: message.role, content: edit ? edit.content : message.content, editedOut: edit === null }];
+  });
+  /** Whether a reply follows message `index` before the next user message. */
+  const replaced = (index: number) => {
+    const next = messages.slice(index + 1);
+    const turnEnd = next.findIndex((m) => m.role === "user");
+    return next.slice(0, turnEnd < 0 ? next.length : turnEnd).some((m) => m.role === "assistant");
+  };
+  return messages.flatMap(({ role, content, editedOut }, index): acp.SessionUpdate[] => {
+    if (editedOut && (role === "user" || replaced(index))) return [];
+    const sessionUpdate = role === "user" ? "user_message_chunk" : "agent_message_chunk";
+    return texts(content)
       .filter((text) => text.length > 0)
       .map((text) => ({ sessionUpdate, content: { type: "text", text } }));
   });
@@ -511,10 +569,14 @@ async function redactingErrors<T>(redact: Redact, handle: () => Promise<T>): Pro
   }
 }
 
-/** The ACP stop reason of a finished Pi run, or a JSON-RPC error for a failed one. */
-function stopReasonOf(pi: AgentSession, redact: Redact): acp.StopReason {
-  const last = [...pi.messages].reverse().find((m) => m.role === "assistant");
-  if (!last || last.role !== "assistant") throw internalError("The model returned no reply.");
+/**
+ * The ACP stop reason of a finished Pi run, from the last reply the model gave in it, or a JSON-RPC
+ * error for a failed one. The reply is the one the run streamed, not the last one in the model's
+ * context: Pi can edit a reply out of the context (a reply cut at the length limit that it could not
+ * compact for and retry).
+ */
+function stopReasonOf(last: AssistantMessage | undefined, redact: Redact): acp.StopReason {
+  if (!last) throw internalError("The model returned no reply.");
   switch (last.stopReason) {
     case "stop":
       return "end_turn";
@@ -661,7 +723,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       const model = (await lastUsedModel(runtime, store)) ?? options.model ?? (await defaultModel(runtime));
       return startSession(params.cwd, params.mcpServers, store, model);
     });
-    for (const update of replayUpdates(session.pi)) {
+    for (const update of replayUpdates(session.pi.sessionManager)) {
       await client.notify("session/update", { sessionId: session.id, update });
     }
     return {
@@ -701,8 +763,22 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       if (decision === "cancelled") permissionCancelled = true;
       return decision;
     };
+    // The last model reply of the turn, and whether the reply being streamed has sent text to the client.
+    let lastReply: AssistantMessage | undefined;
+    let replyShown = false;
     const unsubscribe = session.pi.subscribe((event) => {
+      if (event.type === "message_start" && event.message.role === "assistant") replyShown = false;
+      if (event.type === "message_end" && event.message.role === "assistant") lastReply = event.message;
+      // Pi retries after a temporary error, or after compacting for a reply cut at a length limit.
+      const retrying =
+        event.type === "auto_retry_start" || (event.type === "compaction_end" && event.willRetry && !event.aborted && !!event.result);
+      if (retrying && replyShown) {
+        send({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: RETRY_NOTE } });
+      }
       const update = toSessionUpdate(event, (toolName) => toolTitle(session.pi, toolName));
+      if (update?.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text.length > 0) {
+        replyShown = true;
+      }
       if (update?.sessionUpdate === "tool_call") {
         const { toolCallId, title, kind, rawInput } = update;
         announced.set(toolCallId, redactToolCall({ toolCallId, title, kind, rawInput }, session.redact));
@@ -735,7 +811,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       session.updates.decide = undefined;
       await sent;
     }
-    return { stopReason: permissionCancelled || cancelled.aborted ? "cancelled" : stopReasonOf(session.pi, session.redact) };
+    return { stopReason: permissionCancelled || cancelled.aborted ? "cancelled" : stopReasonOf(lastReply, session.redact) };
   }
 
   /**
