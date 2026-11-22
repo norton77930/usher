@@ -115,6 +115,22 @@ test("status with no auth file creates none", async (t) => {
   assert.equal(fs.existsSync(piDir), false, "Pi's agent directory is not created");
 });
 
+test("a damaged auth file makes status exit 1 with one line that quotes nothing from the file", async (t) => {
+  const home = tempDir("status-damaged");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const piDir = path.join(home, "pi-agent");
+  fs.mkdirSync(piDir, { recursive: true });
+  const fake = "q7Zx9Kp2Lw4Rt8Vn3Bm6Hy1Jc5";
+  // An unquoted value: JSON.parse's message quotes the text around where it stopped.
+  fs.writeFileSync(path.join(piDir, "auth.json"), `{"anthropic":{"type":"api_key","key":${fake}}}`);
+  const run = await usher(t, ["status", "--json"], undefined, { PI_CODING_AGENT_DIR: piDir });
+  assert.equal(run.code, 1, run.stderr);
+  assert.equal(run.stdout, "");
+  assert.equal(run.stderr.trim().split("\n").length, 1, run.stderr);
+  assert.match(run.stderr, /auth file/);
+  for (let i = 0; i + 6 <= fake.length; i++) assert.ok(!run.stderr.includes(fake.slice(i, i + 6)), "no part of the file in the output");
+});
+
 test("status with other arguments prints the usage on stderr and exits 2", async (t) => {
   for (const args of [["status"], ["status", "--json", "--verbose"]]) {
     const run = await usher(t, args);

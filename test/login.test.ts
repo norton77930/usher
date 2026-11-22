@@ -27,7 +27,7 @@ async function usher(
   args: string[],
   input: string,
   until?: (output: string) => boolean,
-  auth?: Record<string, unknown>,
+  auth?: Record<string, unknown> | string,
 ): Promise<Run> {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("login-home");
@@ -35,7 +35,7 @@ async function usher(
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   if (auth) {
     fs.mkdirSync(piDir, { recursive: true });
-    fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify(auth));
+    fs.writeFileSync(path.join(piDir, "auth.json"), typeof auth === "string" ? auth : JSON.stringify(auth));
   }
   const child = spawn(process.execPath, [BIN, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -95,6 +95,15 @@ test("usher login refuses a pasted Claude Pro/Max token, says why, and neither s
   assert.ok(!run.output.includes(token), "the token is never echoed");
   const file = path.join(run.piDir, "auth.json");
   if (fs.existsSync(file)) assert.ok(!fs.readFileSync(file, "utf8").includes(token), "nothing stored");
+});
+
+test("with a damaged auth file, usher login fails saying so and quotes nothing from the file", async (t) => {
+  const fake = "w3Nf8Qd1Xs6Gh0Pk4Ty9Mb2Rv7";
+  const run = await usher(t, ["login", "anthropic"], `${KEY}\n`, undefined, `{"anthropic":{"type":"api_key","key":${fake}}}`);
+  assert.equal(run.code, 1, run.output);
+  assert.match(run.output, /auth file/);
+  for (let i = 0; i + 6 <= fake.length; i++) assert.ok(!run.output.includes(fake.slice(i, i + 6)), "no part of the file in the output");
+  assert.ok(!run.output.includes(KEY));
 });
 
 test("a key on the command line is refused, not echoed and not stored", async (t) => {

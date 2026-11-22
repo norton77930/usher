@@ -16,7 +16,12 @@ console.log = console.info = console.debug = console.error;
 const args = process.argv.slice(2);
 if (args.length > 0) {
   const { runCommand } = await import("./cli.ts");
-  process.exit(await runCommand(args));
+  // An unexpected failure is one fixed line: the error's text (and its cause) could quote a file.
+  const code = await runCommand(args).catch(() => {
+    process.stderr.write("usher: the command failed unexpectedly.\n");
+    return 1;
+  });
+  process.exit(code);
 }
 
 // ACP is served at once. Pi's package (seconds to load) and its model runtime (credential checks)

@@ -8,7 +8,7 @@ import path from "node:path";
 import readline from "node:readline";
 import type { AuthEvent, AuthInteraction, AuthPrompt } from "@earendil-works/pi-ai";
 import { usherHome } from "./paths.ts";
-import { CHATGPT_SIGN_IN, openUsherModels, providerRefusal, signInRefusal, USHER_AGENT_NAME } from "./sign-ins.ts";
+import { AuthFileError, CHATGPT_SIGN_IN, isAuthFileError, openUsherModels, providerRefusal, signInRefusal, USHER_AGENT_NAME } from "./sign-ins.ts";
 import { usherStatus } from "./status.ts";
 
 export const USAGE = `Usage:
@@ -36,8 +36,16 @@ function say(text: string): void {
 }
 
 async function status(): Promise<number> {
+  let answer: string;
+  try {
+    answer = JSON.stringify(await usherStatus());
+  } catch (error) {
+    // One fixed line, never the error's text: Pi's messages can quote the auth file.
+    say(`usher: ${isAuthFileError(error) ? new AuthFileError().message : "the status could not be determined"}; no status was printed.`);
+    return 1;
+  }
   // Written directly: the bin sends console output to stderr.
-  process.stdout.write(`${JSON.stringify(await usherStatus())}\n`);
+  process.stdout.write(`${answer}\n`);
   return 0;
 }
 

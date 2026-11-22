@@ -214,6 +214,43 @@ async function piModule<T>(file: string, name: string): Promise<T> {
   return module as T;
 }
 
+/** Pi's auth file cannot be read (damaged, or a malformed entry). Carries no part of the file. */
+export class AuthFileError extends Error {
+  constructor() {
+    super("Pi's auth file (auth.json in Pi's agent directory) is damaged or cannot be read");
+    this.name = "AuthFileError";
+  }
+}
+
+/** Whether `error` is Pi's report of a damaged auth file; its message may quote the file. */
+function isDamagedAuthFile(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof Error && /^(Failed to read auth\.json|Invalid auth\.json)/.test(error.message));
+}
+
+/** `store` with a damaged-file error replaced by an AuthFileError, so no message quotes the file. */
+function withoutFileText(store: CredentialStore): CredentialStore {
+  const guard = async <T>(run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      if (isDamagedAuthFile(error)) throw new AuthFileError();
+      throw error;
+    }
+  };
+  return {
+    read: (providerId, options) => guard(() => store.read(providerId, options)),
+    list: (options) => guard(() => store.list(options)),
+    modify: (providerId, fn, options) => guard(() => store.modify(providerId, fn, options)),
+    delete: (providerId, options) => guard(() => store.delete(providerId, options)),
+  };
+}
+
+/** Whether `error` or one of its causes is an AuthFileError. */
+export function isAuthFileError(error: unknown): boolean {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) if (cause instanceof AuthFileError) return true;
+  return false;
+}
+
 /**
  * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
  * or with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory,
@@ -224,7 +261,7 @@ async function piAuthStorage(authPath: string, readOnly: boolean): Promise<Crede
     AuthStorage: { create: (authPath: string) => CredentialStore };
     ReadOnlyAuthStorage: new (authPath: string) => CredentialStore;
   }>("./core/auth-storage.js", readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
-  return readOnly ? new module.ReadOnlyAuthStorage(authPath) : module.AuthStorage.create(authPath);
+  return withoutFileText(readOnly ? new module.ReadOnlyAuthStorage(authPath) : module.AuthStorage.create(authPath));
 }
 
 /**
@@ -325,6 +362,8 @@ export async function openUsherModels(options: { refreshOnCreate?: boolean; read
     piModule<{ ModelRuntime: typeof import("@earendil-works/pi-coding-agent").ModelRuntime }>("./core/model-runtime.js", "ModelRuntime"),
   ]);
   const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true));
+  // Read-only, a damaged file fails here with an AuthFileError rather than inside Pi's passes.
+  if (options.readOnly) await credentials.list();
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   blockRefusedProviders(runtime);
   guardClaudeTokens(runtime, credentials);
