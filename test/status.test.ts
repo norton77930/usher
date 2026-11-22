@@ -91,6 +91,30 @@ test("a Claude Pro/Max token is never usable, from the environment or stored as 
   assert.deepEqual(usable(JSON.parse(both.stdout)), ["anthropic"]);
 });
 
+test("status runs no command stored as a key, and counts it as configured", async (t) => {
+  // Pi resolves a key starting with "!" by running it (up to 10 s each); status reads the file
+  // without resolving it. The marker shows whether the command ran; no time bound is asserted,
+  // since the bin's own start-up time varies with the machine's load.
+  const dir = tempDir("status-cmd");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const marker = path.join(dir, "ran");
+  const script = path.join(dir, "key.js");
+  fs.writeFileSync(script, `require("fs").writeFileSync(${JSON.stringify(marker)}, "x"); setTimeout(() => console.log("k"), 8000);`);
+  const run = await usher(t, ["status", "--json"], { openai: { type: "api_key", key: `!node "${script.replaceAll("\\", "/")}"` } });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(fs.existsSync(marker), false, "the command did not run");
+  assert.deepEqual(usable(JSON.parse(run.stdout)), ["openai"], "a command key counts by its presence");
+});
+
+test("status with no auth file creates none", async (t) => {
+  const home = tempDir("status-nofile");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const piDir = path.join(home, "pi-agent");
+  const run = await usher(t, ["status", "--json"], undefined, { PI_CODING_AGENT_DIR: piDir });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(fs.existsSync(piDir), false, "Pi's agent directory is not created");
+});
+
 test("status with other arguments prints the usage on stderr and exits 2", async (t) => {
   for (const args of [["status"], ["status", "--json", "--verbose"]]) {
     const run = await usher(t, args);

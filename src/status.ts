@@ -1,8 +1,9 @@
 // `usher status --json` (Hallpass 042 R-559): which providers Usher can use, for a client that
 // decides whether to offer Usher before starting it. Offline and quick: it reads Pi's auth file
 // and the providers' environment variables through Pi, after the sign-in rule (sign-ins.ts), and
-// makes no network call (no model catalogue fetch, no OAuth refresh). Provider ids only, never a
-// credential value.
+// makes no network call (no model catalogue fetch, no OAuth refresh). The auth file is read only:
+// no lock, no file created, and a key stored as a command (`!…`) is not run but counts as
+// configured. Provider ids only, never a credential value.
 import { openUsherModels } from "./sign-ins.ts";
 
 /** What `usher status --json` prints. `version` changes only with an incompatible shape. */
@@ -15,7 +16,7 @@ export interface UsherStatus {
 export async function usherStatus(): Promise<UsherStatus> {
   // The start-up availability pass is offline (sign-ins.ts) and runs after refused providers
   // are blocked, so its snapshot is the answer.
-  const { runtime } = await openUsherModels();
+  const { runtime } = await openUsherModels({ readOnly: true });
   const usable = new Set(runtime.getAvailableSnapshot().map((model) => model.provider));
   const providers = runtime
     .getProviders()

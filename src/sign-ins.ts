@@ -214,10 +214,17 @@ async function piModule<T>(file: string, name: string): Promise<T> {
   return module as T;
 }
 
-/** Pi's own auth-file store (`AuthStorage`, ModelRuntime's default store; Pi does not export it). */
-async function piAuthStorage(authPath: string): Promise<CredentialStore> {
-  const { AuthStorage } = await piModule<{ AuthStorage: { create: (authPath: string) => CredentialStore } }>("./core/auth-storage.js", "AuthStorage");
-  return AuthStorage.create(authPath);
+/**
+ * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
+ * or with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory,
+ * cannot write, and leaves a key that is a command (`!…`) unresolved instead of running it.
+ */
+async function piAuthStorage(authPath: string, readOnly: boolean): Promise<CredentialStore> {
+  const module = await piModule<{
+    AuthStorage: { create: (authPath: string) => CredentialStore };
+    ReadOnlyAuthStorage: new (authPath: string) => CredentialStore;
+  }>("./core/auth-storage.js", readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
+  return readOnly ? new module.ReadOnlyAuthStorage(authPath) : module.AuthStorage.create(authPath);
 }
 
 /**
@@ -308,14 +315,16 @@ export interface UsherModels {
  * Usher's model runtime over Pi's auth file (`<Pi agent dir>/auth.json`, the agent dir from
  * PI_CODING_AGENT_DIR or ~/.pi/agent), with the sign-in rule applied. The start-up availability
  * pass runs offline and after the refused providers are blocked; `refreshOnCreate: false` skips it
- * (availability is then checked on first use).
+ * (availability is then checked on first use). `readOnly` (for `usher status`) reads the auth file
+ * without writing, locking or running anything (see `piAuthStorage`): a command key then counts as
+ * configured by its presence, since what it would print is not known; a sign-in is never refreshed.
  */
-export async function openUsherModels(options: { refreshOnCreate?: boolean } = {}): Promise<UsherModels> {
+export async function openUsherModels(options: { refreshOnCreate?: boolean; readOnly?: boolean } = {}): Promise<UsherModels> {
   const [{ getAgentDir }, { ModelRuntime }] = await Promise.all([
     piModule<{ getAgentDir: typeof import("@earendil-works/pi-coding-agent").getAgentDir }>("./config.js", "getAgentDir"),
     piModule<{ ModelRuntime: typeof import("@earendil-works/pi-coding-agent").ModelRuntime }>("./core/model-runtime.js", "ModelRuntime"),
   ]);
-  const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json")));
+  const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true));
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   blockRefusedProviders(runtime);
   guardClaudeTokens(runtime, credentials);
