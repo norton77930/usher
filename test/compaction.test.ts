@@ -1,5 +1,7 @@
-// Pi's automatic context compaction (Hallpass 042 U4, Usher issue #10). Pi compacts at the end
-// of a turn whose context came within `reserveTokens` of the model's context window: the model
+// Pi's automatic context compaction (Hallpass 042 U4, Usher issue #10). Pi compacts when the
+// context comes within `reserveTokens` of the model's context window, checking at the end of a
+// turn, before a prompt's first model request and between a turn's tool rounds (the tests here
+// cover the first two; the mid-turn check is Pi's own and untested here): the model
 // writes a summary of the older turns (a request of its own, never streamed to the client), and
 // from then on the model sees the summary instead of them. The session file keeps every message.
 // With compaction on, Pi also takes a reply cut at a length limit below the model's maximum (a

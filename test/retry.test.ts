@@ -215,9 +215,7 @@ test("when every retry fails too, the last error reaches the client", async () =
 });
 
 test("a reply cut off part way says so before the retried reply, and a reload shows only the retried reply", async () => {
-  const agentDir = tempDir("retry-home");
-  const cwd = tempDir("retry-cwd");
-  dirs.push(agentDir, cwd);
+  const { agentDir, cwd } = sharedDirs();
   const h = await usher({ retry: QUICK_RETRY, agentDir, cwd });
   const { sessionId } = await h.newSession();
   h.faux.setResponses([failed("stream ended before message_stop", "The page sa"), fauxAssistantMessage("The page says hello.")]);
@@ -227,14 +225,83 @@ test("a reply cut off part way says so before the retried reply, and a reload sh
   assert.equal(messageText(h.updatesFor(sessionId)), `The page sa${RETRY_NOTE}The page says hello.`);
   await open.pop()!.close();
 
+  assert.deepEqual(await reloadedTranscript(agentDir, cwd, sessionId), [
+    "user_message_chunk:What does the page say?",
+    "agent_message_chunk:The page says hello.",
+  ]);
+});
+
+/** Shared Usher directories, removed after the test. */
+function sharedDirs() {
+  const shared = { agentDir: tempDir("retry-home"), cwd: tempDir("retry-cwd") };
+  dirs.push(shared.agentDir, shared.cwd);
+  return shared;
+}
+
+/** What a restarted Usher replays of `sessionId`: `<kind>:<text>` per chunk, other updates by kind. */
+async function reloadedTranscript(agentDir: string, cwd: string, sessionId: string): Promise<string[]> {
   const reloaded = await usher({ retry: QUICK_RETRY, agentDir, cwd });
   await reloaded.loadSession(sessionId);
-  assert.deepEqual(
-    reloaded.updatesFor(sessionId).map((u) =>
+  return reloaded
+    .updatesFor(sessionId)
+    .map((u) =>
       (u.sessionUpdate === "user_message_chunk" || u.sessionUpdate === "agent_message_chunk") && u.content.type === "text"
         ? `${u.sessionUpdate}:${u.content.text}`
         : u.sessionUpdate,
-    ),
-    ["user_message_chunk:What does the page say?", "agent_message_chunk:The page says hello."],
-  );
+    );
+}
+
+const CUT_SHOWN = ["user_message_chunk:What does the page say?", "agent_message_chunk:The page sa"];
+
+test("a cut-off reply whose retry fails before any text is still replayed after a reload", async () => {
+  const { agentDir, cwd } = sharedDirs();
+  const h = await usher({ retry: { maxRetries: 1, baseDelayMs: 10 }, agentDir, cwd });
+  const { sessionId } = await h.newSession();
+  h.faux.setResponses([failed("stream ended before message_stop", "The page sa"), failed("503 Service Unavailable")]);
+
+  await assert.rejects(h.prompt(sessionId, "What does the page say?"), /503 Service Unavailable/);
+  await open.pop()!.close();
+
+  assert.deepEqual(await reloadedTranscript(agentDir, cwd, sessionId), CUT_SHOWN);
+});
+
+test("a cut-off reply whose retried request is cancelled before any text is still replayed after a reload", async () => {
+  const { agentDir, cwd } = sharedDirs();
+  const h = await usher({ retry: QUICK_RETRY, agentDir, cwd });
+  const { sessionId } = await h.newSession();
+  let retryAsked = false;
+  h.faux.setResponses([
+    failed("stream ended before message_stop", "The page sa"),
+    // The retried request answers only once it is aborted, as a provider does when its request is cancelled.
+    (_context, options) => {
+      retryAsked = true;
+      return new Promise((resolve) => options?.signal?.addEventListener("abort", () => resolve(fauxAssistantMessage("Too late."))));
+    },
+  ]);
+
+  const prompt = h.prompt(sessionId, "What does the page say?");
+  await waitUntil("the retried request", () => retryAsked);
+  await h.cancel(sessionId);
+  assert.equal((await within("the cancelled prompt", prompt, PROMPTLY_MS)).stopReason, "cancelled");
+  await open.pop()!.close();
+
+  assert.deepEqual(await reloadedTranscript(agentDir, cwd, sessionId), CUT_SHOWN);
+});
+
+test("a cut-off reply whose second attempt failed before any text is still replayed when the second wait is cancelled", async () => {
+  const { agentDir, cwd } = sharedDirs();
+  // Waits of 2 s then 4 s: the cancel lands in the second.
+  const h = await usher({ retry: { maxRetries: 2, baseDelayMs: 2000 }, agentDir, cwd });
+  const { sessionId } = await h.newSession();
+  h.faux.setResponses([failed("stream ended before message_stop", "The page sa"), failed("503 Service Unavailable")]);
+
+  const prompt = h.prompt(sessionId, "What does the page say?");
+  // Pi edits each failed attempt out of the context just before its wait.
+  await waitUntil("the second retry wait", () => h.sessionEntries(sessionId).filter((e) => e.type === "context_edit").length === 2);
+  await h.cancel(sessionId);
+  assert.equal((await within("the cancelled prompt", prompt, PROMPTLY_MS)).stopReason, "cancelled");
+  assert.equal(h.faux.state.callCount, 2);
+  await open.pop()!.close();
+
+  assert.deepEqual(await reloadedTranscript(agentDir, cwd, sessionId), CUT_SHOWN);
 });

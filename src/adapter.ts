@@ -81,7 +81,9 @@ const RETRY = { maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 8000 };
 /**
  * Pi's automatic compaction, at Pi's own defaults: once the context comes within `reserveTokens`
  * of the model's context window, the older part of the conversation is replaced in the model's
- * context by a summary the model writes, keeping about the last `keepRecentTokens`. The session
+ * context by a summary the model writes, keeping about the last `keepRecentTokens`. Pi checks at
+ * the end of a turn, before a prompt's first model request, and between the tool rounds of a
+ * turn, before the next model request. The session
  * file keeps every message; `session/load` replays them all (replayUpdates).
  */
 const COMPACTION = { reserveTokens: 16384, keepRecentTokens: 20000 };
@@ -268,8 +270,9 @@ async function lastUsedModel(modelRuntime: ModelRuntime, store: SessionManager):
  * the model sees a summary instead of the older messages, but the client is shown every message
  * once, as stored. A compaction's summary is never replayed. Pi's context edits apply as for the
  * model, with one exception: a reply Pi edited out (one it retried, or one cut at a length limit)
- * is not replayed when a later reply of the same turn replaced it, and is replayed when none did,
- * since the client was shown it and nothing took its place.
+ * is not replayed when a later reply of the same turn replaced it with text that is replayed, and
+ * is replayed when none did (the retry failed, or was cancelled, before any text), since the
+ * client was shown it and nothing took its place.
  */
 function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
   const texts = (content: unknown): string[] =>
@@ -289,18 +292,24 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
     const edit = edits.get(entry.id);
     return [{ role: message.role, content: edit ? edit.content : message.content, editedOut: edit === null }];
   });
-  /** Whether a reply follows message `index` before the next user message. */
-  const replaced = (index: number) => {
-    const next = messages.slice(index + 1);
-    const turnEnd = next.findIndex((m) => m.role === "user");
-    return next.slice(0, turnEnd < 0 ? next.length : turnEnd).some((m) => m.role === "assistant");
-  };
-  return messages.flatMap(({ role, content, editedOut }, index): acp.SessionUpdate[] => {
-    if (editedOut && (role === "user" || replaced(index))) return [];
+  // Decided from the end: whether a later reply of the same turn replays text.
+  const shown: string[][] = new Array(messages.length);
+  let textFollows = false;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const { role, content, editedOut } = messages[index];
+    const replayed = texts(content).filter((text) => text.length > 0);
+    if (role === "user") {
+      shown[index] = editedOut ? [] : replayed;
+      // Earlier messages belong to an earlier turn.
+      textFollows = false;
+      continue;
+    }
+    shown[index] = editedOut && textFollows ? [] : replayed;
+    if (shown[index].length > 0) textFollows = true;
+  }
+  return messages.flatMap(({ role }, index): acp.SessionUpdate[] => {
     const sessionUpdate = role === "user" ? "user_message_chunk" : "agent_message_chunk";
-    return texts(content)
-      .filter((text) => text.length > 0)
-      .map((text) => ({ sessionUpdate, content: { type: "text", text } }));
+    return shown[index].map((text) => ({ sessionUpdate, content: { type: "text", text } }));
   });
 }
 
@@ -766,7 +775,12 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // The last model reply of the turn, and whether the reply being streamed has sent text to the client.
     let lastReply: AssistantMessage | undefined;
     let replyShown = false;
+    // Not awaited: Pi's abort waits for the run to settle, which `prompt()` below also does.
+    const abortRun = () => void session.pi.abort().catch(() => undefined);
     const unsubscribe = session.pi.subscribe((event) => {
+      // Pi can compact before the prompt's run is marked started, so a cancel it forgot (see
+      // preflightResult below) would let the summary request go out: stop it as it starts.
+      if (event.type === "compaction_start" && cancelled.aborted) abortRun();
       if (event.type === "message_start" && event.message.role === "assistant") replyShown = false;
       if (event.type === "message_end" && event.message.role === "assistant") lastReply = event.message;
       // Pi retries after a temporary error, or after compacting for a reply cut at a length limit.
@@ -785,8 +799,6 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       }
       if (update) send(update);
     });
-    // Not awaited: Pi's abort waits for the run to settle, which `prompt()` below also does.
-    const abortRun = () => void session.pi.abort().catch(() => undefined);
     cancelled.addEventListener("abort", abortRun, { once: true });
     try {
       await session.pi.prompt(promptText(prompt), {
