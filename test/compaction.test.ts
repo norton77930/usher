@@ -1,7 +1,7 @@
 // Pi's automatic context compaction (Hallpass 042 U4, Usher issue #10). Pi compacts when the
 // context comes within `reserveTokens` of the model's context window, checking at the end of a
 // turn, before a prompt's first model request and between a turn's tool rounds (the tests here
-// cover the first two; the mid-turn check is Pi's own and untested here): the model
+// cover all three, the last as a control and a cancelled turn that must not compact): the model
 // writes a summary of the older turns (a request of its own, never streamed to the client), and
 // from then on the model sees the summary instead of them. The session file keeps every message.
 // With compaction on, Pi also takes a reply cut at a length limit below the model's maximum (a
@@ -168,7 +168,13 @@ test("session/cancel while a compaction is running ends the turn as cancelled pr
   assert.ok(model.requests.at(-1)!.some((line) => line.includes(SUMMARY)), "turn 4's request came after the compaction");
 });
 
-test("a turn cancelled through a permission answer, with no session/cancel, makes no summary request at its tool round", async () => {
+/**
+ * Turns 1-2, then turn 3 whose first reply is a tool call, with `outcome` as the client's answer
+ * to its permission request. A second model request of the turn answers in text. Counts the
+ * summary requests that come after the tool call and before any second answer request: those of
+ * the mid-turn compaction check at the tool round.
+ */
+async function toolRoundTurn(outcome: "cancelled" | "reject") {
   const h = await usher();
   const server = fakeMcpServer();
   const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
@@ -176,28 +182,47 @@ test("a turn cancelled through a permission answer, with no session/cancel, make
   for (const n of [1, 2]) assert.equal((await h.prompt(sessionId, question(n))).stopReason, "end_turn");
   // The tool definitions count toward the context, so Pi may already have compacted by now.
   const compactionsBefore = compactions(h, sessionId).length;
-  // Turn 3's first reply is a tool call, and the client answers its permission request as
-  // cancelled. The context is over the threshold at that tool round, where Pi checks it before
-  // its next (aborted) request: no summary request may go out.
   let requests = 0;
-  let summaryRequests = 0;
+  let summaryAtToolRound = 0;
   const step = (context: Context) => {
     if (isSummaryRequest(context)) {
-      summaryRequests++;
+      if (requests === 1) summaryAtToolRound++;
       return fauxAssistantMessage(SUMMARY);
     }
     requests++;
-    return fauxAssistantMessage([fauxToolCall("mcp__fake__click", { selector: "#buy" }, { id: "call_n4" })], { stopReason: "toolUse" });
+    if (requests > 1) return fauxAssistantMessage(answer(3));
+    return fauxAssistantMessage([fauxToolCall("mcp__fake__click", { selector: "#buy" }, { id: "call_tool_round" })], { stopReason: "toolUse" });
   };
   h.faux.setResponses(Array.from({ length: 10 }, () => step));
-  h.answerPermissions("cancelled");
+  h.answerPermissions(outcome);
+  const response = await within("the prompt", h.prompt(sessionId, question(3)), PROMPTLY_MS);
+  return {
+    stopReason: response.stopReason,
+    toolCalls: server.calls(),
+    requests,
+    summaryAtToolRound,
+    newCompactions: compactions(h, sessionId).length - compactionsBefore,
+  };
+}
 
-  assert.equal((await within("the cancelled prompt", h.prompt(sessionId, question(3)), PROMPTLY_MS)).stopReason, "cancelled");
+test("control for the next test: with the permission rejected, the check at turn 3's tool round asks for a summary", async () => {
+  const turn = await toolRoundTurn("reject");
 
-  assert.deepEqual(server.calls(), [], "the tool did not run");
-  assert.equal(requests, 1, "the model was asked once, for the tool call");
-  assert.equal(summaryRequests, 0, "no summary request was made");
-  assert.equal(compactions(h, sessionId).length, compactionsBefore, "and nothing was compacted in turn 3");
+  assert.equal(turn.stopReason, "end_turn");
+  assert.deepEqual(turn.toolCalls, [], "the rejected tool did not run");
+  assert.equal(turn.summaryAtToolRound, 1, "the tool round is over the threshold and has something to compact");
+  assert.ok(turn.newCompactions >= 1);
+});
+
+test("a turn cancelled through a permission answer, with no session/cancel, makes no summary request at its tool round", async () => {
+  // Not vacuous only while the control above shows this same tool round asking for a summary.
+  const turn = await toolRoundTurn("cancelled");
+
+  assert.equal(turn.stopReason, "cancelled");
+  assert.deepEqual(turn.toolCalls, [], "the tool did not run");
+  assert.equal(turn.requests, 1, "the model was asked once, for the tool call");
+  assert.equal(turn.summaryAtToolRound, 0, "no summary request was made");
+  assert.equal(turn.newCompactions, 0, "and nothing was compacted in turn 3");
 });
 
 const CUT = "Answer 3: aaaa";
