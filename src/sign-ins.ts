@@ -122,14 +122,22 @@ export class UsherCredentialStore implements CredentialStore {
 }
 
 /**
- * Pi's own auth-file store (`AuthStorage`, the store ModelRuntime uses by default). Pi does not
- * export it, so it is loaded from its module next to Pi's entry point; Pi's version is pinned.
+ * One of Pi's modules, by its path next to Pi's entry point (Pi's version is pinned). Loading only
+ * what the model runtime needs takes about half as long as Pi's whole package, which keeps
+ * `usher status` quick; the package, loaded later for a session, shares these module instances.
+ * `name` is checked to be exported, so a moved module fails readably.
  */
+async function piModule<T>(file: string, name: string): Promise<T> {
+  const url = new URL(file, import.meta.resolve("@earendil-works/pi-coding-agent"));
+  const module = (await import(url.href)) as Record<string, unknown>;
+  if (module[name] === undefined) throw new Error(`Pi's ${name} was not found where Usher expects it (${file}).`);
+  return module as T;
+}
+
+/** Pi's own auth-file store (`AuthStorage`, ModelRuntime's default store; Pi does not export it). */
 async function piAuthStorage(authPath: string): Promise<CredentialStore> {
-  const url = new URL("./core/auth-storage.js", import.meta.resolve("@earendil-works/pi-coding-agent"));
-  const module = (await import(url.href)) as { AuthStorage?: { create?: (authPath: string) => CredentialStore } };
-  if (typeof module.AuthStorage?.create !== "function") throw new Error("Pi's auth storage was not found where Usher expects it.");
-  return module.AuthStorage.create(authPath);
+  const { AuthStorage } = await piModule<{ AuthStorage: { create: (authPath: string) => CredentialStore } }>("./core/auth-storage.js", "AuthStorage");
+  return AuthStorage.create(authPath);
 }
 
 /**
@@ -159,7 +167,10 @@ export interface UsherModels {
  * (availability is then checked on first use).
  */
 export async function openUsherModels(options: { refreshOnCreate?: boolean } = {}): Promise<UsherModels> {
-  const { getAgentDir, ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+  const [{ getAgentDir }, { ModelRuntime }] = await Promise.all([
+    piModule<{ getAgentDir: typeof import("@earendil-works/pi-coding-agent").getAgentDir }>("./config.js", "getAgentDir"),
+    piModule<{ ModelRuntime: typeof import("@earendil-works/pi-coding-agent").ModelRuntime }>("./core/model-runtime.js", "ModelRuntime"),
+  ]);
   const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json")));
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   blockRefusedProviders(runtime);

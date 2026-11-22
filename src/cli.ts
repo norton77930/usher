@@ -1,7 +1,7 @@
-// The bin's commands other than serving ACP: `usher login <provider>`.
+// The bin's commands other than serving ACP: `usher status --json` and `usher login <provider>`.
 // A credential is read from a hidden prompt (a terminal) or from stdin (a pipe), never from the
 // command line (visible in process lists), and is never echoed or printed. It is stored by Pi in
-// the auth file Usher reads (sign-ins.ts). Messages go to stderr.
+// the auth file Usher reads (sign-ins.ts). Messages go to stderr; stdout carries only status's JSON.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,15 +9,18 @@ import readline from "node:readline";
 import type { AuthEvent, AuthInteraction, AuthPrompt } from "@earendil-works/pi-ai";
 import { usherHome } from "./paths.ts";
 import { CHATGPT_SIGN_IN, openUsherModels, providerRefusal, signInRefusal, USHER_AGENT_NAME } from "./sign-ins.ts";
+import { usherStatus } from "./status.ts";
 
 export const USAGE = `Usage:
   usher                          serve the Agent Client Protocol on stdio
-  usher login <provider>         store an API key for <provider>, read from a hidden prompt or stdin
+  usher status --json            print which providers Usher can use, as one JSON object
+  usher login <provider>      store an API key for <provider>, read from a hidden prompt or stdin
   usher login ${CHATGPT_SIGN_IN.name}     sign in with ChatGPT (OpenAI)
 `;
 
 /** Run the command in `args` (the bin's arguments); resolves with the exit code. */
 export async function runCommand(args: readonly string[]): Promise<number> {
+  if (args[0] === "status" && args.length === 2 && args[1] === "--json") return status();
   if (args[0] === "login" && args.length === 2) return login(args[1]);
   // Never echo the arguments: a key typed on the command line would be printed again.
   process.stderr.write(USAGE);
@@ -26,6 +29,12 @@ export async function runCommand(args: readonly string[]): Promise<number> {
 
 function say(text: string): void {
   process.stderr.write(`${text}\n`);
+}
+
+async function status(): Promise<number> {
+  // Written directly: the bin sends console output to stderr.
+  process.stdout.write(`${JSON.stringify(await usherStatus())}\n`);
+  return 0;
 }
 
 async function login(name: string): Promise<number> {

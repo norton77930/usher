@@ -28,4 +28,13 @@ printf '%s\n' "$KEY" | node dist/bin.js login anthropic   # or reads it from std
 node dist/bin.js login openai-chatgpt   # Sign in with ChatGPT: prints an address to open
 ```
 
+To see which providers Usher can use:
+
+```sh
+node dist/bin.js status --json
+# {"version":1,"providers":[{"id":"anthropic","usable":true},{"id":"openai","usable":false},...]}
+```
+
+`status --json` prints exactly one JSON object on stdout and exits 0. It lists every provider that has models. `usable` is true only when Usher would use a credential for that provider, after the rule above. The output holds provider ids only, never a credential. It makes no network call and does not refresh a sign-in.
+
 The key is never taken from the command line. `login` stores it in Pi's auth file and prints only the outcome, on stderr. A provider or sign-in Usher does not use is refused with the reason, and the exit code is 1. Unknown arguments print the usage, with exit code 2.

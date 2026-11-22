@@ -1,0 +1,80 @@
+// `usher status --json` through the built bin (Hallpass 042 R-559): one JSON object on stdout
+// naming each provider that has models and whether Usher would use a credential for it. Temp Pi
+// agent directories and fake keys only; no network.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
+
+const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
+const KEY = "sk-ant-api03-usher-status-check-71c0e4a9d2b6";
+
+interface Status {
+  version: number;
+  providers: { id: string; usable: boolean }[];
+}
+
+/** Run `usher <args>` with Pi's auth file holding `auth` (none: no file), in temp directories. */
+async function usher(t: { after: (fn: () => void) => void }, args: string[], auth?: Record<string, unknown>, env: Record<string, string> = {}) {
+  assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
+  const home = tempDir("status-home");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const piDir = path.join(home, "pi-agent");
+  if (auth) {
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify(auth));
+  }
+  const child = spawn(process.execPath, [BIN, ...args], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: piDir, USHER_HOME: path.join(home, "usher"), ...env },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  return { code, stdout, stderr };
+}
+
+const usable = (status: Status) => status.providers.filter((p) => p.usable).map((p) => p.id);
+
+test("status --json names an API-key provider usable, and prints one JSON object with no key in it", async (t) => {
+  const run = await usher(t, ["status", "--json"], {
+    anthropic: { type: "api_key", key: KEY },
+    // A refused sign-in is not usable and its value is not printed either.
+    "openai-codex": { type: "oauth", access: `${KEY}-codex`, refresh: "r", expires: Date.now() + 3600_000 },
+  });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout.trim().split("\n").length, 1, "one line");
+  const status = JSON.parse(run.stdout) as Status;
+  assert.deepEqual(Object.keys(status), ["version", "providers"]);
+  assert.equal(status.version, 1);
+  assert.deepEqual(usable(status), ["anthropic"]);
+  for (const provider of status.providers) assert.deepEqual(Object.keys(provider), ["id", "usable"]);
+  const ids = status.providers.map((p) => p.id);
+  for (const id of ["anthropic", "openai", "google", "openai-codex", "github-copilot"]) assert.ok(ids.includes(id), `${id} listed`);
+  assert.ok(!(run.stdout + run.stderr).includes(KEY), "no key text in the output");
+});
+
+test("status --json with no credential names no provider usable; an API key in the environment counts", async (t) => {
+  const none = await usher(t, ["status", "--json"]);
+  assert.equal(none.code, 0, none.stderr);
+  assert.deepEqual(usable(JSON.parse(none.stdout)), []);
+
+  const env = await usher(t, ["status", "--json"], undefined, { OPENAI_API_KEY: KEY, COPILOT_GITHUB_TOKEN: KEY });
+  assert.equal(env.code, 0, env.stderr);
+  assert.deepEqual(usable(JSON.parse(env.stdout)), ["openai"], "GitHub Copilot is never usable");
+  assert.ok(!(env.stdout + env.stderr).includes(KEY));
+});
+
+test("status with other arguments prints the usage on stderr and exits 2", async (t) => {
+  for (const args of [["status"], ["status", "--json", "--verbose"]]) {
+    const run = await usher(t, args);
+    assert.equal(run.code, 2, args.join(" "));
+    assert.equal(run.stdout, "");
+    assert.match(run.stderr, /usher status --json/);
+  }
+});
