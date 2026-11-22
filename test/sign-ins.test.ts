@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { InMemoryCredentialStore, type Credential } from "@earendil-works/pi-ai";
-import { signInRefusal, UsherCredentialStore } from "../src/sign-ins.ts";
+import { credentialRefusal, signInRefusal, UsherCredentialStore } from "../src/sign-ins.ts";
 
 const IN_AN_HOUR = Date.now() + 3600_000;
 const oauth = (access: string): Credential => ({ type: "oauth", access, refresh: `${access}-refresh`, expires: IN_AN_HOUR });
@@ -42,6 +42,20 @@ test("the store hides refused credentials from read and list, and names them onl
   const refused = await store.refusedSignIns();
   assert.deepEqual(refused.map((r) => r.providerId).sort(), ["anthropic", "openai-codex"]);
   assert.ok(!JSON.stringify(refused).includes("fake"), "no credential value in the refusals");
+});
+
+test("an API key that is a Claude Pro/Max token is hidden like a Claude sign-in, and is never stored", async () => {
+  const token = "sk-ant-oat01-fake-key-9999";
+  assert.match(credentialRefusal("anthropic", { type: "api_key", key: token }) ?? "", /Claude Pro\/Max token stored as an API key/);
+  assert.equal(credentialRefusal("anthropic", { type: "api_key", key: "sk-ant-api03-fake" }), undefined);
+  const { inner, store } = await storeWith({ anthropic: { type: "api_key", key: token }, google: { type: "api_key", key: "fake-google-key" } });
+  assert.equal(await store.read("anthropic"), undefined);
+  assert.deepEqual((await store.list()).map((e) => e.providerId), ["google"]);
+  const refused = await store.refusedSignIns();
+  assert.deepEqual(refused.map((r) => r.providerId), ["anthropic"]);
+  assert.ok(!JSON.stringify(refused).includes(token), "no token in the refusals");
+  await assert.rejects(store.modify("openrouter", async () => ({ type: "api_key", key: token })), (error: Error) => !error.message.includes(token));
+  assert.equal(await inner.read("openrouter"), undefined);
 });
 
 test("a refused credential is never handed to Pi's write path (a refresh sees none) and stays as it was", async () => {

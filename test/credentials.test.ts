@@ -129,6 +129,30 @@ test("a Claude Pro/Max, Codex CLI or GitHub Copilot login in Pi's auth.json is n
   for (const token of Object.values(tokens)) assert.ok(!output.includes(token), "no token on stdout or stderr");
 });
 
+test("a Claude Pro/Max token in the environment or stored as an API key is never used, the prompt says so, and it appears nowhere", async () => {
+  // Pi would send it with Claude Code's identity (Hallpass 042 D-042-6). No model is offered, so no
+  // request is ever made with it: the prompt fails before any model is called.
+  const token = "sk-ant-oat01-usher-prompt-check-8e3b5d2a1c";
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: `${token}-stored` } });
+  const cwd = tempDir("cred-cwd-7");
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir, ANTHROPIC_OAUTH_TOKEN: token, ANTHROPIC_AUTH_TOKEN: `${token}-bearer` }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      assert.deepEqual(created.configOptions, [], "no model is offered");
+      const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
+      assert.equal(failed?.code, -32603);
+      assert.match(failed!.message, /No model is usable/);
+      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Add an API key/.exec(failed!.message) ?? [];
+      assert.match(refused, /anthropic \(a Claude Pro\/Max token stored as an API key/);
+      assert.match(refused, /anthropic \(a Claude Pro\/Max token in ANTHROPIC_OAUTH_TOKEN/);
+      assert.match(refused, /anthropic \(a Claude Pro\/Max token in ANTHROPIC_AUTH_TOKEN/);
+    });
+    assert.ok(!run.all().includes(token), "no token on stdout or stderr");
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("with a refused Claude login stored, an Anthropic API key in the environment is still used", async () => {
   const piDir = piDirWith({ anthropic: { type: "oauth", access: "sk-ant-oat01-usher-env-check-0a9b", refresh: "r", expires: IN_A_DAY } });
   const cwd = tempDir("cred-cwd-4");

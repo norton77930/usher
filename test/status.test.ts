@@ -70,6 +70,27 @@ test("status --json with no credential names no provider usable; an API key in t
   assert.ok(!(env.stdout + env.stderr).includes(KEY));
 });
 
+test("a Claude Pro/Max token is never usable, from the environment or stored as an API key, and is not printed", async (t) => {
+  // Pi sends any key containing sk-ant-oat with Claude Code's identity (Hallpass 042 D-042-6).
+  const TOKEN = "sk-ant-oat01-usher-status-check-4f1a9c0e7b";
+  const cases: [string, Record<string, unknown> | undefined, Record<string, string>][] = [
+    ["ANTHROPIC_OAUTH_TOKEN", undefined, { ANTHROPIC_OAUTH_TOKEN: TOKEN }],
+    ["ANTHROPIC_API_KEY", undefined, { ANTHROPIC_API_KEY: TOKEN }],
+    ["ANTHROPIC_AUTH_TOKEN", undefined, { ANTHROPIC_AUTH_TOKEN: TOKEN }],
+    ["a stored API key", { anthropic: { type: "api_key", key: TOKEN } }, {}],
+    ["another provider's variable", undefined, { OPENROUTER_API_KEY: TOKEN }],
+  ];
+  for (const [name, auth, env] of cases) {
+    const run = await usher(t, ["status", "--json"], auth, env);
+    assert.equal(run.code, 0, run.stderr);
+    assert.deepEqual(usable(JSON.parse(run.stdout)), [], name);
+    assert.ok(!(run.stdout + run.stderr).includes(TOKEN), `${name}: no token in the output`);
+  }
+  // A refused token is skipped, so a real API key next to it still counts.
+  const both = await usher(t, ["status", "--json"], undefined, { ANTHROPIC_OAUTH_TOKEN: TOKEN, ANTHROPIC_API_KEY: KEY });
+  assert.deepEqual(usable(JSON.parse(both.stdout)), ["anthropic"]);
+});
+
 test("status with other arguments prints the usage on stderr and exits 2", async (t) => {
   for (const args of [["status"], ["status", "--json", "--verbose"]]) {
     const run = await usher(t, args);

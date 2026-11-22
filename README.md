@@ -22,6 +22,8 @@ Usher uses two kinds of sign-in only:
 
 Other subscription sign-ins found in Pi's auth file are left alone and not used: Claude Pro/Max, the Codex CLI sign-in (`openai-codex`), xAI's subscription, and any other provider's sign-in. GitHub Copilot is not used with any credential, because its requests present Visual Studio Code. A provider with only such a sign-in has no usable models. A prompt then fails with an error that names the provider and the kind of sign-in, never its value. A provider's API key environment variable still works when such a sign-in is stored.
 
+A Claude Pro/Max token is never used, however it is supplied, because Pi would send it with Claude Code's identity. `ANTHROPIC_OAUTH_TOKEN` is ignored. A key containing `sk-ant-oat` is ignored too, whether it is stored as an API key or set in `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or another variable a provider on Anthropic's API reads. Pi then moves on to its next source, as if the variable were unset. `usher login` refuses to store such a token and does not echo it.
+
 ```sh
 node dist/bin.js login anthropic        # asks for the API key without echoing it
 printf '%s\n' "$KEY" | node dist/bin.js login anthropic   # or reads it from stdin

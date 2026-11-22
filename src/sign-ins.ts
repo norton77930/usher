@@ -5,14 +5,28 @@
 // credential of provider `openai`). Every other subscription sign-in is refused: Claude Pro/Max
 // (Anthropic forbids it in third-party tools), openai-codex (reuses the Codex CLI's client), and
 // any provider's sign-in whose terms for third-party tools have not been checked (xAI among them).
-// GitHub Copilot is refused with any credential: its requests present Visual Studio Code.
+// GitHub Copilot is refused with any credential: its requests present Visual Studio Code. A Claude
+// Pro/Max token is refused wherever it comes from: Pi sends any key containing `sk-ant-oat` with
+// Claude Code's identity, so such a key stored as an API key or found in an environment variable
+// (ANTHROPIC_OAUTH_TOKEN, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or any other) is never used.
 //
 // The rule is applied where Pi reads credentials: Usher's model runtime gets a credential store
-// that hides every refused credential, so Pi never sees, uses or refreshes one. A provider whose
+// that hides every refused credential, so Pi never sees, uses or refreshes one, and the providers
+// that speak Anthropic's API read an environment that hides a refused token. A provider whose
 // stored credential is hidden falls back to its environment variable, as with nothing stored.
-// Nothing here reads, keeps or prints a credential value; refusals name the provider and the kind.
+// Only the `sk-ant-oat` mark of a value is looked at; nothing here keeps or prints a credential
+// value, and refusals name the provider, the kind and at most the variable's name.
 import path from "node:path";
-import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
+import type {
+  ApiKeyAuth,
+  ApiKeyCredential,
+  AuthContext,
+  AuthOperationOptions,
+  AuthResult,
+  Credential,
+  CredentialInfo,
+  CredentialStore,
+} from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
@@ -36,6 +50,21 @@ const REFUSED_OAUTH: Readonly<Record<string, string>> = {
 /** Providers whose subscription sign-in Usher uses. */
 const ALLOWED_OAUTH: ReadonlySet<string> = new Set([CHATGPT_SIGN_IN.providerId]);
 
+/** What every Claude Pro/Max token contains; Pi sends a key containing it with Claude Code's identity. */
+const CLAUDE_SUBSCRIPTION_TOKEN_MARK = "sk-ant-oat";
+
+const CLAUDE_TOKEN_REASON = "which Anthropic does not allow in third-party tools";
+
+/** Environment variables Usher never takes a credential from, with the reason. */
+const REFUSED_ENV: Readonly<Record<string, string>> = {
+  ANTHROPIC_OAUTH_TOKEN: `a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN, ${CLAUDE_TOKEN_REASON}`,
+};
+
+/** Whether `value` is (or holds) a Claude Pro/Max token. Only the mark is looked at. */
+export function isClaudeSubscriptionToken(value: string | undefined): boolean {
+  return value !== undefined && value.includes(CLAUDE_SUBSCRIPTION_TOKEN_MARK);
+}
+
 /**
  * Why Usher does not use a credential of `type` for `providerId`, or undefined when it does. The
  * reason names the provider and the kind of sign-in only.
@@ -54,6 +83,19 @@ export function signInRefusal(providerId: string, type: string): string | undefi
   return `a kind of ${providerId} credential Usher does not know`;
 }
 
+/**
+ * Why Usher does not use this stored `credential` for `providerId` (its kind, or an API key that is
+ * a Claude Pro/Max token), or undefined when it does. Names the provider and kind only.
+ */
+export function credentialRefusal(providerId: string, credential: Pick<Credential, "type"> & { key?: unknown }): string | undefined {
+  const refusal = signInRefusal(providerId, credential.type);
+  if (refusal) return refusal;
+  if (credential.type === "api_key" && typeof credential.key === "string" && isClaudeSubscriptionToken(credential.key)) {
+    return `a Claude Pro/Max token stored as an API key, ${CLAUDE_TOKEN_REASON}`;
+  }
+  return undefined;
+}
+
 /** Whether Usher uses `providerId` with any credential at all. */
 export function providerRefusal(providerId: string): string | undefined {
   return REFUSED_PROVIDERS[providerId];
@@ -68,13 +110,23 @@ export interface RefusedSignIn {
 /** A credential store that shows Pi only the credentials Usher uses (see the top of this file). */
 export class UsherCredentialStore implements CredentialStore {
   private readonly inner: CredentialStore;
+  /** Credentials refused outside the store (an environment variable), by provider and reason. */
+  private readonly refusedElsewhere = new Map<string, RefusedSignIn>();
 
   constructor(inner: CredentialStore) {
     this.inner = inner;
   }
 
   private visible(providerId: string, credential: Credential | undefined): Credential | undefined {
-    return credential && signInRefusal(providerId, credential.type) === undefined ? credential : undefined;
+    return credential && credentialRefusal(providerId, credential) === undefined ? credential : undefined;
+  }
+
+  /** Why the stored `entry` is not used, or undefined; an API key is read to look for the token mark. */
+  private async refusal(entry: CredentialInfo, options?: AuthOperationOptions): Promise<string | undefined> {
+    const byType = signInRefusal(entry.providerId, entry.type);
+    if (byType || entry.type !== "api_key") return byType;
+    const credential = await this.inner.read(entry.providerId, options);
+    return credential ? credentialRefusal(entry.providerId, credential) : undefined;
   }
 
   async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
@@ -82,7 +134,9 @@ export class UsherCredentialStore implements CredentialStore {
   }
 
   async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
-    return (await this.inner.list(options)).filter((entry) => signInRefusal(entry.providerId, entry.type) === undefined);
+    const entries = await this.inner.list(options);
+    const refusals = await Promise.all(entries.map((entry) => this.refusal(entry, options)));
+    return entries.filter((_, index) => refusals[index] === undefined);
   }
 
   /**
@@ -99,7 +153,7 @@ export class UsherCredentialStore implements CredentialStore {
       providerId,
       async (current) => {
         const next = await fn(this.visible(providerId, current));
-        const refusal = next && signInRefusal(providerId, next.type);
+        const refusal = next && credentialRefusal(providerId, next);
         if (refusal) throw new Error(`Usher does not store ${refusal}.`);
         return next;
       },
@@ -112,12 +166,20 @@ export class UsherCredentialStore implements CredentialStore {
     return this.inner.delete(providerId, options);
   }
 
-  /** The stored credentials Usher does not use, by provider and reason. */
+  /** Record a credential refused outside the store (see `guardedApiKey`), for `refusedSignIns`. */
+  noteRefused(refused: RefusedSignIn): void {
+    this.refusedElsewhere.set(`${refused.providerId}\n${refused.reason}`, refused);
+  }
+
+  /** The credentials Usher does not use, by provider and reason: the stored ones, then the others seen. */
   async refusedSignIns(options?: AuthOperationOptions): Promise<RefusedSignIn[]> {
-    return (await this.inner.list(options)).flatMap((entry) => {
-      const reason = signInRefusal(entry.providerId, entry.type);
+    const entries = await this.inner.list(options);
+    const reasons = await Promise.all(entries.map((entry) => this.refusal(entry, options)));
+    const stored = entries.flatMap((entry, index) => {
+      const reason = reasons[index];
       return reason ? [{ providerId: entry.providerId, reason }] : [];
     });
+    return [...stored, ...this.refusedElsewhere.values()];
   }
 }
 
@@ -155,6 +217,70 @@ function blockRefusedProviders(runtime: ModelRuntime): void {
   }
 }
 
+/** Whether an API-key resolution carries a Claude Pro/Max token anywhere (key, headers, env). */
+function carriesClaudeToken(result: AuthResult): boolean {
+  return [result.auth.apiKey, ...Object.values(result.auth.headers ?? {}), ...Object.values(result.env ?? {})].some(
+    (value) => typeof value === "string" && isClaudeSubscriptionToken(value),
+  );
+}
+
+/**
+ * `apiKey` with the Claude-token rule: the environment it reads hides REFUSED_ENV and any value
+ * holding a Claude Pro/Max token (so Pi moves on to its next source, as with the variable unset),
+ * a credential handed in that is such a token is not used, and a resolution that still carries
+ * one is dropped. Each refusal is noted by provider and reason, never by value.
+ */
+function guardedApiKey(providerId: string, apiKey: ApiKeyAuth, note: (refused: RefusedSignIn) => void): ApiKeyAuth {
+  const env = (ctx: AuthContext): AuthContext => ({
+    fileExists: (file) => ctx.fileExists(file),
+    env: async (name) => {
+      const value = await ctx.env(name);
+      if (!value) return value;
+      const refused = REFUSED_ENV[name] ?? (isClaudeSubscriptionToken(value) ? `a Claude Pro/Max token in ${name}, ${CLAUDE_TOKEN_REASON}` : undefined);
+      if (!refused) return value;
+      note({ providerId, reason: refused });
+      return undefined;
+    },
+  });
+  const refusedKey = (credential: ApiKeyCredential | undefined): boolean => {
+    if (!isClaudeSubscriptionToken(credential?.key)) return false;
+    note({ providerId, reason: `a Claude Pro/Max token given as an API key, ${CLAUDE_TOKEN_REASON}` });
+    return true;
+  };
+  const guarded: ApiKeyAuth = {
+    ...apiKey,
+    resolve: async ({ ctx, credential, signal }) => {
+      if (refusedKey(credential)) return undefined;
+      const result = await apiKey.resolve({ ctx: env(ctx), credential, signal });
+      if (!result || !carriesClaudeToken(result)) return result;
+      note({ providerId, reason: `a Claude Pro/Max token, ${CLAUDE_TOKEN_REASON}` });
+      return undefined;
+    },
+  };
+  const check = apiKey.check;
+  if (check) {
+    guarded.check = async ({ ctx, credential, signal }) => (refusedKey(credential) ? undefined : check({ ctx: env(ctx), credential, signal }));
+  }
+  return guarded;
+}
+
+/**
+ * Apply the Claude-token rule to every provider with a model on Anthropic's API, where Pi switches
+ * to Claude Code's identity for such a token. (Other providers never send that identity; a token
+ * stored for one is still hidden by the store.)
+ */
+function guardClaudeTokens(runtime: ModelRuntime, credentials: UsherCredentialStore): void {
+  for (const provider of runtime.getProviders()) {
+    const apiKey = provider.auth.apiKey;
+    if (REFUSED_PROVIDERS[provider.id] || !apiKey) continue;
+    if (!runtime.getModels(provider.id).some((model) => model.api === "anthropic-messages")) continue;
+    runtime.registerNativeProvider({
+      ...provider,
+      auth: { ...provider.auth, apiKey: guardedApiKey(provider.id, apiKey, (refused) => credentials.noteRefused(refused)) },
+    });
+  }
+}
+
 export interface UsherModels {
   runtime: ModelRuntime;
   credentials: UsherCredentialStore;
@@ -174,6 +300,7 @@ export async function openUsherModels(options: { refreshOnCreate?: boolean } = {
   const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json")));
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   blockRefusedProviders(runtime);
+  guardClaudeTokens(runtime, credentials);
   if (options.refreshOnCreate !== false) {
     await runtime.refresh({ allowNetwork: false });
     // Blocking a provider also starts a background refresh (Pi's registerNativeProvider). When
