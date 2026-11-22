@@ -1,19 +1,33 @@
 {
-  "name": "usher",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@norton77930/usher",
+  "version": "0.1.0",
   "description": "Usher: a Pi-based agent that speaks the Agent Client Protocol on stdio",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/norton77930/usher.git"
+  },
+  "homepage": "https://github.com/norton77930/usher#readme",
+  "bugs": {
+    "url": "https://github.com/norton77930/usher/issues"
+  },
   "type": "module",
   "bin": {
     "usher": "dist/bin.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=22.19.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test --test-timeout=60000 \"test/**/*.test.ts\""
+    "test": "npm run build && node --test --test-timeout=60000 \"test/**/*.test.ts\"",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.9.0",
@@ -24,5 +38,8 @@
     "@earendil-works/pi-ai": "1.5.2",
     "@types/node": "22.20.5",
     "typescript": "5.9.3"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
