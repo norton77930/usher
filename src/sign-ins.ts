@@ -1,0 +1,378 @@
+// Which sign-ins Usher uses (Hallpass 042 D-042-6), and the model runtime built on that rule.
+//
+// Allowed: a provider API key (stored in Pi's auth file or in the provider's environment
+// variable), and OpenAI's "Sign in with ChatGPT" (Pi's openai-chatgpt flow, stored as an OAuth
+// credential of provider `openai`). Every other subscription sign-in is refused: Claude Pro/Max
+// (Anthropic forbids it in third-party tools), openai-codex (reuses the Codex CLI's client), and
+// any provider's sign-in whose terms for third-party tools have not been checked (xAI among them).
+// GitHub Copilot is refused with any credential: its requests present Visual Studio Code. A Claude
+// Pro/Max token is refused wherever it comes from: Pi sends any key containing `sk-ant-oat` with
+// Claude Code's identity, so such a key stored as an API key or found in an environment variable
+// (ANTHROPIC_OAUTH_TOKEN, ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or any other) is never used.
+//
+// The rule is applied where Pi reads credentials: Usher's model runtime gets a credential store
+// that hides every refused credential, so Pi never sees, uses or refreshes one, and the providers
+// that speak Anthropic's API read an environment that hides a refused token. A provider whose
+// stored credential is hidden falls back to its environment variable, as with nothing stored.
+// Only the `sk-ant-oat` mark of a value is looked at; nothing here keeps or prints a credential
+// value, and refusals name the provider, the kind and at most the variable's name.
+import path from "node:path";
+import type {
+  ApiKeyAuth,
+  ApiKeyCredential,
+  AuthContext,
+  AuthOperationOptions,
+  AuthResult,
+  Credential,
+  CredentialInfo,
+  CredentialStore,
+} from "@earendil-works/pi-ai";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+
+/** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
+export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } as const;
+
+/** The name Usher introduces itself with in a sign-in (OpenAI's agent name hint). */
+export const USHER_AGENT_NAME = "Usher";
+
+/** Providers Usher uses with no credential at all, and why. */
+const REFUSED_PROVIDERS: Readonly<Record<string, string>> = {
+  "github-copilot": "GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do",
+};
+
+/** Why a provider's subscription (OAuth) sign-in is refused; other providers get the default reason. */
+const REFUSED_OAUTH: Readonly<Record<string, string>> = {
+  anthropic: "a Claude Pro/Max sign-in, which Anthropic does not allow in third-party tools",
+  "openai-codex": `a Codex CLI sign-in (openai-codex); use Sign in with ChatGPT (usher login ${CHATGPT_SIGN_IN.name}) or an OpenAI API key`,
+  xai: "an xAI subscription sign-in, which Usher does not offer (an xAI API key works)",
+};
+
+/** Providers whose subscription sign-in Usher uses. */
+const ALLOWED_OAUTH: ReadonlySet<string> = new Set([CHATGPT_SIGN_IN.providerId]);
+
+/** What every Claude Pro/Max token contains; Pi sends a key containing it with Claude Code's identity. */
+const CLAUDE_SUBSCRIPTION_TOKEN_MARK = "sk-ant-oat";
+
+const CLAUDE_TOKEN_REASON = "which Anthropic does not allow in third-party tools";
+
+/** Environment variables Usher never takes a credential from, with the reason. */
+const REFUSED_ENV: Readonly<Record<string, string>> = {
+  ANTHROPIC_OAUTH_TOKEN: `a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN, ${CLAUDE_TOKEN_REASON}`,
+};
+
+/** Whether `value` is (or holds) a Claude Pro/Max token. Only the mark is looked at. */
+export function isClaudeSubscriptionToken(value: string | undefined): boolean {
+  return value !== undefined && value.includes(CLAUDE_SUBSCRIPTION_TOKEN_MARK);
+}
+
+/**
+ * Why Usher does not use a credential of `type` for `providerId`, or undefined when it does. The
+ * reason names the provider and the kind of sign-in only.
+ */
+export function signInRefusal(providerId: string, type: string): string | undefined {
+  const provider = REFUSED_PROVIDERS[providerId];
+  if (provider) return provider;
+  if (type === "api_key") return undefined;
+  if (type === "oauth") {
+    if (ALLOWED_OAUTH.has(providerId)) return undefined;
+    return (
+      REFUSED_OAUTH[providerId] ??
+      `a ${providerId} subscription sign-in, which Usher does not offer (its terms for third-party tools have not been checked)`
+    );
+  }
+  return `a kind of ${providerId} credential Usher does not know`;
+}
+
+/**
+ * Why Usher does not use this stored `credential` for `providerId` (its kind, or an API key that is
+ * a Claude Pro/Max token), or undefined when it does. Names the provider and kind only.
+ */
+export function credentialRefusal(providerId: string, credential: Pick<Credential, "type"> & { key?: unknown }): string | undefined {
+  const refusal = signInRefusal(providerId, credential.type);
+  if (refusal) return refusal;
+  if (credential.type === "api_key" && typeof credential.key === "string" && isClaudeSubscriptionToken(credential.key)) {
+    return `a Claude Pro/Max token stored as an API key, ${CLAUDE_TOKEN_REASON}`;
+  }
+  return undefined;
+}
+
+/** Whether Usher uses `providerId` with any credential at all. */
+export function providerRefusal(providerId: string): string | undefined {
+  return REFUSED_PROVIDERS[providerId];
+}
+
+/** A stored credential Usher does not use: its provider and why, never its value. */
+export interface RefusedSignIn {
+  providerId: string;
+  reason: string;
+}
+
+/** A credential store that shows Pi only the credentials Usher uses (see the top of this file). */
+export class UsherCredentialStore implements CredentialStore {
+  private readonly inner: CredentialStore;
+  /** Credentials refused outside the store (an environment variable), by provider and reason. */
+  private readonly refusedElsewhere = new Map<string, RefusedSignIn>();
+  /** Providers whose refused stored credential a write may replace (`allowReplacing`). */
+  private readonly replaceable = new Set<string>();
+
+  constructor(inner: CredentialStore) {
+    this.inner = inner;
+  }
+
+  private visible(providerId: string, credential: Credential | undefined): Credential | undefined {
+    return credential && credentialRefusal(providerId, credential) === undefined ? credential : undefined;
+  }
+
+  /** Why the stored `entry` is not used, or undefined; an API key is read to look for the token mark. */
+  private async refusal(entry: CredentialInfo, options?: AuthOperationOptions): Promise<string | undefined> {
+    const byType = signInRefusal(entry.providerId, entry.type);
+    if (byType || entry.type !== "api_key") return byType;
+    const credential = await this.inner.read(entry.providerId, options);
+    return credential ? credentialRefusal(entry.providerId, credential) : undefined;
+  }
+
+  async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+    return this.visible(providerId, await this.inner.read(providerId, options));
+  }
+
+  async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
+    const entries = await this.inner.list(options);
+    const refusals = await Promise.all(entries.map((entry) => this.refusal(entry, options)));
+    return entries.filter((_, index) => refusals[index] === undefined);
+  }
+
+  /**
+   * Let a write replace a refused credential stored for `providerId` (`usher login --replace`).
+   * Without it, such a credential belongs to another tool (Pi keeps one per provider) and stays.
+   */
+  allowReplacing(providerId: string): void {
+    this.replaceable.add(providerId);
+  }
+
+  /** Why the credential stored for `providerId` is not used, or undefined (none, or one Usher uses). */
+  async storedRefusal(providerId: string, options?: AuthOperationOptions): Promise<string | undefined> {
+    const entry = (await this.inner.list(options)).find((candidate) => candidate.providerId === providerId);
+    return entry ? this.refusal(entry, options) : undefined;
+  }
+
+  /**
+   * Pi's write path (a login, an OAuth refresh). `fn` sees a refused credential as none, so it is
+   * never refreshed; a write of a refused kind is refused; a refused credential is replaced only
+   * after `allowReplacing`; and a refused credential left in place is not handed back.
+   */
+  async modify(
+    providerId: string,
+    fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+    options?: AuthOperationOptions,
+  ): Promise<Credential | undefined> {
+    const post = await this.inner.modify(
+      providerId,
+      async (current) => {
+        const next = await fn(this.visible(providerId, current));
+        const refusal = next && credentialRefusal(providerId, next);
+        if (refusal) throw new Error(`Usher does not store ${refusal}.`);
+        const held = next && current && !this.replaceable.has(providerId) ? credentialRefusal(providerId, current) : undefined;
+        if (held) throw new Error(`Usher does not replace the sign-in stored for ${providerId} (${held}): it belongs to another tool.`);
+        return next;
+      },
+      options,
+    );
+    return this.visible(providerId, post);
+  }
+
+  delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
+    return this.inner.delete(providerId, options);
+  }
+
+  /** Record a credential refused outside the store (see `guardedApiKey`), for `refusedSignIns`. */
+  noteRefused(refused: RefusedSignIn): void {
+    this.refusedElsewhere.set(`${refused.providerId}\n${refused.reason}`, refused);
+  }
+
+  /** The credentials Usher does not use, by provider and reason: the stored ones, then the others seen. */
+  async refusedSignIns(options?: AuthOperationOptions): Promise<RefusedSignIn[]> {
+    const entries = await this.inner.list(options);
+    const reasons = await Promise.all(entries.map((entry) => this.refusal(entry, options)));
+    const stored = entries.flatMap((entry, index) => {
+      const reason = reasons[index];
+      return reason ? [{ providerId: entry.providerId, reason }] : [];
+    });
+    return [...stored, ...this.refusedElsewhere.values()];
+  }
+}
+
+/**
+ * One of Pi's modules, by its path next to Pi's entry point (Pi's version is pinned). Loading only
+ * what the model runtime needs takes about half as long as Pi's whole package, which keeps
+ * `usher status` quick; the package, loaded later for a session, shares these module instances.
+ * `name` is checked to be exported, so a moved module fails readably.
+ */
+async function piModule<T>(file: string, name: string): Promise<T> {
+  const url = new URL(file, import.meta.resolve("@earendil-works/pi-coding-agent"));
+  const module = (await import(url.href)) as Record<string, unknown>;
+  if (module[name] === undefined) throw new Error(`Pi's ${name} was not found where Usher expects it (${file}).`);
+  return module as T;
+}
+
+/** Pi's auth file cannot be read (damaged, or a malformed entry). Carries no part of the file. */
+export class AuthFileError extends Error {
+  constructor() {
+    super("Pi's auth file (auth.json in Pi's agent directory) is damaged or cannot be read");
+    this.name = "AuthFileError";
+  }
+}
+
+/** Whether `error` is Pi's report of a damaged auth file; its message may quote the file. */
+function isDamagedAuthFile(error: unknown): boolean {
+  return error instanceof SyntaxError || (error instanceof Error && /^(Failed to read auth\.json|Invalid auth\.json)/.test(error.message));
+}
+
+/** `store` with a damaged-file error replaced by an AuthFileError, so no message quotes the file. */
+function withoutFileText(store: CredentialStore): CredentialStore {
+  const guard = async <T>(run: () => Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      if (isDamagedAuthFile(error)) throw new AuthFileError();
+      throw error;
+    }
+  };
+  return {
+    read: (providerId, options) => guard(() => store.read(providerId, options)),
+    list: (options) => guard(() => store.list(options)),
+    modify: (providerId, fn, options) => guard(() => store.modify(providerId, fn, options)),
+    delete: (providerId, options) => guard(() => store.delete(providerId, options)),
+  };
+}
+
+/** Whether `error` or one of its causes is an AuthFileError. */
+export function isAuthFileError(error: unknown): boolean {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) if (cause instanceof AuthFileError) return true;
+  return false;
+}
+
+/**
+ * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
+ * or with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory,
+ * cannot write, and leaves a key that is a command (`!…`) unresolved instead of running it.
+ */
+async function piAuthStorage(authPath: string, readOnly: boolean): Promise<CredentialStore> {
+  const module = await piModule<{
+    AuthStorage: { create: (authPath: string) => CredentialStore };
+    ReadOnlyAuthStorage: new (authPath: string) => CredentialStore;
+  }>("./core/auth-storage.js", readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
+  return withoutFileText(readOnly ? new module.ReadOnlyAuthStorage(authPath) : module.AuthStorage.create(authPath));
+}
+
+/**
+ * Leave a provider Usher refuses outright with no way to resolve a credential, so neither a
+ * stored credential nor an environment variable makes it usable. Its models stay listed.
+ */
+function blockRefusedProviders(runtime: ModelRuntime): void {
+  for (const providerId of Object.keys(REFUSED_PROVIDERS)) {
+    const provider = runtime.getProvider(providerId);
+    if (!provider) continue;
+    runtime.registerNativeProvider({
+      ...provider,
+      auth: { apiKey: { name: provider.auth.apiKey?.name ?? provider.name, check: async () => undefined, resolve: async () => undefined } },
+    });
+  }
+}
+
+/** Whether an API-key resolution carries a Claude Pro/Max token anywhere (key, headers, env). */
+function carriesClaudeToken(result: AuthResult): boolean {
+  return [result.auth.apiKey, ...Object.values(result.auth.headers ?? {}), ...Object.values(result.env ?? {})].some(
+    (value) => typeof value === "string" && isClaudeSubscriptionToken(value),
+  );
+}
+
+/**
+ * `apiKey` with the Claude-token rule: the environment it reads hides REFUSED_ENV and any value
+ * holding a Claude Pro/Max token (so Pi moves on to its next source, as with the variable unset),
+ * a credential handed in that is such a token is not used, and a resolution that still carries
+ * one is dropped. Each refusal is noted by provider and reason, never by value.
+ */
+function guardedApiKey(providerId: string, apiKey: ApiKeyAuth, note: (refused: RefusedSignIn) => void): ApiKeyAuth {
+  const env = (ctx: AuthContext): AuthContext => ({
+    fileExists: (file) => ctx.fileExists(file),
+    env: async (name) => {
+      const value = await ctx.env(name);
+      if (!value) return value;
+      const refused = REFUSED_ENV[name] ?? (isClaudeSubscriptionToken(value) ? `a Claude Pro/Max token in ${name}, ${CLAUDE_TOKEN_REASON}` : undefined);
+      if (!refused) return value;
+      note({ providerId, reason: refused });
+      return undefined;
+    },
+  });
+  const refusedKey = (credential: ApiKeyCredential | undefined): boolean => {
+    if (!isClaudeSubscriptionToken(credential?.key)) return false;
+    note({ providerId, reason: `a Claude Pro/Max token given as an API key, ${CLAUDE_TOKEN_REASON}` });
+    return true;
+  };
+  const guarded: ApiKeyAuth = {
+    ...apiKey,
+    resolve: async ({ ctx, credential, signal }) => {
+      if (refusedKey(credential)) return undefined;
+      const result = await apiKey.resolve({ ctx: env(ctx), credential, signal });
+      if (!result || !carriesClaudeToken(result)) return result;
+      note({ providerId, reason: `a Claude Pro/Max token, ${CLAUDE_TOKEN_REASON}` });
+      return undefined;
+    },
+  };
+  const check = apiKey.check;
+  if (check) {
+    guarded.check = async ({ ctx, credential, signal }) => (refusedKey(credential) ? undefined : check({ ctx: env(ctx), credential, signal }));
+  }
+  return guarded;
+}
+
+/**
+ * Apply the Claude-token rule to every provider with a model on Anthropic's API, where Pi switches
+ * to Claude Code's identity for such a token. (Other providers never send that identity; a token
+ * stored for one is still hidden by the store.)
+ */
+function guardClaudeTokens(runtime: ModelRuntime, credentials: UsherCredentialStore): void {
+  for (const provider of runtime.getProviders()) {
+    const apiKey = provider.auth.apiKey;
+    if (REFUSED_PROVIDERS[provider.id] || !apiKey) continue;
+    if (!runtime.getModels(provider.id).some((model) => model.api === "anthropic-messages")) continue;
+    runtime.registerNativeProvider({
+      ...provider,
+      auth: { ...provider.auth, apiKey: guardedApiKey(provider.id, apiKey, (refused) => credentials.noteRefused(refused)) },
+    });
+  }
+}
+
+export interface UsherModels {
+  runtime: ModelRuntime;
+  credentials: UsherCredentialStore;
+}
+
+/**
+ * Usher's model runtime over Pi's auth file (`<Pi agent dir>/auth.json`, the agent dir from
+ * PI_CODING_AGENT_DIR or ~/.pi/agent), with the sign-in rule applied. The start-up availability
+ * pass runs offline and after the refused providers are blocked; `refreshOnCreate: false` skips it
+ * (availability is then checked on first use). `readOnly` (for `usher status`) reads the auth file
+ * without writing, locking or running anything (see `piAuthStorage`): a command key then counts as
+ * configured by its presence, since what it would print is not known; a sign-in is never refreshed.
+ */
+export async function openUsherModels(options: { refreshOnCreate?: boolean; readOnly?: boolean } = {}): Promise<UsherModels> {
+  const [{ getAgentDir }, { ModelRuntime }] = await Promise.all([
+    piModule<{ getAgentDir: typeof import("@earendil-works/pi-coding-agent").getAgentDir }>("./config.js", "getAgentDir"),
+    piModule<{ ModelRuntime: typeof import("@earendil-works/pi-coding-agent").ModelRuntime }>("./core/model-runtime.js", "ModelRuntime"),
+  ]);
+  const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true));
+  // Read-only, a damaged file fails here with an AuthFileError rather than inside Pi's passes.
+  if (options.readOnly) await credentials.list();
+  const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
+  blockRefusedProviders(runtime);
+  guardClaudeTokens(runtime, credentials);
+  if (options.refreshOnCreate !== false) {
+    await runtime.refresh({ allowNetwork: false });
+    // Blocking a provider also starts a background refresh (Pi's registerNativeProvider). When
+    // its availability pass started after this one, this one returned without writing the
+    // snapshot new sessions pick a model from; one more pass, now the latest, writes it.
+    await runtime.getAvailable();
+  }
+  return { runtime, credentials };
+}

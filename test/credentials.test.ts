@@ -1,0 +1,271 @@
+// Credentials through the built bin entry, the way Hallpass runs it: a real subprocess with
+// Pi's own credential handling (here an environment variable) and nothing offline-unsafe.
+// Scans everything the process wrote to stdout and stderr for the secret.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { credentialProblem } from "../src/model-options.ts";
+import { openUsherModels } from "../src/sign-ins.ts";
+import { HALLPASS_INITIALIZE, tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
+
+const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
+const SECRET = "sk-ant-usher-leak-check-7d41c9e0b6a2f358";
+
+interface Reply {
+  result?: any;
+  error?: { code: number; message: string; data?: { message?: string } };
+}
+
+/** Run the bin entry with `env` added on top of this process's (already credential-free) env. */
+async function withBin(env: Record<string, string>, run: (call: (method: string, params: unknown) => Promise<Reply>) => Promise<void>) {
+  assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
+  const home = tempDir("cred-home");
+  const cwd = tempDir("cred-cwd");
+  const child = spawn(process.execPath, [BIN], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher"), ...env },
+  });
+  let stdout = "";
+  let stderr = "";
+  let buffer = "";
+  const pending = new Map<number, (reply: Reply) => void>();
+  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+  child.stdout.setEncoding("utf8").on("data", (d: string) => {
+    stdout += d;
+    buffer += d;
+    let nl: number;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const msg = JSON.parse(buffer.slice(0, nl)) as Reply & { id?: number };
+      buffer = buffer.slice(nl + 1);
+      if (typeof msg.id === "number") pending.get(msg.id)?.(msg);
+    }
+  });
+  let nextId = 1;
+  const call = (method: string, params: unknown) =>
+    new Promise<Reply>((resolve) => {
+      const id = nextId++;
+      pending.set(id, resolve);
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  try {
+    assert.equal((await call("initialize", HALLPASS_INITIALIZE)).result.protocolVersion, 1);
+    await run((method, params) => call(method, { ...(params as object) }));
+    return { cwd, stdout, stderr: () => stderr, all: () => stdout + stderr };
+  } finally {
+    child.stdin.end();
+    await new Promise((resolve) => child.on("exit", resolve));
+    for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a key in Pi's environment makes that provider's models selectable and appears nowhere in the output", async () => {
+  let output = "";
+  const cwd = tempDir("cred-cwd-1");
+  try {
+    await withBin({ ANTHROPIC_API_KEY: SECRET }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
+      assert.ok(option, "a model option");
+      const anthropic: string[] = option.options.map((o: { value: string }) => o.value).filter((v: string) => v.startsWith("anthropic/"));
+      assert.ok(anthropic.length >= 2, `anthropic models offered: ${anthropic.length}`);
+      const other = anthropic.find((v) => v !== option.currentValue)!;
+      const switched = (await call("session/set_config_option", { sessionId: created.sessionId, configId: "model", value: other })).result;
+      assert.equal(switched.configOptions[0].currentValue, other);
+      const refused = (await call("session/set_config_option", { sessionId: created.sessionId, configId: "model", value: "openai/gpt-5" })).error;
+      assert.equal(refused?.code, -32602);
+    }).then((r) => (output = r.all()));
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+  assert.ok(output.length > 0);
+  assert.ok(!output.includes(SECRET), "the key must not appear on stdout or stderr");
+});
+
+/** A temporary Pi agent directory (never the real ~/.pi) whose auth.json holds `entries`. */
+function piDirWith(entries: Record<string, unknown>): string {
+  const piDir = tempDir("cred-pi");
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify(entries));
+  return piDir;
+}
+
+const IN_A_DAY = Date.now() + 24 * 3600_000;
+
+test("a Claude Pro/Max, Codex CLI or GitHub Copilot login in Pi's auth.json is never used, the prompt says so, and no token appears", async () => {
+  // Hallpass 042 D-042-6: only API keys and Sign in with ChatGPT.
+  const tokens = {
+    anthropic: "sk-ant-oat01-usher-login-check-5c2e9a17f04b",
+    codex: "usher-codex-login-check-1b7e40c9d2a5",
+    copilot: "gho_usherCopilotLoginCheck93d1f5",
+  };
+  const piDir = piDirWith({
+    anthropic: { type: "oauth", access: tokens.anthropic, refresh: `${tokens.anthropic}-r`, expires: IN_A_DAY },
+    "openai-codex": { type: "oauth", access: tokens.codex, refresh: `${tokens.codex}-r`, expires: IN_A_DAY, accountId: "acct" },
+    "github-copilot": { type: "oauth", access: tokens.copilot, refresh: `${tokens.copilot}-r`, expires: IN_A_DAY },
+  });
+  const cwd = tempDir("cred-cwd-3");
+  let output = "";
+  try {
+    // GitHub Copilot is refused with any credential, its environment token included.
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir, COPILOT_GITHUB_TOKEN: `${tokens.copilot}-env` }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      assert.deepEqual(created.configOptions, [], "no model is offered");
+      const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
+      assert.equal(failed?.code, -32603);
+      assert.match(failed!.message, /No model is usable/);
+      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Add an API key/.exec(failed!.message) ?? [];
+      assert.match(refused, /anthropic \(a Claude Pro\/Max sign-in/);
+      assert.match(refused, /openai-codex \(a Codex CLI sign-in/);
+      assert.match(refused, /github-copilot \(GitHub Copilot requests present Visual Studio Code/);
+      // Providers Usher cannot use at all are not named as lacking an API key.
+      const [, lacking = ""] = /Providers without an API key or login: (.*)\.$/.exec(failed!.message) ?? [];
+      for (const provider of ["github-copilot", "openai-codex"]) assert.ok(!lacking.split(", ").includes(provider), `${provider} in: ${lacking}`);
+    });
+    output = run.all();
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+  assert.ok(output.length > 0);
+  for (const token of Object.values(tokens)) assert.ok(!output.includes(token), "no token on stdout or stderr");
+});
+
+test("a Claude Pro/Max token in the environment or stored as an API key is never used, the prompt says so, and it appears nowhere", async () => {
+  // Pi would send it with Claude Code's identity (Hallpass 042 D-042-6). No model is offered, so no
+  // request is ever made with it: the prompt fails before any model is called.
+  const token = "sk-ant-oat01-usher-prompt-check-8e3b5d2a1c";
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: `${token}-stored` } });
+  const cwd = tempDir("cred-cwd-7");
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir, ANTHROPIC_OAUTH_TOKEN: token, ANTHROPIC_AUTH_TOKEN: `${token}-bearer` }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      assert.deepEqual(created.configOptions, [], "no model is offered");
+      const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
+      assert.equal(failed?.code, -32603);
+      assert.match(failed!.message, /No model is usable/);
+      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Add an API key/.exec(failed!.message) ?? [];
+      assert.match(refused, /anthropic \(a Claude Pro\/Max token stored as an API key/);
+      assert.match(refused, /anthropic \(a Claude Pro\/Max token in ANTHROPIC_OAUTH_TOKEN/);
+      assert.match(refused, /anthropic \(a Claude Pro\/Max token in ANTHROPIC_AUTH_TOKEN/);
+    });
+    assert.ok(!run.all().includes(token), "no token on stdout or stderr");
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("with a refused Claude login stored, an Anthropic API key in the environment is still used", async () => {
+  const piDir = piDirWith({ anthropic: { type: "oauth", access: "sk-ant-oat01-usher-env-check-0a9b", refresh: "r", expires: IN_A_DAY } });
+  const cwd = tempDir("cred-cwd-4");
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir, ANTHROPIC_API_KEY: SECRET }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
+      assert.ok(option, "a model option");
+      assert.match(option.currentValue, /^anthropic\//);
+    });
+    assert.ok(!run.all().includes(SECRET));
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Sign in with ChatGPT stored in Pi's auth.json makes OpenAI's models selectable, and its token appears nowhere", async () => {
+  const access = "usher-chatgpt-login-check-6f2d81a0c3e7";
+  const piDir = piDirWith({ openai: { type: "oauth", access, refresh: `${access}-r`, expires: IN_A_DAY, clientId: "client" } });
+  const cwd = tempDir("cred-cwd-5");
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
+      assert.ok(option, "a model option");
+      const values: string[] = option.options.map((o: { value: string }) => o.value);
+      assert.ok(values.length > 0 && values.every((v) => v.startsWith("openai/")), `only OpenAI: ${values.join(", ")}`);
+    });
+    assert.ok(!run.all().includes(access));
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("with no credential at all, session/new succeeds with no model option and the prompt names the problem", async () => {
+  const cwd = tempDir("cred-cwd-2");
+  try {
+    const run = await withBin({}, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      assert.deepEqual(created.configOptions, []);
+      const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
+      assert.equal(failed?.code, -32603);
+      assert.match(failed!.message, /No model is usable/);
+      assert.match(failed!.message, /API key or login/);
+      // Names the providers that lack a login, among them the common ones.
+      const [, named = ""] = /Providers without an API key or login: (.*)\.$/.exec(failed!.message) ?? [];
+      for (const provider of ["anthropic", "openai", "google"]) assert.ok(named.split(", ").includes(provider), `${provider} in: ${named}`);
+      assert.equal(failed!.data?.message, failed!.message);
+    });
+    assert.ok(!run.all().includes(SECRET));
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("a new session's default model comes from Usher's table: the first provider with a key, in a fixed order", async () => {
+  const cwd = tempDir("cred-cwd-6");
+  const current = async (env: Record<string, string>) => {
+    let value = "";
+    await withBin(env, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      value = created.configOptions.find((o: { category: string }) => o.category === "model")?.currentValue;
+    });
+    return value;
+  };
+  try {
+    assert.equal(await current({ ANTHROPIC_API_KEY: SECRET }), "anthropic/claude-sonnet-5-5");
+    assert.equal(await current({ OPENAI_API_KEY: SECRET }), "openai/gpt-6.1-sol");
+    assert.equal(await current({ OPENAI_API_KEY: SECRET, ANTHROPIC_API_KEY: SECRET }), "anthropic/claude-sonnet-5-5", "anthropic comes first");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the per-model credential error says what Usher does not use, the same way for a stored sign-in and for ANTHROPIC_OAUTH_TOKEN, and carries no value", async () => {
+  // The branch for a session whose model's provider has no credential Usher uses (not "No model is
+  // usable"): reached in process, with Usher's model runtime over a temporary Pi directory.
+  const token = "sk-ant-oat01-usher-wording-check-4d7a90c3e1";
+  const reason = "which Anthropic does not allow in third-party tools";
+  const piDir = piDirWith({});
+  const saved = { dir: process.env.PI_CODING_AGENT_DIR, token: process.env.ANTHROPIC_OAUTH_TOKEN };
+  const problem = async () => {
+    const { runtime, credentials } = await openUsherModels();
+    const model = runtime.getModel("anthropic", "claude-sonnet-5-5");
+    assert.ok(model, "an Anthropic model is in the catalog");
+    return credentialProblem(runtime, model, await credentials.refusedSignIns());
+  };
+  const sentence = (what: string) =>
+    `No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use ${what}, ${reason}; an API key is needed. ` +
+    "Add an API key for anthropic with `usher login <provider>` (or Sign in with ChatGPT: `usher login openai-chatgpt`), or choose another model.";
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    delete process.env.ANTHROPIC_OAUTH_TOKEN;
+
+    // Stored: a Claude Pro/Max sign-in in Pi's auth file.
+    fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "oauth", access: token, refresh: `${token}-r`, expires: IN_A_DAY } }));
+    const stored = await problem();
+    assert.equal(stored, sentence("a Claude Pro/Max sign-in"));
+
+    // Environment: only ANTHROPIC_OAUTH_TOKEN, nothing stored.
+    fs.writeFileSync(path.join(piDir, "auth.json"), "{}");
+    process.env.ANTHROPIC_OAUTH_TOKEN = token;
+    const fromEnv = await problem();
+    assert.equal(fromEnv, sentence("a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN"));
+
+    for (const message of [stored, fromEnv]) assert.ok(!message?.includes(token), "no token in the error");
+  } finally {
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", saved.dir], ["ANTHROPIC_OAUTH_TOKEN", saved.token]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});

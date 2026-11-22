@@ -1,0 +1,103 @@
+// The model choice Usher offers over ACP, and the readable error for a missing credential.
+// Credentials stay with Pi's model runtime: this module only asks which providers have one
+// and never reads, stores or prints a credential value.
+import type * as acp from "@agentclientprotocol/sdk";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { CHATGPT_SIGN_IN, providerRefusal, signInRefusal, type RefusedSignIn } from "./sign-ins.ts";
+
+/** The `configId` of the model option. */
+export const MODEL_CONFIG_ID = "model";
+
+/** The value a client sends to pick `model`: `<provider>/<modelId>`. */
+export function modelValue(model: Pick<Model<Api>, "provider" | "id">): string {
+  return `${model.provider}/${model.id}`;
+}
+
+/**
+ * The model a Pi session really has. A session created with no usable model carries Pi's
+ * placeholder (provider and id both "unknown", from pi-agent-core); that counts as none.
+ */
+export function chosenModel(model: Model<Api> | undefined): Model<Api> | undefined {
+  return model && !(model.provider === "unknown" && model.id === "unknown") ? model : undefined;
+}
+
+export interface ModelOffer {
+  /** The session's `configOptions`: one model select, or none when no model is usable. */
+  configOptions: acp.SessionConfigOption[];
+  /** The offered models by value. */
+  models: Map<string, Model<Api>>;
+}
+
+/** The models that can be used right now (those with a credential), as the model option. */
+export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api> | undefined): Promise<ModelOffer> {
+  const current = chosenModel(sessionModel);
+  const available = await runtime.getAvailable();
+  const models = new Map(available.map((model) => [modelValue(model), model]));
+  // Without a usable model, or in a session that has none, there is nothing to choose between.
+  if (models.size === 0 || !current) return { configOptions: [], models };
+  const option: acp.SessionConfigOption = {
+    id: MODEL_CONFIG_ID,
+    name: "Model",
+    type: "select",
+    category: "model",
+    // A session model that is no longer usable is still the current one: the next prompt says why.
+    currentValue: modelValue(current),
+    options: [...models].map(([value, model]) => ({ value, name: model.name, description: model.provider })),
+  };
+  return { configOptions: [option], models };
+}
+
+/**
+ * Usher's default model for a session with no chosen model: the first entry, in this order, whose
+ * provider has a credential Usher uses. Each is the provider's newest general model at its middle
+ * price (Pi 1.5.2's own default for anthropic is the costliest tier, Opus). Review when Pi's
+ * catalogue changes; an entry Pi no longer lists is skipped. None usable: Pi picks.
+ */
+export const DEFAULT_MODELS: readonly { provider: string; id: string }[] = [
+  { provider: "anthropic", id: "claude-sonnet-5-5" },
+  { provider: "openai", id: "gpt-6.1-sol" },
+  { provider: "google", id: "gemini-4-argon" },
+];
+
+/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks). */
+export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | undefined> {
+  const available = await runtime.getAvailable();
+  for (const entry of DEFAULT_MODELS) {
+    const model = available.find((m) => m.provider === entry.provider && m.id === entry.id);
+    if (model) return model;
+  }
+  return undefined;
+}
+
+/**
+ * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
+ * It names the provider and says an API key or login is missing, and names the sign-ins
+ * Usher does not use (`refused`, stored or from the environment) by provider and kind; it never carries a credential.
+ */
+export async function credentialProblem(
+  runtime: ModelRuntime,
+  sessionModel: Model<Api> | undefined,
+  refused: readonly RefusedSignIn[] = [],
+): Promise<string | undefined> {
+  const login = `with \`usher login <provider>\` (or Sign in with ChatGPT: \`usher login ${CHATGPT_SIGN_IN.name}\`)`;
+  const model = chosenModel(sessionModel);
+  if (!model) {
+    // The providers that have models but no credential, in the runtime's order; not those Usher
+    // has no way to use (refused outright, or offering only a sign-in Usher refuses).
+    const usable = new Set((await runtime.getAvailable()).map((available) => available.provider));
+    const lacking = runtime
+      .getProviders()
+      .filter((provider) => !usable.has(provider.id) && runtime.getModels(provider.id).length > 0)
+      .filter((provider) => !providerRefusal(provider.id))
+      .filter((provider) => provider.auth.apiKey || (provider.auth.oauth && !signInRefusal(provider.id, "oauth")))
+      .map((provider) => provider.id);
+    const notUsed = refused.length > 0 ? ` Usher does not use these sign-ins: ${refused.map((r) => `${r.providerId} (${r.reason})`).join("; ")}.` : "";
+    const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
+    return `No model is usable: no provider has an API key or login.${notUsed} Add an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
+  }
+  if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
+  const own = refused.find((r) => r.providerId === model.provider);
+  const notUsed = own ? ` Usher does not use ${own.reason}; an API key is needed.` : "";
+  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} Add an API key for ${model.provider} ${login}, or choose another model.`;
+}
