@@ -72,8 +72,8 @@ export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | 
 
 /**
  * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
- * It names the provider and says an API key or login is missing, and names the stored sign-ins
- * Usher does not use (`refused`) by provider and kind; it never carries a credential.
+ * It names the provider and says an API key or login is missing, and names the sign-ins
+ * Usher does not use (`refused`, stored or from the environment) by provider and kind; it never carries a credential.
  */
 export async function credentialProblem(
   runtime: ModelRuntime,
@@ -98,6 +98,6 @@ export async function credentialProblem(
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   const own = refused.find((r) => r.providerId === model.provider);
-  const notUsed = own ? ` Usher does not use the stored ${own.reason}; an API key is needed.` : "";
+  const notUsed = own ? ` Usher does not use ${own.reason}; an API key is needed.` : "";
   return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} Add an API key for ${model.provider} ${login}, or choose another model.`;
 }

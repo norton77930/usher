@@ -7,6 +7,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { credentialProblem } from "../src/model-options.ts";
+import { openUsherModels } from "../src/sign-ins.ts";
 import { HALLPASS_INITIALIZE, tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
 
 const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
@@ -224,5 +226,46 @@ test("a new session's default model comes from Usher's table: the first provider
     assert.equal(await current({ OPENAI_API_KEY: SECRET, ANTHROPIC_API_KEY: SECRET }), "anthropic/claude-sonnet-5-5", "anthropic comes first");
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("the per-model credential error says what Usher does not use, the same way for a stored sign-in and for ANTHROPIC_OAUTH_TOKEN, and carries no value", async () => {
+  // The branch for a session whose model's provider has no credential Usher uses (not "No model is
+  // usable"): reached in process, with Usher's model runtime over a temporary Pi directory.
+  const token = "sk-ant-oat01-usher-wording-check-4d7a90c3e1";
+  const reason = "which Anthropic does not allow in third-party tools";
+  const piDir = piDirWith({});
+  const saved = { dir: process.env.PI_CODING_AGENT_DIR, token: process.env.ANTHROPIC_OAUTH_TOKEN };
+  const problem = async () => {
+    const { runtime, credentials } = await openUsherModels();
+    const model = runtime.getModel("anthropic", "claude-sonnet-5-5");
+    assert.ok(model, "an Anthropic model is in the catalog");
+    return credentialProblem(runtime, model, await credentials.refusedSignIns());
+  };
+  const sentence = (what: string) =>
+    `No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use ${what}, ${reason}; an API key is needed. ` +
+    "Add an API key for anthropic with `usher login <provider>` (or Sign in with ChatGPT: `usher login openai-chatgpt`), or choose another model.";
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    delete process.env.ANTHROPIC_OAUTH_TOKEN;
+
+    // Stored: a Claude Pro/Max sign-in in Pi's auth file.
+    fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "oauth", access: token, refresh: `${token}-r`, expires: IN_A_DAY } }));
+    const stored = await problem();
+    assert.equal(stored, sentence("a Claude Pro/Max sign-in"));
+
+    // Environment: only ANTHROPIC_OAUTH_TOKEN, nothing stored.
+    fs.writeFileSync(path.join(piDir, "auth.json"), "{}");
+    process.env.ANTHROPIC_OAUTH_TOKEN = token;
+    const fromEnv = await problem();
+    assert.equal(fromEnv, sentence("a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN"));
+
+    for (const message of [stored, fromEnv]) assert.ok(!message?.includes(token), "no token in the error");
+  } finally {
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", saved.dir], ["ANTHROPIC_OAUTH_TOKEN", saved.token]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    fs.rmSync(piDir, { recursive: true, force: true });
   }
 });
