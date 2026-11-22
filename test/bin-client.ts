@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 
 export const BIN = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
 const SCRIPTED_MODEL = new URL("./bin-scripted-model.ts", import.meta.url).href;
+/** A preload under which the bin's model runtime never becomes ready (bin-stalled-runtime.ts). */
+export const STALLED_RUNTIME = new URL("./bin-stalled-runtime.ts", import.meta.url).href;
 
 export interface Message {
   id?: number;
@@ -25,18 +27,18 @@ const CALL_BOUND_MS = 45_000;
 
 /**
  * One bin subprocess with the scripted model, over `home` (its HOME and USHER_HOME parent), with
- * `env` added to its environment. `call` sends a request and resolves with its reply; `received`
- * holds every line in order.
+ * `env` added to its environment, and `preload` (default: the scripted model) loaded first. `call`
+ * sends a request and resolves with its reply; `received` holds every line in order.
  *
  * The subprocess never outlives the test `t`. A bin left running keeps the test file's process
  * alive, and the suite then hangs instead of failing. A test that times out goes on running its
  * body after its after-hooks, so the bin is killed when the test ends (after-hook) or times out
  * (its signal), every pending call rejects once the bin exits, and no bin starts once `t` is over.
  */
-export function startUsher(t: TestContext, home: string, env: Record<string, string> = {}) {
+export function startUsher(t: TestContext, home: string, env: Record<string, string> = {}, preload = SCRIPTED_MODEL) {
   if (t.signal.aborted) throw new Error("not starting a bin: the test has already timed out or been cancelled");
   const startedAt = Date.now();
-  const child = spawn(process.execPath, ["--import", SCRIPTED_MODEL, BIN], {
+  const child = spawn(process.execPath, ["--import", preload, BIN], {
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...process.env,

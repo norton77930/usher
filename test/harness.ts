@@ -214,6 +214,12 @@ export interface HarnessOptions {
   agentDir?: string;
   /** The session working directory. A folder passed here is not removed on close. */
   cwd?: string;
+  /**
+   * How the adapter creates the model runtime, as the bin does once it serves ACP. Unset: the
+   * runtime is there from the start. A test can hold it back (`(runtime) => gate.then(() => runtime)`)
+   * or fail it.
+   */
+  modelRuntime?: (runtime: ModelRuntime) => Promise<ModelRuntime>;
 }
 
 export interface Harness {
@@ -329,7 +335,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const { agentStream, clientStream, endAgentInput } = pipePair((chunk) => outputChunks.push(decoder.decode(chunk, { stream: true })));
   const agentConnection = serveAcp(agentStream, {
     profile: options.profile ?? browserProfile,
-    modelRuntime,
+    modelRuntime: options.modelRuntime ? () => options.modelRuntime!(modelRuntime) : modelRuntime,
     model: noModels ? undefined : faux.getModel("faux-1"),
     agentDir,
     mcp: options.mcp,

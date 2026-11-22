@@ -30,6 +30,8 @@ ModelRuntime.create = async (...args: Parameters<typeof create>) => {
   runtime.registerNativeProvider(faux.provider);
   // Registering refreshes the available models in the background, and a new session picks its
   // model from that snapshot: without this wait, a loaded machine starts sessions with no model.
-  await runtime.getAvailable();
+  // An availability pass that a later one overtakes leaves the old snapshot, so check again until
+  // the faux provider is in it (the background pass can overtake only once).
+  for (let pass = 0; pass < 10 && !runtime.hasConfiguredAuth("faux"); pass++) await runtime.getAvailable();
   return runtime;
 };

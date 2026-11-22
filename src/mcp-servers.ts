@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
-import { createMcpExtension, type ExtensionFactory, type McpServerEntry } from "@earendil-works/pi-coding-agent";
+import type { createMcpExtension, ExtensionFactory, McpServerEntry } from "@earendil-works/pi-coding-agent";
 import { StdioTransport, type JsonRpcMessage, type StdioTransportOptions } from "@earendil-works/pi-mcp";
 
 /** MCP tool calls may wait minutes for the owner's consent in the browser. */
@@ -27,6 +27,11 @@ export interface McpConnectOptions {
   startupTimeoutMs: number;
   /** File Pi appends server log notifications to, and Usher every server's stderr. */
   logPath: string;
+  /**
+   * Pi's `createMcpExtension`. Passed in rather than imported: Pi's package takes seconds to load,
+   * and the bin serves ACP before it has loaded (see bin.ts).
+   */
+  createExtension: typeof createMcpExtension;
 }
 
 export interface SessionMcpServers {
@@ -214,7 +219,7 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
     scope: "extension",
   }));
 
-  const extension = createMcpExtension({
+  const extension = options.createExtension({
     loadConfig: () => ({ servers: entries, errors: [], autoEnableCodemode: false }),
     logPath: options.logPath,
     createTransport: (entry, cwd) => {

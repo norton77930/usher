@@ -9,19 +9,19 @@
 // - AdapterOptions.modelRuntime / model: which models a session can use. model-options.ts
 //   turns them into the ACP model option and the missing-credential error.
 // - serveAcp(): the table of ACP methods. Unregistered methods answer "method not found".
+//
+// Pi's package is loaded on first use (loadPi), not imported: it takes seconds to load, and the
+// bin serves ACP before it has (`initialize` needs none of it).
 import fs from "node:fs";
 import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
-import {
-  createAgentSession,
-  DefaultResourceLoader,
+import type {
+  AgentSession,
+  AgentSessionEvent,
+  ExtensionFactory,
+  ModelRuntime,
   SessionManager,
-  SettingsManager,
-  type AgentSession,
-  type AgentSessionEvent,
-  type ExtensionFactory,
-  type ModelRuntime,
-  type ToolCallEventResult,
+  ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
@@ -39,9 +39,13 @@ export interface AdapterOptions {
   profile: Profile;
   /**
    * The model runtime sessions use. Injected so that production wiring (the bin entry,
-   * Pi's own credentials) and tests (a scripted model) differ only here.
+   * Pi's own credentials) and tests (a scripted model) differ only here. Either the runtime, or a
+   * function that creates it: called once, right after `initialize` has been answered or when a
+   * request first needs models, whichever comes first. Every request that needs models waits for
+   * it; if it cannot be created, those requests fail with the reason. (Loading Pi's package blocks
+   * the event loop for seconds, so a creation started any earlier would hold back `initialize`.)
    */
-  modelRuntime: ModelRuntime;
+  modelRuntime: ModelRuntime | (() => Promise<ModelRuntime>);
   /** Model for new sessions. Unset: Pi picks a default among models with a credential. */
   model?: Model<Api>;
   /** Usher-owned Pi agent directory. Never the user's `~/.pi/agent`. */
@@ -73,17 +77,24 @@ const PI_BUILTIN_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep",
 
 const USHER_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
+/** Pi's package, loaded on first use (Node loads it once). */
+function loadPi() {
+  return import("@earendil-works/pi-coding-agent");
+}
+
 /**
  * Build a Pi session for `profile` that loads nothing implicitly from disk: no extensions,
  * skills, prompt templates, themes, context files, settings or system prompt files.
  */
 async function createPiSession(
   options: AdapterOptions,
+  modelRuntime: ModelRuntime,
   cwd: string,
   extensionFactories: ExtensionFactory[],
   store: { sessionManager: SessionManager; model: Model<Api> | undefined },
 ): Promise<AgentSession> {
   const { profile } = options;
+  const { createAgentSession, DefaultResourceLoader, SettingsManager } = await loadPi();
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const resourceLoader = new DefaultResourceLoader({
     cwd,
@@ -104,7 +115,7 @@ async function createPiSession(
   const { session } = await createAgentSession({
     cwd,
     agentDir: options.agentDir,
-    modelRuntime: options.modelRuntime,
+    modelRuntime,
     model: store.model,
     resourceLoader,
     settingsManager,
@@ -146,7 +157,8 @@ function sessionsDir(options: AdapterOptions): string {
  * A new persistent session. Pi writes a session file only once it holds a message, so the
  * header is written here: a session that was opened but never prompted can still be loaded.
  */
-function newSessionStore(options: AdapterOptions, cwd: string): SessionManager {
+async function newSessionStore(options: AdapterOptions, cwd: string): Promise<SessionManager> {
+  const { SessionManager } = await loadPi();
   const dir = sessionsDir(options);
   fs.mkdirSync(dir, { recursive: true });
   const header = SessionManager.inMemory(cwd).getHeader();
@@ -161,8 +173,9 @@ function newSessionStore(options: AdapterOptions, cwd: string): SessionManager {
  * system is touched, and the file is checked whole before Pi reads it: Pi silently starts a
  * new session over an empty file and skips lines it cannot parse.
  */
-function openSessionStore(options: AdapterOptions, sessionId: string, cwd: string): SessionManager {
+async function openSessionStore(options: AdapterOptions, sessionId: string, cwd: string): Promise<SessionManager> {
   if (!SESSION_ID.test(sessionId)) throw sessionNotFound(sessionId);
+  const { SessionManager } = await loadPi();
   const dir = sessionsDir(options);
   const file = path.join(dir, `${sessionId}.jsonl`);
   let text: string;
@@ -197,13 +210,13 @@ function sessionFileProblem(text: string, sessionId: string): string | undefined
 }
 
 /** The model the stored session last used, if it is still usable. */
-async function lastUsedModel(options: AdapterOptions, store: SessionManager): Promise<Model<Api> | undefined> {
+async function lastUsedModel(modelRuntime: ModelRuntime, store: SessionManager): Promise<Model<Api> | undefined> {
   const last = store
     .getBranch()
     .filter((entry) => entry.type === "model_change")
     .at(-1);
   if (!last) return undefined;
-  const available = await options.modelRuntime.getAvailable();
+  const available = await modelRuntime.getAvailable();
   return available.find((model) => model.provider === last.provider && model.id === last.modelId);
 }
 
@@ -516,24 +529,49 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   const { profile } = options;
   const sessions = new Map<string, UsherSession>();
 
+  // The connection is served before the model runtime exists (Hallpass 042 R-564). It is created
+  // once; a creation failure is kept, and every request that needs models gets it as its error.
+  let runtimeReady: Promise<ModelRuntime> | undefined;
+  function startModelRuntime(): Promise<ModelRuntime> {
+    if (!runtimeReady) {
+      const given = options.modelRuntime;
+      runtimeReady = typeof given === "function" ? Promise.resolve().then(given) : Promise.resolve(given);
+      runtimeReady.catch(() => undefined);
+    }
+    return runtimeReady;
+  }
+  async function modelRuntime(): Promise<ModelRuntime> {
+    try {
+      return await startModelRuntime();
+    } catch (error) {
+      const reason = clientSafeModelError(error instanceof Error ? error.message : String(error));
+      throw internalError(`Usher could not load its models, so no session can start: ${reason}`);
+    }
+  }
+
   const app = acp
     .agent({ name: "usher" })
-    .onRequest("initialize", async () => ({
-      protocolVersion: acp.PROTOCOL_VERSION,
-      agentCapabilities: {
-        loadSession: true,
-        promptCapabilities: { image: false, audio: false, embeddedContext: false },
-        mcpCapabilities: { http: false, sse: false },
-      },
-      agentInfo: { name: "usher", version: USHER_VERSION },
-      authMethods: [],
-    }))
+    .onRequest("initialize", async () => {
+      // Once this answer is written (it is, in the promise callbacks that run before any immediate).
+      setImmediate(() => void startModelRuntime());
+      return {
+        protocolVersion: acp.PROTOCOL_VERSION,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          mcpCapabilities: { http: false, sse: false },
+        },
+        agentInfo: { name: "usher", version: USHER_VERSION },
+        authMethods: [],
+      };
+    })
     // Errors of every handler that acts on a running session go through redactingErrors with that
     // session's redaction. A session's own startup (session/new, and the new servers of a
     // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
     // Usher's wording as it is.
     .onRequest("session/new", async ({ params }) => {
-      const store = newSessionStore(options, params.cwd);
+      await modelRuntime();
+      const store = await newSessionStore(options, params.cwd);
       let session: UsherSession;
       try {
         session = await startSession(params.cwd, params.mcpServers, store, options.model);
@@ -571,7 +609,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         const model = params.configId === MODEL_CONFIG_ID && typeof params.value === "string" ? session.offer.models.get(params.value) : undefined;
         if (!model) throw acp.RequestError.invalidParams({ configId: params.configId, value: params.value }, "Unknown option or value");
         await session.pi.setModel(model);
-        session.offer = await offerModels(options.modelRuntime, session.pi.model);
+        session.offer = await offerModels(await modelRuntime(), session.pi.model);
         return { configOptions: session.offer.configOptions };
       }),
     )
@@ -602,14 +640,15 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   /** `session/load`: replace the session if it is open here, reopen it, replay its transcript. */
   async function loadSession(params: acp.LoadSessionRequest, client: acp.AgentContext): Promise<acp.LoadSessionResponse> {
     const session = await oneLoadAtATime(params.sessionId, async () => {
+      const runtime = await modelRuntime();
       // Already open here: replace it, so that one live Pi session writes the file.
       const open = sessions.get(params.sessionId);
       if (open) {
         sessions.delete(open.id);
         await stopSession(open);
       }
-      const store = openSessionStore(options, params.sessionId, params.cwd);
-      const model = (await lastUsedModel(options, store)) ?? options.model;
+      const store = await openSessionStore(options, params.sessionId, params.cwd);
+      const model = (await lastUsedModel(runtime, store)) ?? options.model;
       return startSession(params.cwd, params.mcpServers, store, model);
     });
     for (const update of replayUpdates(session.pi)) {
@@ -632,7 +671,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     client: acp.AgentContext,
   ): Promise<acp.PromptResponse> {
     await announceModelChanges(session, client);
-    const problem = await credentialProblem(options.modelRuntime, session.pi.model);
+    const problem = await credentialProblem(await modelRuntime(), session.pi.model);
     if (problem) throw internalError(problem);
     // Cancelled before the Pi run started: the model is never asked.
     if (cancelled.aborted) return { stopReason: "cancelled" };
@@ -741,20 +780,22 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     store: SessionManager,
     model: Model<Api> | undefined,
   ): Promise<UsherSession> {
+    const runtime = await modelRuntime();
     const mcp = sessionMcpServers(mcpServers, {
       callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
       startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
       logPath: path.join(options.agentDir, "mcp.log"),
+      createExtension: (await loadPi()).createMcpExtension,
     });
     const updates: UpdateSink = {};
-    const pi = await createPiSession(options, cwd, [mcp.extension, permissionExtension(updates), toolProgressExtension(updates)], {
+    const pi = await createPiSession(options, runtime, cwd, [mcp.extension, permissionExtension(updates), toolProgressExtension(updates)], {
       sessionManager: store,
       model,
     });
     let offer: ModelOffer;
     try {
       await Promise.race([mcp.ready(), whenConnectionClosed]);
-      offer = await offerModels(options.modelRuntime, pi.model);
+      offer = await offerModels(runtime, pi.model);
       if (connectionClosed) await whenConnectionClosed;
     } catch (error) {
       // No half-built session: stop it and its MCP server processes.
@@ -833,7 +874,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
    * client asked for itself is answered in that response and never announced here.
    */
   async function announceModelChanges(session: UsherSession, client: acp.AgentContext): Promise<void> {
-    const offer = await offerModels(options.modelRuntime, session.pi.model);
+    const offer = await offerModels(await modelRuntime(), session.pi.model);
     const changed = JSON.stringify(offer.configOptions) !== JSON.stringify(session.offer.configOptions);
     session.offer = offer;
     if (changed) {
