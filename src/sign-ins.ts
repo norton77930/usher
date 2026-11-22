@@ -112,6 +112,8 @@ export class UsherCredentialStore implements CredentialStore {
   private readonly inner: CredentialStore;
   /** Credentials refused outside the store (an environment variable), by provider and reason. */
   private readonly refusedElsewhere = new Map<string, RefusedSignIn>();
+  /** Providers whose refused stored credential a write may replace (`allowReplacing`). */
+  private readonly replaceable = new Set<string>();
 
   constructor(inner: CredentialStore) {
     this.inner = inner;
@@ -140,9 +142,23 @@ export class UsherCredentialStore implements CredentialStore {
   }
 
   /**
+   * Let a write replace a refused credential stored for `providerId` (`usher login --replace`).
+   * Without it, such a credential belongs to another tool (Pi keeps one per provider) and stays.
+   */
+  allowReplacing(providerId: string): void {
+    this.replaceable.add(providerId);
+  }
+
+  /** Why the credential stored for `providerId` is not used, or undefined (none, or one Usher uses). */
+  async storedRefusal(providerId: string, options?: AuthOperationOptions): Promise<string | undefined> {
+    const entry = (await this.inner.list(options)).find((candidate) => candidate.providerId === providerId);
+    return entry ? this.refusal(entry, options) : undefined;
+  }
+
+  /**
    * Pi's write path (a login, an OAuth refresh). `fn` sees a refused credential as none, so it is
-   * never refreshed; a write of a refused kind is refused; and a refused credential left in place
-   * is not handed back.
+   * never refreshed; a write of a refused kind is refused; a refused credential is replaced only
+   * after `allowReplacing`; and a refused credential left in place is not handed back.
    */
   async modify(
     providerId: string,
@@ -155,6 +171,8 @@ export class UsherCredentialStore implements CredentialStore {
         const next = await fn(this.visible(providerId, current));
         const refusal = next && credentialRefusal(providerId, next);
         if (refusal) throw new Error(`Usher does not store ${refusal}.`);
+        const held = next && current && !this.replaceable.has(providerId) ? credentialRefusal(providerId, current) : undefined;
+        if (held) throw new Error(`Usher does not replace the sign-in stored for ${providerId} (${held}): it belongs to another tool.`);
         return next;
       },
       options,

@@ -28,7 +28,10 @@ A Claude Pro/Max token is never used, however it is supplied, because Pi would s
 node dist/bin.js login anthropic        # asks for the API key without echoing it
 printf '%s\n' "$KEY" | node dist/bin.js login anthropic   # or reads it from stdin
 node dist/bin.js login openai-chatgpt   # Sign in with ChatGPT: prints an address to open
+node dist/bin.js login anthropic --replace   # replace a sign-in Usher does not use (see below)
 ```
+
+Pi's auth file keeps one sign-in per provider, and other tools share it: the Pi CLI may keep a Claude Pro/Max sign-in there. `usher login <provider>` therefore does not overwrite a sign-in Usher does not use. It exits 1 and says that the stored sign-in belongs to another tool. Run `usher login <provider> --replace` to replace it, or set the provider's API key environment variable instead, which leaves the file alone.
 
 A new session with no model chosen starts with the first usable entry of a small table in `src/model-options.ts`: Claude Sonnet, then OpenAI's and Google's current general models. When none of them is usable, Pi picks.
 

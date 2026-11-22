@@ -71,12 +71,20 @@ test("a refused credential is never handed to Pi's write path (a refresh sees no
   assert.deepEqual(await inner.read("anthropic"), stored, "the stored credential is left alone");
 });
 
-test("a write of a refused kind fails and stores nothing; an API key replaces a refused sign-in", async () => {
-  const { inner, store } = await storeWith({ anthropic: oauth("sk-ant-oat01-fake-access-6666") });
+test("a write of a refused kind fails and stores nothing; an API key replaces a refused sign-in only when allowed", async () => {
+  const claude = oauth("sk-ant-oat01-fake-access-6666");
+  const { inner, store } = await storeWith({ anthropic: claude });
   await assert.rejects(store.modify("xai", async () => oauth("fake-xai-access-7777")), /Usher does not store an xAI subscription sign-in/);
   assert.equal(await inner.read("xai"), undefined);
 
+  // The Claude sign-in belongs to another tool sharing Pi's auth file.
+  assert.match((await store.storedRefusal("anthropic")) ?? "", /Claude Pro\/Max/);
   const key: Credential = { type: "api_key", key: "sk-ant-api03-fake-key-8888" };
+  await assert.rejects(store.modify("anthropic", async () => key), /does not replace the sign-in stored for anthropic \(a Claude Pro\/Max sign-in.*\): it belongs to another tool/);
+  assert.deepEqual(await inner.read("anthropic"), claude, "left as it was");
+
+  store.allowReplacing("anthropic");
   assert.deepEqual(await store.modify("anthropic", async () => key), key);
   assert.deepEqual(await inner.read("anthropic"), key);
+  assert.equal(await store.storedRefusal("anthropic"), undefined);
 });

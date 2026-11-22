@@ -16,12 +16,16 @@ export const USAGE = `Usage:
   usher status --json            print which providers Usher can use, as one JSON object
   usher login <provider>      store an API key for <provider>, read from a hidden prompt or stdin
   usher login ${CHATGPT_SIGN_IN.name}     sign in with ChatGPT (OpenAI)
+  usher login <provider> --replace   also replace a sign-in of <provider> that Usher does not use
 `;
+
+const REPLACE = "--replace";
 
 /** Run the command in `args` (the bin's arguments); resolves with the exit code. */
 export async function runCommand(args: readonly string[]): Promise<number> {
   if (args[0] === "status" && args.length === 2 && args[1] === "--json") return status();
-  if (args[0] === "login" && args.length === 2) return login(args[1]);
+  if (args[0] === "login" && args.length === 2 && args[1] !== REPLACE) return login(args[1], false);
+  if (args[0] === "login" && args.length === 3 && args[2] === REPLACE && args[1] !== REPLACE) return login(args[1], true);
   // Never echo the arguments: a key typed on the command line would be printed again.
   process.stderr.write(USAGE);
   return 2;
@@ -37,10 +41,10 @@ async function status(): Promise<number> {
   return 0;
 }
 
-async function login(name: string): Promise<number> {
+async function login(name: string, replace: boolean): Promise<number> {
   const chatgpt = name === CHATGPT_SIGN_IN.name;
   const providerId = chatgpt ? CHATGPT_SIGN_IN.providerId : name;
-  const { runtime } = await openUsherModels({ refreshOnCreate: false });
+  const { runtime, credentials } = await openUsherModels({ refreshOnCreate: false });
   const provider = runtime.getProvider(providerId);
   if (!provider) {
     // The name is not repeated: it may be a key typed in the wrong place.
@@ -56,6 +60,17 @@ async function login(name: string): Promise<number> {
     say(`usher: ${providerId} has no API key sign-in, and Usher does not use ${signInRefusal(providerId, "oauth")}.`);
     return 1;
   }
+  // Pi keeps one sign-in per provider in an auth file other tools (the Pi CLI) share: one Usher
+  // does not use belongs to them and is replaced only when asked.
+  const held = await credentials.storedRefusal(providerId);
+  if (held && !replace) {
+    say(
+      `usher: Pi's auth file holds ${held} for ${providerId}. That sign-in belongs to another tool, and Usher will not replace it. ` +
+        `Run \`usher login ${name} ${REPLACE}\` to replace it, or set ${providerId}'s API key environment variable instead.`,
+    );
+    return 1;
+  }
+  if (held) credentials.allowReplacing(providerId);
   const prompts = new Prompts();
   try {
     if (chatgpt) {

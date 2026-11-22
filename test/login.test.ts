@@ -19,13 +19,24 @@ interface Run {
 
 /**
  * Run `usher <args>` with `input` piped to stdin, in fresh temp directories, until it exits or
- * `until(output)` holds (then it is killed). The Pi agent directory is kept for the test to read.
+ * `until(output)` holds (then it is killed). The Pi agent directory is kept for the test to read;
+ * with `auth`, Pi's auth file holds it before the run.
  */
-async function usher(t: { after: (fn: () => void) => void }, args: string[], input: string, until?: (output: string) => boolean): Promise<Run> {
+async function usher(
+  t: { after: (fn: () => void) => void },
+  args: string[],
+  input: string,
+  until?: (output: string) => boolean,
+  auth?: Record<string, unknown>,
+): Promise<Run> {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("login-home");
   const piDir = path.join(home, "pi-agent");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  if (auth) {
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify(auth));
+  }
   const child = spawn(process.execPath, [BIN, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: piDir, USHER_HOME: path.join(home, "usher") },
@@ -56,6 +67,34 @@ test("usher login <provider> stores a piped API key in Pi's auth file and never 
   assert.deepEqual(storedAuth(run.piDir).anthropic, { type: "api_key", key: KEY });
   assert.match(run.output, /signed in to anthropic/);
   assert.ok(!run.output.includes(KEY), "the key is never printed");
+});
+
+test("usher login leaves another tool's refused sign-in in place unless --replace is given", async (t) => {
+  // Pi keeps one credential per provider; a Claude Pro/Max sign-in there belongs to the Pi CLI.
+  const claude = { type: "oauth", access: "sk-ant-oat01-usher-login-keep-2d7f", refresh: "r", expires: Date.now() + 3600_000 };
+  const kept = await usher(t, ["login", "anthropic"], `${KEY}\n`, undefined, { anthropic: claude });
+  assert.equal(kept.code, 1, kept.output);
+  assert.match(kept.output, /belongs to another tool/);
+  assert.match(kept.output, /Usher will not replace it/);
+  assert.match(kept.output, /usher login anthropic --replace/);
+  assert.match(kept.output, /API key environment variable/);
+  assert.deepEqual(storedAuth(kept.piDir).anthropic, claude, "the stored sign-in is left as it was");
+  assert.ok(!kept.output.includes(KEY) && !kept.output.includes(claude.access), "no credential printed");
+
+  const replaced = await usher(t, ["login", "anthropic", "--replace"], `${KEY}\n`, undefined, { anthropic: claude });
+  assert.equal(replaced.code, 0, replaced.output);
+  assert.deepEqual(storedAuth(replaced.piDir).anthropic, { type: "api_key", key: KEY });
+  assert.ok(!replaced.output.includes(KEY) && !replaced.output.includes(claude.access), "no credential printed");
+});
+
+test("usher login refuses a pasted Claude Pro/Max token, says why, and neither stores nor echoes it", async (t) => {
+  const token = "sk-ant-oat01-usher-login-paste-6b1e";
+  const run = await usher(t, ["login", "anthropic"], `${token}\n`);
+  assert.equal(run.code, 1, run.output);
+  assert.match(run.output, /Claude Pro\/Max token/);
+  assert.ok(!run.output.includes(token), "the token is never echoed");
+  const file = path.join(run.piDir, "auth.json");
+  if (fs.existsSync(file)) assert.ok(!fs.readFileSync(file, "utf8").includes(token), "nothing stored");
 });
 
 test("a key on the command line is refused, not echoed and not stored", async (t) => {
