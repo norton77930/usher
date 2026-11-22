@@ -25,6 +25,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
+import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
 import {
   envValueRedactor,
@@ -46,6 +47,11 @@ export interface AdapterOptions {
    * the event loop for seconds, so a creation started any earlier would hold back `initialize`.)
    */
   modelRuntime: ModelRuntime | (() => Promise<ModelRuntime>);
+  /**
+   * The stored sign-ins the model runtime does not use (sign-ins.ts), named in the error a prompt
+   * gets for lack of a credential. Unset: none.
+   */
+  refusedSignIns?: () => Promise<readonly RefusedSignIn[]>;
   /** Model for new sessions. Unset: Pi picks a default among models with a credential. */
   model?: Model<Api>;
   /** Usher-owned Pi agent directory. Never the user's `~/.pi/agent`. */
@@ -671,7 +677,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     client: acp.AgentContext,
   ): Promise<acp.PromptResponse> {
     await announceModelChanges(session, client);
-    const problem = await credentialProblem(await modelRuntime(), session.pi.model);
+    const problem = await credentialProblem(await modelRuntime(), session.pi.model, (await options.refusedSignIns?.()) ?? []);
     if (problem) throw internalError(problem);
     // Cancelled before the Pi run started: the model is never asked.
     if (cancelled.aborted) return { stopReason: "cancelled" };

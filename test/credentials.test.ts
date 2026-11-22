@@ -82,32 +82,85 @@ test("a key in Pi's environment makes that provider's models selectable and appe
   assert.ok(!output.includes(SECRET), "the key must not appear on stdout or stderr");
 });
 
-test("a subscription login stored in Pi's auth.json makes that provider's models selectable and appears nowhere in the output", async () => {
-  // A temporary Pi agent directory, never the real ~/.pi: the bin reads <PI_CODING_AGENT_DIR>/auth.json.
+/** A temporary Pi agent directory (never the real ~/.pi) whose auth.json holds `entries`. */
+function piDirWith(entries: Record<string, unknown>): string {
   const piDir = tempDir("cred-pi");
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify(entries));
+  return piDir;
+}
+
+const IN_A_DAY = Date.now() + 24 * 3600_000;
+
+test("a Claude Pro/Max, Codex CLI or GitHub Copilot login in Pi's auth.json is never used, the prompt says so, and no token appears", async () => {
+  // Hallpass 042 D-042-6: only API keys and Sign in with ChatGPT.
+  const tokens = {
+    anthropic: "sk-ant-oat01-usher-login-check-5c2e9a17f04b",
+    codex: "usher-codex-login-check-1b7e40c9d2a5",
+    copilot: "gho_usherCopilotLoginCheck93d1f5",
+  };
+  const piDir = piDirWith({
+    anthropic: { type: "oauth", access: tokens.anthropic, refresh: `${tokens.anthropic}-r`, expires: IN_A_DAY },
+    "openai-codex": { type: "oauth", access: tokens.codex, refresh: `${tokens.codex}-r`, expires: IN_A_DAY, accountId: "acct" },
+    "github-copilot": { type: "oauth", access: tokens.copilot, refresh: `${tokens.copilot}-r`, expires: IN_A_DAY },
+  });
   const cwd = tempDir("cred-cwd-3");
-  const access = "sk-ant-oat01-usher-login-check-5c2e9a17f04b";
-  const refresh = "sk-ant-ort01-usher-login-check-8d61b3e2a9c7";
-  fs.writeFileSync(
-    path.join(piDir, "auth.json"),
-    JSON.stringify({ anthropic: { type: "oauth", access, refresh, expires: Date.now() + 24 * 3600_000 } }),
-  );
   let output = "";
   try {
-    const run = await withBin({ PI_CODING_AGENT_DIR: piDir }, async (call) => {
+    // GitHub Copilot is refused with any credential, its environment token included.
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir, COPILOT_GITHUB_TOKEN: `${tokens.copilot}-env` }, async (call) => {
       const created = (await call("session/new", { cwd, mcpServers: [] })).result;
-      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
-      assert.ok(option, "a model option");
-      assert.match(option.currentValue, /^anthropic\//);
-      const values: string[] = option.options.map((o: { value: string }) => o.value);
-      assert.ok(values.length > 0 && values.every((v) => v.startsWith("anthropic/")), `only the logged-in provider: ${values.join(", ")}`);
+      assert.deepEqual(created.configOptions, [], "no model is offered");
+      const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
+      assert.equal(failed?.code, -32603);
+      assert.match(failed!.message, /No model is usable/);
+      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Add an API key/.exec(failed!.message) ?? [];
+      assert.match(refused, /anthropic \(a Claude Pro\/Max sign-in/);
+      assert.match(refused, /openai-codex \(a Codex CLI sign-in/);
+      assert.match(refused, /github-copilot \(GitHub Copilot requests present Visual Studio Code/);
+      // Providers Usher cannot use at all are not named as lacking an API key.
+      const [, lacking = ""] = /Providers without an API key or login: (.*)\.$/.exec(failed!.message) ?? [];
+      for (const provider of ["github-copilot", "openai-codex"]) assert.ok(!lacking.split(", ").includes(provider), `${provider} in: ${lacking}`);
     });
     output = run.all();
   } finally {
     for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   }
   assert.ok(output.length > 0);
-  for (const token of [access, refresh]) assert.ok(!output.includes(token), "no token on stdout or stderr");
+  for (const token of Object.values(tokens)) assert.ok(!output.includes(token), "no token on stdout or stderr");
+});
+
+test("with a refused Claude login stored, an Anthropic API key in the environment is still used", async () => {
+  const piDir = piDirWith({ anthropic: { type: "oauth", access: "sk-ant-oat01-usher-env-check-0a9b", refresh: "r", expires: IN_A_DAY } });
+  const cwd = tempDir("cred-cwd-4");
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir, ANTHROPIC_API_KEY: SECRET }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
+      assert.ok(option, "a model option");
+      assert.match(option.currentValue, /^anthropic\//);
+    });
+    assert.ok(!run.all().includes(SECRET));
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Sign in with ChatGPT stored in Pi's auth.json makes OpenAI's models selectable, and its token appears nowhere", async () => {
+  const access = "usher-chatgpt-login-check-6f2d81a0c3e7";
+  const piDir = piDirWith({ openai: { type: "oauth", access, refresh: `${access}-r`, expires: IN_A_DAY, clientId: "client" } });
+  const cwd = tempDir("cred-cwd-5");
+  try {
+    const run = await withBin({ PI_CODING_AGENT_DIR: piDir }, async (call) => {
+      const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+      const option = created.configOptions.find((o: { category: string }) => o.category === "model");
+      assert.ok(option, "a model option");
+      const values: string[] = option.options.map((o: { value: string }) => o.value);
+      assert.ok(values.length > 0 && values.every((v) => v.startsWith("openai/")), `only OpenAI: ${values.join(", ")}`);
+    });
+    assert.ok(!run.all().includes(access));
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("with no credential at all, session/new succeeds with no model option and the prompt names the problem", async () => {

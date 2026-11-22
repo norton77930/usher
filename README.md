@@ -9,4 +9,23 @@ npm test           # builds, then runs the offline test suite
 node dist/bin.js   # serve ACP on stdin/stdout
 ```
 
-Credentials come from Pi's own handling (sign in with Pi beforehand, or set the provider's API key variable). Usher keeps its Pi state under `USHER_HOME` (default `~/.usher`).
+Usher keeps its Pi state under `USHER_HOME` (default `~/.usher`).
+
+## Credentials
+
+Credentials come from Pi's own handling: Pi's auth file (`auth.json` in Pi's agent directory, `PI_CODING_AGENT_DIR` or `~/.pi/agent`) and each provider's API key environment variable. Usher never prints a credential.
+
+Usher uses two kinds of sign-in only:
+
+- a provider API key, stored by `usher login` or set in the provider's environment variable;
+- OpenAI's Sign in with ChatGPT.
+
+Other subscription sign-ins found in Pi's auth file are left alone and not used: Claude Pro/Max, the Codex CLI sign-in (`openai-codex`), xAI's subscription, and any other provider's sign-in. GitHub Copilot is not used with any credential, because its requests present Visual Studio Code. A provider with only such a sign-in has no usable models. A prompt then fails with an error that names the provider and the kind of sign-in, never its value. A provider's API key environment variable still works when such a sign-in is stored.
+
+```sh
+node dist/bin.js login anthropic        # asks for the API key without echoing it
+printf '%s\n' "$KEY" | node dist/bin.js login anthropic   # or reads it from stdin
+node dist/bin.js login openai-chatgpt   # Sign in with ChatGPT: prints an address to open
+```
+
+The key is never taken from the command line. `login` stores it in Pi's auth file and prints only the outcome, on stderr. A provider or sign-in Usher does not use is refused with the reason, and the exit code is 1. Unknown arguments print the usage, with exit code 2.

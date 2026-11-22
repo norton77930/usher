@@ -4,6 +4,7 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { CHATGPT_SIGN_IN, providerRefusal, signInRefusal, type RefusedSignIn } from "./sign-ins.ts";
 
 /** The `configId` of the model option. */
 export const MODEL_CONFIG_ID = "model";
@@ -49,20 +50,32 @@ export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api
 
 /**
  * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
- * It names the provider and says an API key or login is missing; it never carries a credential.
+ * It names the provider and says an API key or login is missing, and names the stored sign-ins
+ * Usher does not use (`refused`) by provider and kind; it never carries a credential.
  */
-export async function credentialProblem(runtime: ModelRuntime, sessionModel: Model<Api> | undefined): Promise<string | undefined> {
+export async function credentialProblem(
+  runtime: ModelRuntime,
+  sessionModel: Model<Api> | undefined,
+  refused: readonly RefusedSignIn[] = [],
+): Promise<string | undefined> {
+  const login = `with \`usher login <provider>\` (or Sign in with ChatGPT: \`usher login ${CHATGPT_SIGN_IN.name}\`)`;
   const model = chosenModel(sessionModel);
   if (!model) {
-    // The providers that have models but no credential, in the runtime's order.
+    // The providers that have models but no credential, in the runtime's order; not those Usher
+    // has no way to use (refused outright, or offering only a sign-in Usher refuses).
     const usable = new Set((await runtime.getAvailable()).map((available) => available.provider));
     const lacking = runtime
       .getProviders()
-      .map((provider) => provider.id)
-      .filter((id) => !usable.has(id) && runtime.getModels(id).length > 0);
+      .filter((provider) => !usable.has(provider.id) && runtime.getModels(provider.id).length > 0)
+      .filter((provider) => !providerRefusal(provider.id))
+      .filter((provider) => provider.auth.apiKey || (provider.auth.oauth && !signInRefusal(provider.id, "oauth")))
+      .map((provider) => provider.id);
+    const notUsed = refused.length > 0 ? ` Usher does not use these sign-ins: ${refused.map((r) => `${r.providerId} (${r.reason})`).join("; ")}.` : "";
     const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
-    return `No model is usable: no provider has an API key or login. Add an API key for a provider (or log in to one) in Pi's credential settings, then start a new session.${named}`;
+    return `No model is usable: no provider has an API key or login.${notUsed} Add an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
-  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}). Add an API key for ${model.provider} (or log in to it) in Pi's credential settings, or choose another model.`;
+  const own = refused.find((r) => r.providerId === model.provider);
+  const notUsed = own ? ` Usher does not use the stored ${own.reason}; an API key is needed.` : "";
+  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} Add an API key for ${model.provider} ${login}, or choose another model.`;
 }
