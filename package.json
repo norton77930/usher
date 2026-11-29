@@ -17,6 +17,7 @@
   },
   "files": [
     "dist",
+    "bundle",
     "README.md",
     "LICENSE",
     "npm-shrinkwrap.json"

@@ -1,14 +1,18 @@
 // The bundled bin entry (bundle/bin.js), run as a real subprocess from a copy of the package
 // placed outside the checkout with no node_modules above it, so it can load nothing but the
 // bundle. Each answer a client or a user sees is compared with the unbundled bin entry's
-// (dist/bin.js) for the same input. Paths that need no model only; temp directories and fake
-// keys; no network.
+// (dist/bin.js) for the same input. Temp directories and fake keys; no network beyond a local
+// server on 127.0.0.1 that poses as a model API (Pi's built-in Azure provider, pointed at it by
+// Pi's own AZURE_OPENAI_BASE_URL), for the turn with a picture.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { before, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import zlib from "node:zlib";
 import { HALLPASS_INITIALIZE, tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -39,8 +43,11 @@ before(() => {
   process.on("exit", () => fs.rmSync(pkg, { recursive: true, force: true }));
 });
 
-/** A fresh home (HOME, USERPROFILE, Pi agent directory, USHER_HOME) removed after `t`. */
-function home(t: TestContext, auth?: Record<string, unknown> | string) {
+/**
+ * A fresh home (HOME, USERPROFILE, Pi agent directory, USHER_HOME) removed after `t`; `extraEnv`
+ * is added to the environment.
+ */
+function home(t: TestContext, auth?: Record<string, unknown> | string, extraEnv: Record<string, string> = {}) {
   const dir = tempDir("bundle-home");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const piDir = path.join(dir, "pi-agent");
@@ -56,6 +63,7 @@ function home(t: TestContext, auth?: Record<string, unknown> | string) {
     USHER_HOME: path.join(dir, "usher"),
     NODE_PATH: undefined,
     PI_PACKAGE_DIR: undefined,
+    ...extraEnv,
   };
   return { dir, piDir, env };
 }
@@ -85,12 +93,12 @@ interface Reply {
 /**
  * `bin` serving ACP over a fresh home. When `t` ends its stdin is closed, so it stops its MCP
  * servers and exits (killed after 15 s), before its home and the directories made after this call
- * are removed (after-hooks run in the order they were added).
+ * are removed (after-hooks run in the order they were added). `extraEnv` as in `home`.
  */
-function acp(t: TestContext, bin: string) {
+function acp(t: TestContext, bin: string, extraEnv: Record<string, string> = {}) {
   let stop: () => Promise<void> = async () => undefined;
   t.after(() => stop());
-  const { env } = home(t);
+  const { env } = home(t, undefined, extraEnv);
   const child = spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"], env });
   child.stdin.on("error", () => undefined);
   const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()));
@@ -214,5 +222,171 @@ test("the bundled login refuses what the unbundled one refuses, with the same ou
     assert.equal(bundled.stderr, unbundled.stderr, `${c.name}: stderr`);
     assert.equal(bundled.stored, unbundled.stored, `${c.name}: the auth file afterwards`);
     assert.ok(!(bundled.stdout + bundled.stderr).includes(KEY), `${c.name}: no key printed`);
+  }
+});
+
+/** A black `width` x `height` RGB PNG. */
+function png(width: number, height: number): Buffer {
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = (data: Buffer) => {
+    let crc = 0xffffffff;
+    for (const byte of data) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8; // bit depth
+  header[9] = 2; // RGB
+  const rows = Buffer.alloc((width * 3 + 1) * height);
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  return Buffer.concat([signature, chunk("IHDR", header), chunk("IDAT", zlib.deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+/** The width and height of a PNG or JPEG. */
+function imageSize(image: Buffer): { width: number; height: number } {
+  if (image.readUInt32BE(0) === 0x89504e47) return { width: image.readUInt32BE(16), height: image.readUInt32BE(20) };
+  assert.equal(image.readUInt16BE(0), 0xffd8, "a PNG or a JPEG");
+  for (let at = 2; at < image.length; at += 2 + image.readUInt16BE(at + 2)) {
+    const marker = image.readUInt16BE(at);
+    if (marker >= 0xffc0 && marker <= 0xffc3) return { width: image.readUInt16BE(at + 7), height: image.readUInt16BE(at + 5) };
+  }
+  throw new Error("no JPEG frame header");
+}
+
+/** Wider than any resize limit Pi applies (2000 px by default), so Pi resizes it with photon. */
+const WIDE_PICTURE = { width: 2100, height: 10 };
+
+/**
+ * A local stand-in for Azure OpenAI's Responses API on 127.0.0.1: it records each request body and
+ * answers with one streamed text reply. Closed after `t`.
+ */
+async function fakeAzure(t: TestContext) {
+  const requests: { url: string; body: any }[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8").on("data", (d: string) => (body += d));
+    req.on("end", () => {
+      requests.push({ url: req.url ?? "", body: JSON.parse(body) });
+      const text = "A black strip.";
+      const message = { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+      const events = [
+        { type: "response.created", response: { id: "resp_1", status: "in_progress", output: [] } },
+        { type: "response.output_item.added", output_index: 0, item: { ...message, status: "in_progress", content: [] } },
+        { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: "msg_1", delta: text },
+        { type: "response.output_item.done", output_index: 0, item: message },
+        {
+          type: "response.completed",
+          response: { id: "resp_1", status: "completed", output: [message], usage: { input_tokens: 10, output_tokens: 4, total_tokens: 14 } },
+        },
+      ];
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  const { port } = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, requests };
+}
+
+test("a picture in a prompt reaches the model from the bundle, resized by photon, not omitted", async (t) => {
+  const model = await fakeAzure(t);
+  // Pi's built-in Azure provider with an API key (a dummy), pointed at the local server by Pi's own
+  // variable. Usher's model runtime reads no models.json (sign-ins.ts), so a custom provider is not an option.
+  const agent = acp(t, BUNDLED, { AZURE_OPENAI_API_KEY: "usher-bundle-dummy-azure-key", AZURE_OPENAI_BASE_URL: model.url });
+  await agent.call("initialize", HALLPASS_INITIALIZE);
+  const cwd = tempDir("bundle-cwd");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const created = await agent.call("session/new", { cwd, mcpServers: [] });
+  const sessionId = created.result?.sessionId;
+  assert.match(created.result?.configOptions?.[0]?.currentValue ?? "", /^azure\//, JSON.stringify(created));
+
+  const picture = png(WIDE_PICTURE.width, WIDE_PICTURE.height);
+  const prompt = await agent.call("session/prompt", {
+    sessionId,
+    prompt: [
+      { type: "text", text: "What is in this picture?" },
+      { type: "image", mimeType: "image/png", data: picture.toString("base64") },
+    ],
+  });
+  assert.equal(prompt.result?.stopReason, "end_turn", JSON.stringify(prompt));
+
+  assert.equal(model.requests.length, 1, "one request to the model");
+  const input = model.requests[0]!.body.input as { role: string; content: any }[];
+  const user = input.find((item) => item.role === "user");
+  assert.ok(user && Array.isArray(user.content), JSON.stringify(input));
+  const text = (user.content as any[]).filter((part) => part.type === "input_text").map((part) => part.text).join("\n");
+  assert.doesNotMatch(text, /Image omitted/, "the picture was not replaced by a note");
+  const images = (user.content as any[]).filter((part) => part.type === "input_image");
+  assert.equal(images.length, 1, `one picture sent; text sent: ${text}`);
+  const sent = /^data:image\/(?:png|jpeg);base64,(.+)$/.exec(images[0].image_url);
+  assert.ok(sent, "the picture is sent inline");
+  const size = imageSize(Buffer.from(sent[1]!, "base64"));
+  assert.ok(size.width > 0 && size.width < WIDE_PICTURE.width, `resized: ${JSON.stringify(size)}`);
+  assert.ok(
+    text.includes(`[Image: original ${WIDE_PICTURE.width}x${WIDE_PICTURE.height}, displayed at ${size.width}x${size.height}.`),
+    `Pi's resize note: ${text}`,
+  );
+});
+
+test("the bundle's picture-resize worker resizes a picture with photon, from the copy outside the checkout", async (t) => {
+  // Pi's resize module starts the worker beside itself (new URL("./image-resize-worker.js",
+  // import.meta.url)), and every chunk of the bundle sits in bundle/.
+  const worker = new Worker(path.join(path.dirname(BUNDLED), "image-resize-worker.js"));
+  t.after(() => worker.terminate());
+  const reply = await new Promise<any>((resolve, reject) => {
+    worker.on("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) => reject(new Error(`the worker exited with code ${code}`)));
+    worker.postMessage({ inputBytes: new Uint8Array(png(WIDE_PICTURE.width, WIDE_PICTURE.height)), mimeType: "image/png" });
+  });
+  assert.equal(reply.error, undefined, reply.error);
+  assert.ok(reply.result, "photon loaded: a result, not null");
+  assert.equal(reply.result.wasResized, true);
+  assert.deepEqual([reply.result.originalWidth, reply.result.originalHeight], [WIDE_PICTURE.width, WIDE_PICTURE.height]);
+  assert.ok(reply.result.width < WIDE_PICTURE.width, `resized to ${reply.result.width}x${reply.result.height}`);
+});
+
+test("the npm package holds the bundle's bin entry, photon's script and wasm unchanged, the resize worker and Pi's package.json copy", () => {
+  // --dry-run writes no tarball; --ignore-scripts runs no build.
+  const output = execSync("npm pack --dry-run --json --ignore-scripts", { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const [packed] = JSON.parse(output) as { files: { path: string }[] }[];
+  const files = new Set(packed!.files.map((file) => file.path.replace(/\\/g, "/")));
+  const expected = [
+    "bundle/bin.js",
+    "bundle/image-resize-worker.js",
+    "bundle/photon/package.json",
+    "bundle/photon/photon_rs.js",
+    "bundle/photon/photon_rs_bg.wasm",
+    "bundle/pi/package.json",
+  ];
+  assert.deepEqual(
+    expected.filter((file) => !files.has(file)),
+    [],
+    "missing from the package",
+  );
+  const photon = path.join(ROOT, "node_modules", "@silvia-odwyer", "photon-node");
+  for (const file of ["package.json", "photon_rs.js", "photon_rs_bg.wasm"]) {
+    const shipped = fs.readFileSync(path.join(BUNDLE_DIR, "photon", file));
+    assert.ok(shipped.equals(fs.readFileSync(path.join(photon, file))), `bundle/photon/${file} is photon's, unchanged`);
   }
 });
