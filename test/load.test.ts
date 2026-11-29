@@ -5,6 +5,7 @@ import { afterEach, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
   FAKE_MCP_TOOLS,
+  FAKE_SCREENSHOT_PNG_BASE64,
   fakeMcpServer,
   fauxAssistantMessage,
   fauxToolCall,
@@ -60,6 +61,40 @@ test("a session reopened by a restarted Usher replays its transcript before the 
   assert.deepEqual(replayed, ["user:Hello", "agent:Hi, I am Usher.", "user:Again", "agent:Second answer."]);
   assert.deepEqual(loaded.modes, created.modes);
   assert.deepEqual(loaded.configOptions, created.configOptions);
+});
+
+test("session/load replays a user's picture as an image block, in order with the message's text", async () => {
+  const shared = sharedDirs();
+  const first = await usher(shared);
+  const created = await first.newSession();
+  first.faux.setResponses([fauxAssistantMessage("Nice picture."), fauxAssistantMessage("Only pictures.")]);
+  await first.agent.request("session/prompt", {
+    sessionId: created.sessionId,
+    prompt: [
+      { type: "text", text: "Look:" },
+      { type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" },
+    ],
+  });
+  await first.agent.request("session/prompt", {
+    sessionId: created.sessionId,
+    prompt: [{ type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" }],
+  });
+  await first.close();
+
+  const second = await usher(shared);
+  await second.loadSession(created.sessionId);
+  const replayed = second
+    .updatesFor(created.sessionId)
+    .flatMap((u) => (u.sessionUpdate === "user_message_chunk" || u.sessionUpdate === "agent_message_chunk" ? [{ update: u.sessionUpdate, content: u.content }] : []));
+
+  const picture = { type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" };
+  assert.deepEqual(replayed, [
+    { update: "user_message_chunk", content: { type: "text", text: "Look:" } },
+    { update: "user_message_chunk", content: picture },
+    { update: "agent_message_chunk", content: { type: "text", text: "Nice picture." } },
+    { update: "user_message_chunk", content: picture },
+    { update: "agent_message_chunk", content: { type: "text", text: "Only pictures." } },
+  ]);
 });
 
 test("a session that was opened but never prompted can be loaded after a restart", async () => {

@@ -24,7 +24,7 @@ import type {
   SessionManager,
   ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
@@ -265,7 +265,8 @@ async function lastUsedModel(modelRuntime: ModelRuntime, store: SessionManager):
 }
 
 /**
- * The user and assistant text of a session's stored history, as ACP replay updates in order.
+ * The user and assistant text of a session's stored history, and the pictures of the user's
+ * messages, as ACP replay updates in order, each message's chunks in its own order.
  * Read from the session file's entries rather than from what the model sees: after a compaction
  * the model sees a summary instead of the older messages, but the client is shown every message
  * once, as stored. A compaction's summary is never replayed. Pi's context edits apply as for the
@@ -275,12 +276,18 @@ async function lastUsedModel(modelRuntime: ModelRuntime, store: SessionManager):
  * client was shown it and nothing took its place.
  */
 function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
-  const texts = (content: unknown): string[] =>
-    typeof content === "string"
-      ? [content]
-      : Array.isArray(content)
-        ? content.filter((block) => block?.type === "text").map((block) => block.text as string)
-        : [];
+  // The replayed blocks of a message: its non-empty text, and a user's pictures.
+  const blocksOf = (role: string, content: unknown): acp.ContentBlock[] => {
+    const parts: unknown[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+    return parts.flatMap((part): acp.ContentBlock[] => {
+      const block = part as { type?: unknown; text?: unknown; data?: unknown; mimeType?: unknown } | null;
+      if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) return [{ type: "text", text: block.text }];
+      if (role === "user" && block?.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string") {
+        return [{ type: "image", data: block.data, mimeType: block.mimeType }];
+      }
+      return [];
+    });
+  };
   const branch = store.getBranch();
   // The latest edit of each entry; `null` takes it out.
   const edits = new Map<string, ContextEditEntry["replacement"]>();
@@ -293,11 +300,11 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
     return [{ role: message.role, content: edit ? edit.content : message.content, editedOut: edit === null }];
   });
   // Decided from the end: whether a later reply of the same turn replays text.
-  const shown: string[][] = new Array(messages.length);
+  const shown: acp.ContentBlock[][] = new Array(messages.length);
   let textFollows = false;
   for (let index = messages.length - 1; index >= 0; index--) {
     const { role, content, editedOut } = messages[index];
-    const replayed = texts(content).filter((text) => text.length > 0);
+    const replayed = blocksOf(role, content);
     if (role === "user") {
       shown[index] = editedOut ? [] : replayed;
       // Earlier messages belong to an earlier turn.
@@ -309,7 +316,7 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
   }
   return messages.flatMap(({ role }, index): acp.SessionUpdate[] => {
     const sessionUpdate = role === "user" ? "user_message_chunk" : "agent_message_chunk";
-    return shown[index].map((text) => ({ sessionUpdate, content: { type: "text", text } }));
+    return shown[index].map((block) => ({ sessionUpdate, content: block }));
   });
 }
 
@@ -465,16 +472,24 @@ export function toSessionUpdate(
   return undefined;
 }
 
-/** ACP prompt content as the text Pi receives. P0 advertises no image, audio or embedded context. */
-function promptText(prompt: acp.ContentBlock[]): string {
-  return prompt
+/**
+ * ACP prompt content as what Pi receives: the text of text blocks and the uri of resource links
+ * joined by newlines, and the image blocks in order. Usher advertises images only, so audio and
+ * embedded resource blocks are dropped.
+ */
+function promptContent(prompt: acp.ContentBlock[]): { text: string; images: ImageContent[] } {
+  const text = prompt
     .map((block) => {
       if (block.type === "text") return block.text;
       if (block.type === "resource_link") return block.uri;
       return "";
     })
-    .filter((text) => text.length > 0)
+    .filter((part) => part.length > 0)
     .join("\n");
+  const images = prompt.flatMap((block): ImageContent[] =>
+    block.type === "image" ? [{ type: "image", data: block.data, mimeType: block.mimeType }] : [],
+  );
+  return { text, images };
 }
 
 /**
@@ -638,7 +653,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         protocolVersion: acp.PROTOCOL_VERSION,
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          promptCapabilities: { image: true, audio: false, embeddedContext: false },
           mcpCapabilities: { http: false, sse: false },
         },
         agentInfo: { name: "usher", version: USHER_VERSION },
@@ -754,6 +769,15 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     await announceModelChanges(session, client);
     const problem = await credentialProblem(await modelRuntime(), session.pi.model, (await options.refusedSignIns?.()) ?? []);
     if (problem) throw internalError(problem);
+    const { text, images } = promptContent(prompt);
+    // Pi does not refuse this itself: it would send the request with the picture replaced by a note.
+    const model = session.pi.model;
+    if (images.length > 0 && model && !model.input.includes("image")) {
+      throw acp.RequestError.invalidParams(
+        { model: `${model.provider}/${model.id}` },
+        `The model ${model.provider}/${model.id} takes no pictures. Remove the picture from the prompt or choose another model.`,
+      );
+    }
     // Cancelled before the Pi run started: the model is never asked.
     if (cancelled.aborted) return { stopReason: "cancelled" };
     // Updates go out in event order, and all of them before the prompt response. Every update of
@@ -802,7 +826,8 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     });
     cancelled.addEventListener("abort", abortRun, { once: true });
     try {
-      await session.pi.prompt(promptText(prompt), {
+      await session.pi.prompt(text, {
+        images,
         // The user's text goes to the model verbatim: never run as a Pi command ("/mcp") or
         // expanded as a skill or prompt template.
         expandPromptTemplates: false,

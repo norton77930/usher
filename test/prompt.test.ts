@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { fauxAssistantMessage, fauxText, fauxThinking, startHarness, type Harness } from "./harness.ts";
+import { FAKE_SCREENSHOT_PNG_BASE64, fauxAssistantMessage, fauxText, fauxThinking, startHarness, type Harness } from "./harness.ts";
 
 let h: Harness;
 afterEach(async () => {
@@ -121,4 +121,145 @@ test("a prompt for an unknown session fails with Session not found", async () =>
     assert.match(error.message, /Session not found: no-such-session/);
     return true;
   });
+});
+
+/** The pictures in the last user message of a model request, as the model received them. */
+function imagesIn(context: { messages: { role: string; content: unknown }[] }): { data: string; mimeType: string }[] {
+  const last = context.messages.filter((m) => m.role === "user").at(-1);
+  const blocks = Array.isArray(last?.content) ? (last.content as { type: string; data?: string; mimeType?: string }[]) : [];
+  return blocks.filter((b) => b.type === "image").map((b) => ({ data: b.data!, mimeType: b.mimeType! }));
+}
+
+test("a picture in a prompt reaches the model as an image with the same data and type, beside the text", async () => {
+  h = await startHarness();
+  const { sessionId } = await h.newSession();
+  let images: { data: string; mimeType: string }[] = [];
+  let requestText = "";
+  h.faux.setResponses([
+    (context) => {
+      images = imagesIn(context);
+      requestText = JSON.stringify(context.messages.filter((m) => m.role === "user").at(-1)?.content);
+      return fauxAssistantMessage("I see it.");
+    },
+  ]);
+
+  const res = await h.agent.request("session/prompt", {
+    sessionId,
+    prompt: [
+      { type: "text", text: "What is in this picture?" },
+      { type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" },
+    ],
+  });
+
+  assert.equal(res.stopReason, "end_turn");
+  assert.deepEqual(images, [{ data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" }]);
+  assert.match(requestText, /What is in this picture\?/);
+});
+
+test("a prompt of one picture and no text works", async () => {
+  h = await startHarness();
+  const { sessionId } = await h.newSession();
+  let images: { data: string; mimeType: string }[] = [];
+  h.faux.setResponses([
+    (context) => {
+      images = imagesIn(context);
+      return fauxAssistantMessage("A pixel.");
+    },
+  ]);
+
+  const res = await h.agent.request("session/prompt", {
+    sessionId,
+    prompt: [{ type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" }],
+  });
+
+  assert.equal(res.stopReason, "end_turn");
+  assert.deepEqual(images, [{ data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" }]);
+});
+
+test("several pictures reach the model in the order given", async () => {
+  h = await startHarness();
+  const { sessionId } = await h.newSession();
+  let images: { data: string; mimeType: string }[] = [];
+  h.faux.setResponses([
+    (context) => {
+      images = imagesIn(context);
+      return fauxAssistantMessage("Two.");
+    },
+  ]);
+  const second = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"; // a 1x1 GIF
+
+  await h.agent.request("session/prompt", {
+    sessionId,
+    prompt: [
+      { type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" },
+      { type: "text", text: "and" },
+      { type: "image", data: second, mimeType: "image/gif" },
+    ],
+  });
+
+  assert.deepEqual(images, [
+    { data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" },
+    { data: second, mimeType: "image/gif" },
+  ]);
+});
+
+test("a picture sent to a model that takes none fails with invalid params naming the model, sends no model request, and the session still works", async () => {
+  h = await startHarness();
+  const { sessionId } = await h.newSession();
+  await h.agent.request("session/set_config_option", { sessionId, configId: "model", value: "faux/faux-2" });
+  let requests = 0;
+  h.faux.setResponses([
+    () => {
+      requests++;
+      return fauxAssistantMessage("never");
+    },
+    () => {
+      requests++;
+      return fauxAssistantMessage("Text works.");
+    },
+  ]);
+
+  await assert.rejects(
+    h.agent.request("session/prompt", {
+      sessionId,
+      prompt: [
+        { type: "text", text: "Look at this" },
+        { type: "image", data: FAKE_SCREENSHOT_PNG_BASE64, mimeType: "image/png" },
+      ],
+    }),
+    (error: { code: number; message: string }) => {
+      assert.equal(error.code, -32602);
+      assert.match(error.message, /faux-2/);
+      assert.match(error.message, /takes no pictures/);
+      return true;
+    },
+  );
+  assert.equal(requests, 0, "no model request for the refused prompt");
+
+  assert.equal((await h.prompt(sessionId, "Text only")).stopReason, "end_turn");
+  assert.equal(requests, 1);
+});
+
+test("audio and embedded resource blocks in a prompt are still dropped", async () => {
+  h = await startHarness();
+  const { sessionId } = await h.newSession();
+  let seen = "";
+  h.faux.setResponses([
+    (context) => {
+      seen = JSON.stringify(context.messages.filter((m) => m.role === "user").at(-1)?.content);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+
+  await h.agent.request("session/prompt", {
+    sessionId,
+    prompt: [
+      { type: "text", text: "Only this" },
+      { type: "audio", data: "AAAA", mimeType: "audio/wav" },
+      { type: "resource", resource: { uri: "file:///x.txt", text: "embedded secret text" } },
+    ],
+  });
+
+  assert.match(seen, /Only this/);
+  assert.doesNotMatch(seen, /embedded secret text|AAAA/);
 });
