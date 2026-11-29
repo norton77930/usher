@@ -28,6 +28,7 @@ import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
+import { usherVersion } from "./version.ts";
 import {
   envValueRedactor,
   MCP_CALL_TIMEOUT_SECONDS,
@@ -116,7 +117,7 @@ const NO_REDACTION: Redact = (text) => text;
 /** Pi 1.5.2's built-in tools. The ones a profile does not keep are removed from the registry. */
 const PI_BUILTIN_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
 
-const USHER_VERSION: string = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const USHER_VERSION = usherVersion();
 
 /** Pi's package, loaded on first use (Node loads it once). */
 function loadPi() {
