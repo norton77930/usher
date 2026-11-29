@@ -126,6 +126,26 @@ class LoggedStdioTransport extends StdioTransport {
   }
 }
 
+/**
+ * Variables of Usher's process that are not passed on to an MCP server: PI_PACKAGE_DIR names the
+ * Pi package Usher runs (the bundle's entry sets it; see bundle-bin.ts), which is nothing to a
+ * server, and a Pi-based server would take it as its own.
+ */
+const NOT_INHERITED = ["PI_PACKAGE_DIR"];
+
+/**
+ * A server's environment: Usher's own, without NOT_INHERITED, with the entry's `env` over it (an
+ * entry may still set any of NOT_INHERITED itself).
+ */
+function serverEnv(entryEnv: readonly { name: string; value: string }[]): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && !NOT_INHERITED.some((left) => left.toUpperCase() === name.toUpperCase())) env[name] = value;
+  }
+  for (const { name, value } of entryEnv) env[name] = value;
+  return env;
+}
+
 /** What replaces a redacted value in text that leaves Usher. */
 export const REDACTED = "[redacted]";
 /** Shorter env values are left in place: replacing every "1" or "on" would garble the text. */
@@ -230,7 +250,9 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
           command: server.command,
           args: server.args,
           cwd,
-          env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
+          env: serverEnv(server.env),
+          // serverEnv holds the inherited environment already, without what is Usher's own.
+          inheritEnv: false,
         },
         new StderrLog(options.logPath, server.name),
       );

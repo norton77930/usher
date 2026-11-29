@@ -14,7 +14,7 @@ The tests that script a model into the bin entry keep running the unbundled outp
 
 Informal: single uncontrolled runs of `usher status --json` on the owner's machine took 5.5 to 17.4 s unbundled and 1.5 to 1.9 s from the bundle.
 
-[Controlled measurement, to be filled in from issue #20 / pull request #21.]
+Measured on the owner's machine on 2026-11-29 (Node 24, Windows 11), seven runs per side, one process at a time, alternating, each with an empty home directory, no errors. The baseline is the unbundled output of the same source tree and `node_modules`, not the published 0.2.0. From process start to the `session/new` reply (`initialize` plus `session/new`): median 5.4 s unbundled (4.8 s to 9.7 s), 1.1 s from the bundle (1.1 s to 1.2 s). `status --json` from start to exit: median 2.9 s unbundled, 0.56 s from the bundle. Other programs on the machine were not controlled, and no run was made on a busy machine. The raw runs are recorded on pull request #21.
 
 ## Consequences
 

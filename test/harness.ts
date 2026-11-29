@@ -44,7 +44,7 @@ export interface FakeMcpServer {
   /** Tool calls the server ran, in order, each recorded as it started. */
   calls(): { tool: string; arguments: Record<string, unknown> }[];
   /** Process starts the server recorded, in order. */
-  starts(): { pid: number; parentMarker: string | null }[];
+  starts(): { pid: number; parentMarker: string | null; piPackageDir: string | null }[];
   /** MCP requests the client cancelled (`notifications/cancelled`), in order. */
   cancellations(): { requestId: unknown }[];
   /** How many `hold` calls have sent their result. */
@@ -99,7 +99,7 @@ export function fakeMcpServer(
       env,
     },
     calls: () => read().filter((e) => e.event === "call").map(({ tool, arguments: args }) => ({ tool, arguments: args })),
-    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker }) => ({ pid, parentMarker })),
+    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker, piPackageDir }) => ({ pid, parentMarker, piPackageDir })),
     cancellations: () => read().filter((e) => e.event === "cancelled").map(({ requestId }) => ({ requestId })),
     holdsAnswered: () => read().filter((e) => e.event === "answered").length,
     releaseHolds: () => fs.writeFileSync(`${recordFile}.release`, ""),

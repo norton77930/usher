@@ -342,7 +342,20 @@ export interface UsherModels {
  * configured by its presence, since what it would print is not known; a sign-in is never refreshed.
  */
 export async function openUsherModels(options: { refreshOnCreate?: boolean; readOnly?: boolean } = {}): Promise<UsherModels> {
-  const [{ getAgentDir }, { ModelRuntime }] = await Promise.all([piConfigModule(), piModelRuntimeModule()]);
+  const [{ getAgentDir }, { ModelRuntime }, { registerLazyOAuthFlows }, { registerLazyBedrockProvider }] = await Promise.all([
+    piConfigModule(),
+    piModelRuntimeModule(),
+    import("@earendil-works/pi-ai/lazy-oauth"),
+    import("@earendil-works/pi-ai/lazy-bedrock-provider"),
+  ]);
+  // Pi loads its OAuth flows (sign-in and refresh) and its Bedrock provider (with the AWS SDK)
+  // through computed import specifiers, which a bundler cannot follow: in the bundle they would
+  // name files beside the chunk that do not exist. Pi's own hooks for bundlers replace them with
+  // literal imports, each still loaded on first use. They load the same modules from Pi's package
+  // unbundled, so both outputs take this one path. Registered before any runtime exists; which
+  // sign-ins are used is still decided by the credential store below, not by what is loadable.
+  registerLazyOAuthFlows();
+  registerLazyBedrockProvider();
   const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true));
   // Read-only, a damaged file fails here with an AuthFileError rather than inside Pi's passes.
   if (options.readOnly) await credentials.list();

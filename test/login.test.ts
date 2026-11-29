@@ -130,14 +130,8 @@ test("usher login refuses GitHub Copilot and the Codex CLI sign-in, saying why",
   }
 });
 
-test("usher login openai-chatgpt starts Sign in with ChatGPT as Usher", async (t) => {
-  // Pi binds 127.0.0.1:1455 for the callback and prints the address before any network call;
-  // the test stops the flow there.
-  const run = await usher(t, ["login", "openai-chatgpt"], "", (output) => /https:\/\/\S+agent_name_hint=\S+/.test(output));
-  const [url = ""] = /https:\/\/\S+/.exec(run.output) ?? [];
-  assert.equal(new URL(url).searchParams.get("agent_name_hint"), "Usher", url);
-  assert.match(new URL(url).searchParams.get("ext_agent_host_id") ?? "", /^urn:uuid:[0-9a-f-]{36}$/);
-});
+// `usher login openai-chatgpt` (Sign in with ChatGPT) is tested in bundle.test.ts, for both bin
+// entries in one test: Pi binds the fixed port 1455 for it, and test files run in parallel.
 
 test("an unknown command prints the usage and exits 2", async (t) => {
   const run = await usher(t, ["stats"], "");

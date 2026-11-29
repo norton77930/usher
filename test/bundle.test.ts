@@ -13,7 +13,7 @@ import { before, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import zlib from "node:zlib";
-import { HALLPASS_INITIALIZE, tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
+import { fakeMcpServer, HALLPASS_INITIALIZE, tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const UNBUNDLED = path.join(ROOT, "dist", "bin.js");
@@ -225,6 +225,103 @@ test("the bundled login refuses what the unbundled one refuses, with the same ou
   }
 });
 
+test("usher login openai-chatgpt starts Sign in with ChatGPT as Usher, from the unbundled and the bundled bin entry", async (t) => {
+  // Pi binds the fixed address 127.0.0.1:1455 for the callback, with no other port to fall back
+  // to, and prints the sign-in address before any network call; each run is killed there, so no
+  // browser is opened and nothing is fetched. Test files run in parallel, so every run that binds
+  // that port is in this one test, one after the other: nowhere else in the suite may start it.
+  for (const [name, bin] of [["unbundled", UNBUNDLED], ["bundled", BUNDLED]] as const) {
+    const { env } = home(t);
+    const child = spawn(process.execPath, [bin, "login", "openai-chatgpt"], { stdio: ["pipe", "pipe", "pipe"], env });
+    let output = "";
+    const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+    for (const stream of [child.stdout, child.stderr]) {
+      stream.setEncoding("utf8").on("data", (d: string) => {
+        output += d;
+        if (/https:\/\/\S+agent_name_hint=\S+/.test(output)) child.kill();
+      });
+    }
+    child.stdin.on("error", () => undefined);
+    const timer = setTimeout(() => child.kill("SIGKILL"), BOUND_MS);
+    await exited;
+    clearTimeout(timer);
+    assert.doesNotMatch(output, /Cannot find module/, `${name}: Pi's flow module loads`);
+    assert.match(output, /Open this address in your browser to sign in:/, `${name}: ${output}`);
+    const [url = ""] = /https:\/\/\S+/.exec(output) ?? [];
+    assert.equal(new URL(url).searchParams.get("agent_name_hint"), "Usher", `${name}: ${url}`);
+    assert.match(new URL(url).searchParams.get("ext_agent_host_id") ?? "", /^urn:uuid:[0-9a-f-]{36}$/, `${name}: ${url}`);
+  }
+});
+
+/**
+ * A local stand-in for Bedrock's runtime API on 127.0.0.1: it records each request and refuses it
+ * (403, which the AWS SDK does not retry). Closed after `t`.
+ */
+async function fakeBedrock(t: TestContext) {
+  const requests: { url: string; authorization: string | undefined }[] = [];
+  const server = http.createServer((req, res) => {
+    req.resume().on("end", () => {
+      requests.push({ url: req.url ?? "", authorization: req.headers.authorization });
+      res.writeHead(403, { "content-type": "application/json", "x-amzn-errortype": "AccessDeniedException" });
+      res.end(JSON.stringify({ message: "usher bundle check: refused by the fake server" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  const { port } = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, requests };
+}
+
+test("a prompt to an Amazon Bedrock model from the bundle reaches the Bedrock API through the AWS SDK", async (t) => {
+  const bedrock = await fakeBedrock(t);
+  const token = "usher-bundle-dummy-bedrock-token";
+  // Pi's Bedrock provider with a bearer token (a dummy); the AWS SDK's own variable points it at
+  // the local server (with a region set, Pi leaves the endpoint to the SDK), over HTTP/1.1.
+  const agent = acp(t, BUNDLED, {
+    AWS_BEARER_TOKEN_BEDROCK: token,
+    AWS_REGION: "us-east-1",
+    AWS_ENDPOINT_URL_BEDROCK_RUNTIME: bedrock.url,
+    AWS_BEDROCK_FORCE_HTTP1: "1",
+    // Pi picks a proxy from the model's own address, not the overridden endpoint; a proxy set in
+    // the developer's shell would take the request away from the local server.
+    NO_PROXY: "*",
+  });
+  await agent.call("initialize", HALLPASS_INITIALIZE);
+  const cwd = tempDir("bundle-cwd");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const created = await agent.call("session/new", { cwd, mcpServers: [] });
+  const sessionId = created.result?.sessionId;
+  assert.match(created.result?.configOptions?.[0]?.currentValue ?? "", /^amazon-bedrock\//, JSON.stringify(created));
+
+  const prompt = await agent.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "Hello" }] });
+  assert.doesNotMatch(JSON.stringify(prompt) + agent.stderr(), /Cannot find module/);
+  assert.ok(bedrock.requests.length > 0, `a request reached the Bedrock API; prompt: ${JSON.stringify(prompt)}`);
+  assert.match(bedrock.requests[0]!.url, /^\/model\/.+\/converse-stream$/);
+  assert.equal(bedrock.requests[0]!.authorization, `Bearer ${token}`);
+});
+
+test("MCP servers started by the bundle do not inherit the PI_PACKAGE_DIR its entry sets, unless their entry sets it", async (t) => {
+  const agent = acp(t, BUNDLED);
+  await agent.call("initialize", HALLPASS_INITIALIZE);
+  const cwd = tempDir("bundle-cwd");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const plain = fakeMcpServer({ name: "plain" });
+  const explicit = fakeMcpServer({ name: "explicit" });
+  explicit.entry.env.push({ name: "PI_PACKAGE_DIR", value: "set-by-the-client-entry" });
+  const created = await agent.call("session/new", { cwd, mcpServers: [plain.entry, explicit.entry] });
+  assert.equal(typeof created.result?.sessionId, "string", JSON.stringify(created));
+  assert.deepEqual(
+    [plain, explicit].map((server) => server.starts().map(({ parentMarker, piPackageDir }) => ({ parentMarker, piPackageDir }))),
+    [[{ parentMarker: "inherited", piPackageDir: null }], [{ parentMarker: "inherited", piPackageDir: "set-by-the-client-entry" }]],
+  );
+});
+
 /** A black `width` x `height` RGB PNG. */
 function png(width: number, height: number): Buffer {
   const crcTable = Array.from({ length: 256 }, (_, n) => {
@@ -402,7 +499,8 @@ test("THIRD-PARTY-NOTICES names every package esbuild bundled, and photon, each 
   const metafile = readJson(path.join(ROOT, "dist", "bundle-metafile.json")) as { inputs: Record<string, unknown> };
   const expected = new Set<string>();
   for (const input of Object.keys(metafile.inputs)) {
-    if (!input.startsWith("node_modules/")) continue;
+    // Any input with node_modules in its path, also one reached through ../.
+    if (!input.replace(/\\/g, "/").split("/").includes("node_modules")) continue;
     // The nearest package.json with a name above the file.
     for (let dir = path.dirname(path.join(ROOT, input)); ; dir = path.dirname(dir)) {
       const file = path.join(dir, "package.json");
@@ -426,6 +524,10 @@ test("THIRD-PARTY-NOTICES names every package esbuild bundled, and photon, each 
     [],
     "missing from THIRD-PARTY-NOTICES",
   );
+  // Licences that sit below a package's root, beside code the bundle holds: undici's fetch code
+  // and openai's vendored partial-json-parser (whose licence openai ships under src/ only).
+  assert.match(notices, /Copyright \(c\) 2020 Ethan Arrowood/);
+  assert.match(notices, /--- src\/_vendor\/partial-json-parser\/LICENSE ---/);
 });
 
 test("the packed package, installed globally into an empty prefix, holds Usher only, and usher status --json exits 0 from it", async (t) => {
