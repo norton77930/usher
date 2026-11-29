@@ -28,6 +28,7 @@ import type {
   CredentialStore,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { piAuthStorageModule, piConfigModule, piModelRuntimeModule } from "./pi-internals.ts";
 
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
 export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } as const;
@@ -201,19 +202,6 @@ export class UsherCredentialStore implements CredentialStore {
   }
 }
 
-/**
- * One of Pi's modules, by its path next to Pi's entry point (Pi's version is pinned). Loading only
- * what the model runtime needs takes about half as long as Pi's whole package, which keeps
- * `usher status` quick; the package, loaded later for a session, shares these module instances.
- * `name` is checked to be exported, so a moved module fails readably.
- */
-async function piModule<T>(file: string, name: string): Promise<T> {
-  const url = new URL(file, import.meta.resolve("@earendil-works/pi-coding-agent"));
-  const module = (await import(url.href)) as Record<string, unknown>;
-  if (module[name] === undefined) throw new Error(`Pi's ${name} was not found where Usher expects it (${file}).`);
-  return module as T;
-}
-
 /** Pi's auth file cannot be read (damaged, or a malformed entry). Carries no part of the file. */
 export class AuthFileError extends Error {
   constructor() {
@@ -257,10 +245,7 @@ export function isAuthFileError(error: unknown): boolean {
  * cannot write, and leaves a key that is a command (`!…`) unresolved instead of running it.
  */
 async function piAuthStorage(authPath: string, readOnly: boolean): Promise<CredentialStore> {
-  const module = await piModule<{
-    AuthStorage: { create: (authPath: string) => CredentialStore };
-    ReadOnlyAuthStorage: new (authPath: string) => CredentialStore;
-  }>("./core/auth-storage.js", readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
+  const module = await piAuthStorageModule(readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
   return withoutFileText(readOnly ? new module.ReadOnlyAuthStorage(authPath) : module.AuthStorage.create(authPath));
 }
 
@@ -357,10 +342,20 @@ export interface UsherModels {
  * configured by its presence, since what it would print is not known; a sign-in is never refreshed.
  */
 export async function openUsherModels(options: { refreshOnCreate?: boolean; readOnly?: boolean } = {}): Promise<UsherModels> {
-  const [{ getAgentDir }, { ModelRuntime }] = await Promise.all([
-    piModule<{ getAgentDir: typeof import("@earendil-works/pi-coding-agent").getAgentDir }>("./config.js", "getAgentDir"),
-    piModule<{ ModelRuntime: typeof import("@earendil-works/pi-coding-agent").ModelRuntime }>("./core/model-runtime.js", "ModelRuntime"),
+  const [{ getAgentDir }, { ModelRuntime }, { registerLazyOAuthFlows }, { registerLazyBedrockProvider }] = await Promise.all([
+    piConfigModule(),
+    piModelRuntimeModule(),
+    import("@earendil-works/pi-ai/lazy-oauth"),
+    import("@earendil-works/pi-ai/lazy-bedrock-provider"),
   ]);
+  // Pi loads its OAuth flows (sign-in and refresh) and its Bedrock provider (with the AWS SDK)
+  // through computed import specifiers, which a bundler cannot follow: in the bundle they would
+  // name files beside the chunk that do not exist. Pi's own hooks for bundlers replace them with
+  // literal imports, each still loaded on first use. They load the same modules from Pi's package
+  // unbundled, so both outputs take this one path. Registered before any runtime exists; which
+  // sign-ins are used is still decided by the credential store below, not by what is loadable.
+  registerLazyOAuthFlows();
+  registerLazyBedrockProvider();
   const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true));
   // Read-only, a damaged file fails here with an AuthFileError rather than inside Pi's passes.
   if (options.readOnly) await credentials.list();

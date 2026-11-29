@@ -1,5 +1,7 @@
 node_modules/
 dist/
+bundle/
 *.tsbuildinfo
 .claude/acceptance/
 .claude/worktrees/
+THIRD-PARTY-NOTICES

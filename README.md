@@ -7,12 +7,12 @@ A Pi-based agent that speaks the Agent Client Protocol (ACP) on stdio. P0 ships 
 Usher needs Node.js 22.19 or later.
 
 ```sh
-npm install -g --ignore-scripts @norton77930/usher
+npm install -g @norton77930/usher
 usher status --json   # which providers Usher can use
 usher                 # serve ACP on stdin/stdout
 ```
 
-The package ships an `npm-shrinkwrap.json`, so a global install and `npx` use the same pinned dependency tree as a checkout. Usher needs no install script to run: `--ignore-scripts` keeps the install scripts of two dependencies (`@google/genai`, `protobufjs`) from running. The same goes for `npx --ignore-scripts @norton77930/usher status --json`.
+The package is one bundle of Usher, Pi, pi-mcp, the ACP SDK and their dependencies, at the versions a checkout pins, with no runtime dependencies: an install or `npx @norton77930/usher` downloads nothing beyond the package itself and runs no install script. The licence texts of the bundled packages are in `THIRD-PARTY-NOTICES`.
 
 The examples below run from a checkout (`node dist/bin.js`); an installed copy takes the same arguments as `usher`.
 
