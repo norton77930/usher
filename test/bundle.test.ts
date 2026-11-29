@@ -366,7 +366,7 @@ test("the bundle's picture-resize worker resizes a picture with photon, from the
   assert.ok(reply.result.width < WIDE_PICTURE.width, `resized to ${reply.result.width}x${reply.result.height}`);
 });
 
-test("the npm package holds the bundle's bin entry, photon's script and wasm unchanged, the resize worker and Pi's package.json copy", () => {
+test("the npm package holds the bundle's bin entry, photon's script and wasm unchanged, the resize worker, Pi's package.json copy and the notices, and no shrinkwrap", () => {
   // --dry-run writes no tarball; --ignore-scripts runs no build.
   const output = execSync("npm pack --dry-run --json --ignore-scripts", { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const [packed] = JSON.parse(output) as { files: { path: string }[] }[];
@@ -378,15 +378,84 @@ test("the npm package holds the bundle's bin entry, photon's script and wasm unc
     "bundle/photon/photon_rs.js",
     "bundle/photon/photon_rs_bg.wasm",
     "bundle/pi/package.json",
+    "THIRD-PARTY-NOTICES",
   ];
   assert.deepEqual(
     expected.filter((file) => !files.has(file)),
     [],
     "missing from the package",
   );
+  assert.deepEqual(
+    [...files].filter((file) => file === "npm-shrinkwrap.json" || file.startsWith("dist/")),
+    [],
+    "no shrinkwrap and no unbundled output in the package",
+  );
   const photon = path.join(ROOT, "node_modules", "@silvia-odwyer", "photon-node");
   for (const file of ["package.json", "photon_rs.js", "photon_rs_bg.wasm"]) {
     const shipped = fs.readFileSync(path.join(BUNDLE_DIR, "photon", file));
     assert.ok(shipped.equals(fs.readFileSync(path.join(photon, file))), `bundle/photon/${file} is photon's, unchanged`);
   }
+});
+
+test("THIRD-PARTY-NOTICES names every package esbuild bundled, and photon, each with its version", () => {
+  // esbuild's list of the files it bundled, written by the build beside the unbundled output.
+  const metafile = readJson(path.join(ROOT, "dist", "bundle-metafile.json")) as { inputs: Record<string, unknown> };
+  const expected = new Set<string>();
+  for (const input of Object.keys(metafile.inputs)) {
+    if (!input.startsWith("node_modules/")) continue;
+    // The nearest package.json with a name above the file.
+    for (let dir = path.dirname(path.join(ROOT, input)); ; dir = path.dirname(dir)) {
+      const file = path.join(dir, "package.json");
+      const manifest = fs.existsSync(file) ? readJson(file) : {};
+      if (typeof manifest.name === "string") {
+        expected.add(`${manifest.name} ${manifest.version}`);
+        break;
+      }
+    }
+  }
+  const photon = readJson(path.join(ROOT, "node_modules", "@silvia-odwyer", "photon-node", "package.json"));
+  expected.add(`${photon.name} ${photon.version}`);
+  const names = [...expected].map((id) => id.split(" ")[0]);
+  for (const name of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-mcp", "@agentclientprotocol/sdk"]) {
+    assert.ok(names.includes(name), `${name} is among the ${expected.size} bundled packages`);
+  }
+  const notices = fs.readFileSync(path.join(ROOT, "THIRD-PARTY-NOTICES"), "utf8");
+  const named = new Set(notices.split("\n"));
+  assert.deepEqual(
+    [...expected].filter((id) => !named.has(id)),
+    [],
+    "missing from THIRD-PARTY-NOTICES",
+  );
+});
+
+test("the packed package, installed globally into an empty prefix, holds Usher only, and usher status --json exits 0 from it", async (t) => {
+  const work = tempDir("bundle-install");
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const prefix = path.join(work, "prefix");
+  fs.mkdirSync(prefix);
+  const npm = (args: string) => execSync(`npm ${args}`, { cwd: work, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  // --ignore-scripts runs no build: the tarball holds what the last build wrote.
+  const [packed] = JSON.parse(execSync(`npm pack --json --ignore-scripts --pack-destination "${work}"`, { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+  const tarball = path.join(work, packed.filename);
+  // --offline: an install that needed anything beyond the tarball would fail here.
+  npm(`install -g --ignore-scripts --offline --no-audit --no-fund --prefix "${prefix}" "${tarball}"`);
+
+  // npm puts global packages in <prefix>/node_modules on Windows and <prefix>/lib/node_modules elsewhere.
+  const modules = process.platform === "win32" ? path.join(prefix, "node_modules") : path.join(prefix, "lib", "node_modules");
+  const installed = fs.readdirSync(modules).flatMap((entry) => (entry.startsWith("@") ? fs.readdirSync(path.join(modules, entry)).map((name) => `${entry}/${name}`) : [entry]));
+  assert.deepEqual(installed.filter((name) => name !== ".bin"), ["@norton77930/usher"]);
+  assert.ok(!fs.existsSync(path.join(modules, "@norton77930", "usher", "node_modules")), "no package under Usher's node_modules");
+
+  const bin = process.platform === "win32" ? path.join(prefix, "usher.cmd") : path.join(prefix, "bin", "usher");
+  const { env } = home(t);
+  const child = spawn(process.platform === "win32" ? `"${bin}"` : bin, ["status", "--json"], { cwd: work, env, shell: process.platform === "win32", stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+  const timer = setTimeout(() => child.kill("SIGKILL"), BOUND_MS);
+  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  clearTimeout(timer);
+  assert.equal(code, 0, stderr);
+  assert.ok(Array.isArray(JSON.parse(stdout).providers), stdout);
 });

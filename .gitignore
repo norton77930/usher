@@ -4,3 +4,4 @@ bundle/
 *.tsbuildinfo
 .claude/acceptance/
 .claude/worktrees/
+THIRD-PARTY-NOTICES

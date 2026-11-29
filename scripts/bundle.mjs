@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { packageDirsOf, thirdPartyNotices } from "./notices.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const outdir = path.join(root, "bundle");
@@ -32,7 +33,8 @@ const photonFromCopy = {
 };
 
 fs.rmSync(outdir, { recursive: true, force: true });
-await esbuild.build({
+fs.rmSync(path.join(root, "THIRD-PARTY-NOTICES"), { force: true });
+const { metafile } = await esbuild.build({
   absWorkingDir: root,
   entryPoints: {
     bin: "src/bundle-bin.ts",
@@ -49,8 +51,22 @@ await esbuild.build({
   // Some bundled packages are CommonJS and call require(); an ES module has none.
   banner: { js: "import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);" },
   logLevel: "warning",
+  metafile: true,
 });
 fs.mkdirSync(path.join(outdir, "pi"));
 fs.copyFileSync(path.join(piDir, "package.json"), path.join(outdir, "pi", "package.json"));
 fs.mkdirSync(path.join(outdir, "photon"));
 for (const file of PHOTON_FILES) fs.copyFileSync(path.join(photonDir, file), path.join(outdir, "photon", file));
+
+// THIRD-PARTY-NOTICES (published, git-ignored): every package esbuild bundled, plus photon, which
+// is copied, not bundled, so esbuild's list leaves it out. esbuild's list is kept beside the
+// unbundled output, which is not published, for the test that checks the notices against it.
+fs.mkdirSync(path.join(root, "dist"), { recursive: true });
+fs.writeFileSync(path.join(root, "dist", "bundle-metafile.json"), JSON.stringify(metafile));
+const notices = thirdPartyNotices([...packageDirsOf(Object.keys(metafile.inputs), root), photonDir]);
+fs.writeFileSync(path.join(root, "THIRD-PARTY-NOTICES"), notices.text);
+console.log(`THIRD-PARTY-NOTICES: ${notices.packages.length} packages`);
+if (notices.fallbacks.length > 0) {
+  console.log(`No licence file; the standard text of the licence in package.json is used for ${notices.fallbacks.length}:`);
+  for (const fallback of notices.fallbacks) console.log(`  ${fallback}`);
+}
