@@ -22,11 +22,11 @@ test("initialize with Hallpass's client capabilities returns the protocol versio
   assert.equal(res.agentInfo?.name, "usher");
 });
 
-test("initialize answers the prompt capabilities exactly: pictures yes, audio and embedded context no", async () => {
+test("initialize answers the prompt capabilities exactly: pictures and embedded context yes, audio no", async () => {
   // Hallpass reads these fields to decide what it may put in a prompt (issue #11).
   h = await startHarness();
   const res = await h.initialize();
-  assert.deepEqual(res.agentCapabilities?.promptCapabilities, { image: true, audio: false, embeddedContext: false });
+  assert.deepEqual(res.agentCapabilities?.promptCapabilities, { image: true, audio: false, embeddedContext: true });
 });
 
 test("initialize names the agent usher with the package's version", async () => {

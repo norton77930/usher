@@ -97,6 +97,29 @@ test("session/load replays a user's picture as an image block, in order with the
   ]);
 });
 
+test("session/load replays an attached page as the text the model saw, attached-page block included", async () => {
+  const shared = sharedDirs();
+  const first = await usher(shared);
+  const created = await first.newSession();
+  first.faux.setResponses([fauxAssistantMessage("Read it.")]);
+  await first.agent.request("session/prompt", {
+    sessionId: created.sessionId,
+    prompt: [
+      { type: "text", text: "Summarize" },
+      { type: "resource", resource: { uri: "https://example.com/", mimeType: "text/plain", text: "Example Domain\n\nBody" } },
+    ],
+  });
+  await first.close();
+
+  const second = await usher(shared);
+  await second.loadSession(created.sessionId);
+
+  assert.deepEqual(transcript(second.updatesFor(created.sessionId)), [
+    'user:Summarize\n<attached-page uri="https://example.com/">\nExample Domain\n\nBody\n</attached-page>',
+    "agent:Read it.",
+  ]);
+});
+
 test("a session that was opened but never prompted can be loaded after a restart", async () => {
   const shared = sharedDirs();
   const first = await usher(shared);

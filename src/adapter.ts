@@ -473,15 +473,34 @@ export function toSessionUpdate(
 }
 
 /**
- * ACP prompt content as what Pi receives: the text of text blocks and the uri of resource links
- * joined by newlines, and the image blocks in order. Usher advertises images only, so audio and
- * embedded resource blocks are dropped.
+ * An attached page as the text the model sees. The uri loses the characters that could end its
+ * attribute or tag, and the page cannot close the block early.
+ */
+function attachedPage(uri: string, pageText: string): string {
+  const safeUri = uri.replace(/["<>\r\n]/g, "");
+  return `<attached-page uri="${safeUri}">\n${pageText.replaceAll("</attached-page>", "<\\/attached-page>")}\n</attached-page>`;
+}
+
+/**
+ * ACP prompt content as what Pi receives: the text of text blocks, the uri of resource links and
+ * the text of embedded resources (as attached pages) joined by newlines, and the image blocks in
+ * order. An embedded resource that holds a blob is refused. Audio blocks are dropped.
  */
 function promptContent(prompt: acp.ContentBlock[]): { text: string; images: ImageContent[] } {
   const text = prompt
     .map((block) => {
       if (block.type === "text") return block.text;
       if (block.type === "resource_link") return block.uri;
+      if (block.type === "resource") {
+        const resource = block.resource;
+        if ("text" in resource && typeof resource.text === "string") return attachedPage(resource.uri, resource.text);
+        if ("blob" in resource) {
+          throw acp.RequestError.invalidParams(
+            { uri: resource.uri },
+            `Usher takes attached text only, not the content of ${resource.uri}. Remove it from the prompt.`,
+          );
+        }
+      }
       return "";
     })
     .filter((part) => part.length > 0)
@@ -653,7 +672,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         protocolVersion: acp.PROTOCOL_VERSION,
         agentCapabilities: {
           loadSession: true,
-          promptCapabilities: { image: true, audio: false, embeddedContext: false },
+          promptCapabilities: { image: true, audio: false, embeddedContext: true },
           mcpCapabilities: { http: false, sse: false },
         },
         agentInfo: { name: "usher", version: USHER_VERSION },

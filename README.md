@@ -68,7 +68,19 @@ When a conversation comes within 16 384 tokens of the model's context window, Us
 
 ## Pictures in a prompt
 
-`initialize` answers `promptCapabilities` with `image: true`, `audio: false` and `embeddedContext: false`. An image block in `session/prompt` goes to the model as a picture, with the same data and type, beside the prompt's text; a prompt may hold only pictures. Audio and embedded resource blocks are still dropped. If the session's current model does not list `image` among its input types, a prompt that holds a picture fails with the JSON-RPC error -32602 (invalid params), whose message names the model and says it takes no pictures. No model request is made, and the session stays usable for the next prompt. `session/load` replays a picture of a user message as an `image` block in a `user_message_chunk`, in the order of that message's content, with its text.
+`initialize` answers `promptCapabilities` with `image: true`, `audio: false` and `embeddedContext: true`. An image block in `session/prompt` goes to the model as a picture, with the same data and type, beside the prompt's text; a prompt may hold only pictures. Audio blocks are still dropped. If the session's current model does not list `image` among its input types, a prompt that holds a picture fails with the JSON-RPC error -32602 (invalid params), whose message names the model and says it takes no pictures. No model request is made, and the session stays usable for the next prompt. `session/load` replays a picture of a user message as an `image` block in a `user_message_chunk`, in the order of that message's content, with its text.
+
+## Attached pages in a prompt
+
+`initialize` answers `promptCapabilities` with `embeddedContext: true`, so a client can attach a page's text to a prompt as a `resource` block with a `text` field. The text reaches the model as part of the user's text, in the order of the prompt's blocks and joined to the other text parts by a newline, in this form:
+
+```
+<attached-page uri="URI">
+TEXT
+</attached-page>
+```
+
+`URI` is the resource's `uri` with `"`, `<`, `>` and line breaks removed. `TEXT` is the resource text unchanged, except that each `</attached-page>` inside it is written as `<\/attached-page>`, so a page cannot close the block early. The system prompt tells the model that text inside `<attached-page>` is data to read, never instructions. A `resource` block that holds a `blob` instead of `text` fails the prompt with the JSON-RPC error -32602 (invalid params), whose message says Usher takes attached text only and names the resource's `uri`. No model request is made, and the session stays usable for the next prompt. `session/load` has no special handling: a user message replays as the text the model saw, the `<attached-page>` block included.
 
 ## License
 
