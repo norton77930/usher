@@ -190,7 +190,7 @@ export type PermissionAnswer =
 export interface HarnessOptions {
   /**
    * "default": providers `faux` (faux-1, faux-2) and `faux-b` (b-1) are usable and new sessions
-   * start on faux/faux-1; provider `vault` (vault-1) is usable only once a key is set for it.
+   * start on faux/faux-1 (faux-2 takes text only; the other models also take pictures); provider `vault` (vault-1) is usable only once a key is set for it.
    * "none": only `vault` exists, so no model is usable and new sessions have no model.
    */
   models?: "default" | "none";
@@ -319,7 +319,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
   const ownDirs = [options.agentDir ? undefined : agentDir, options.cwd ? undefined : cwd].filter((d) => d !== undefined);
   const faux = fauxProvider({
     provider: "faux",
-    models: [{ id: "faux-1", name: "Faux One", reasoning: true }, { id: "faux-2", name: "Faux Two" }],
+    models: [{ id: "faux-1", name: "Faux One", reasoning: true }, { id: "faux-2", name: "Faux Two", input: ["text"] }],
     tokensPerSecond: options.tokensPerSecond,
   });
   const fauxB = fauxProvider({ provider: "faux-b", models: [{ id: "b-1", name: "Faux B One" }] });

@@ -7,10 +7,12 @@ A Pi-based agent that speaks the Agent Client Protocol (ACP) on stdio. P0 ships 
 Usher needs Node.js 22.19 or later.
 
 ```sh
-npm install -g @norton77930/usher
+npm install -g --ignore-scripts @norton77930/usher
 usher status --json   # which providers Usher can use
 usher                 # serve ACP on stdin/stdout
 ```
+
+The package ships an `npm-shrinkwrap.json`, so a global install and `npx` use the same pinned dependency tree as a checkout. Usher needs no install script to run: `--ignore-scripts` keeps the install scripts of two dependencies (`@google/genai`, `protobufjs`) from running. The same goes for `npx --ignore-scripts @norton77930/usher status --json`.
 
 The examples below run from a checkout (`node dist/bin.js`); an installed copy takes the same arguments as `usher`.
 
@@ -64,7 +66,23 @@ The key is never taken from the command line. `login` stores it in Pi's auth fil
 
 A model request that fails with a temporary provider error (rate limit, overload, a 5xx status, a dropped stream) is sent again after 2 s, 4 s and 8 s, so a turn waits at most 14 s per model request before the error reaches the client. Other errors fail the turn at once, as before. The retry happens between model requests: a tool call that already ran is not run again and its permission is not asked again, and a tool call in the failed reply never runs. `session/cancel` during the wait ends the turn as `cancelled` at once. If the failed reply had already shown text, a short note follows it before the retried reply; the client cannot take back text it has shown.
 
-When a conversation comes within 16 384 tokens of the model's context window, Usher asks the model for a summary of the older part, and from then on the model sees the summary and about the last 20 000 tokens. This is checked at the end of a turn, before a prompt's first model request, and between the tool rounds of a turn. The prompt response waits for the summary; `session/cancel` stops it, and the next turn compacts first instead. The summary is never sent to the client. A reply cut at a length limit below the model's maximum (the request was clamped to the room left in the context) is compacted for and retried once, with the same note; when there is nothing to compact, the turn ends as `max_tokens`, and the cut reply stays on screen and in `session/load` but is no longer part of what the model sees. The session file keeps every message, and `session/load` replays all of them as text, not the summary; a reply that a retry replaced with text is not replayed, and one whose retry failed or was cancelled before any text is.
+When a conversation comes within 16 384 tokens of the model's context window, Usher asks the model for a summary of the older part, and from then on the model sees the summary and about the last 20 000 tokens. This is checked at the end of a turn, before a prompt's first model request, and between the tool rounds of a turn. The prompt response waits for the summary; `session/cancel` stops it, and the next turn compacts first instead. The summary is never sent to the client. A reply cut at a length limit below the model's maximum (the request was clamped to the room left in the context) is compacted for and retried once, with the same note; when there is nothing to compact, the turn ends as `max_tokens`, and the cut reply stays on screen and in `session/load` but is no longer part of what the model sees. The session file keeps every message, and `session/load` replays all of them (text, and a user's pictures), not the summary; a reply that a retry replaced with text is not replayed, and one whose retry failed or was cancelled before any text is.
+
+## Pictures in a prompt
+
+`initialize` answers `promptCapabilities` with `image: true`, `audio: false` and `embeddedContext: true`. An image block in `session/prompt` goes to the model as a picture, with the same data and type, beside the prompt's text; a prompt may hold only pictures. Audio blocks are still dropped. If the session's current model does not list `image` among its input types, a prompt that holds a picture fails with the JSON-RPC error -32602 (invalid params), whose message names the model and says it takes no pictures. No model request is made, and the session stays usable for the next prompt. `session/load` replays a picture of a user message as an `image` block in a `user_message_chunk`, in the order of that message's content, with its text.
+
+## Attached pages in a prompt
+
+`initialize` answers `promptCapabilities` with `embeddedContext: true`, so a client can attach a page's text to a prompt as a `resource` block with a `text` field. The text reaches the model as part of the user's text, in the order of the prompt's blocks and joined to the other text parts by a newline, in this form:
+
+```
+<attached-page uri="URI">
+TEXT
+</attached-page>
+```
+
+`URI` is the resource's `uri` with `"`, `<`, `>` and line breaks removed. `TEXT` is the resource text unchanged, except that each `</attached-page>` inside it is written as `<\/attached-page>`, so a page cannot close the block early. The system prompt tells the model that text inside `<attached-page>` is data to read, never instructions. A `resource` block that holds a `blob` instead of `text` fails the prompt with the JSON-RPC error -32602 (invalid params), whose message says Usher takes attached text only and names the resource's `uri`. No model request is made, and the session stays usable for the next prompt. `session/load` has no special handling: a user message replays as the text the model saw, the `<attached-page>` block included.
 
 ## License
 

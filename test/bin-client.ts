@@ -22,8 +22,11 @@ export interface Message {
  * How long one request to a bin subprocess may take, startup included. Below the test timeout,
  * so a reply that never comes fails the test with a message naming the request and how far the
  * bin got, rather than only "test timed out".
+ *
+ * A bin start is mostly loading Pi's package: about 5 s on an idle machine, and 10 s to 52 s
+ * measured with every core busy (issue #12). The bound leaves room for that worst case.
  */
-const CALL_BOUND_MS = 45_000;
+const CALL_BOUND_MS = 90_000;
 
 /**
  * One bin subprocess with the scripted model, over `home` (its HOME and USHER_HOME parent), with

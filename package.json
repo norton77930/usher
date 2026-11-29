@@ -1,6 +1,6 @@
 {
   "name": "@norton77930/usher",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Usher: a Pi-based agent that speaks the Agent Client Protocol on stdio",
   "license": "Apache-2.0",
   "repository": {
@@ -18,7 +18,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "npm-shrinkwrap.json"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -26,7 +27,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test --test-timeout=60000 \"test/**/*.test.ts\"",
+    "test": "npm run build && node --test --test-timeout=180000 \"test/**/*.test.ts\"",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

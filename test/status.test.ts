@@ -80,14 +80,19 @@ test("a Claude Pro/Max token is never usable, from the environment or stored as 
     ["a stored API key", { anthropic: { type: "api_key", key: TOKEN } }, {}],
     ["another provider's variable", undefined, { OPENROUTER_API_KEY: TOKEN }],
   ];
-  for (const [name, auth, env] of cases) {
-    const run = await usher(t, ["status", "--json"], auth, env);
+  // Each run starts a bin, which takes seconds (issue #12): the six runs are independent, each in
+  // its own temp directories, so they start together rather than one after another.
+  const [both, ...runs] = await Promise.all([
+    // A refused token is skipped, so a real API key next to it still counts.
+    usher(t, ["status", "--json"], undefined, { ANTHROPIC_OAUTH_TOKEN: TOKEN, ANTHROPIC_API_KEY: KEY }),
+    ...cases.map(([, auth, env]) => usher(t, ["status", "--json"], auth, env)),
+  ]);
+  for (const [index, [name]] of cases.entries()) {
+    const run = runs[index];
     assert.equal(run.code, 0, run.stderr);
     assert.deepEqual(usable(JSON.parse(run.stdout)), [], name);
     assert.ok(!(run.stdout + run.stderr).includes(TOKEN), `${name}: no token in the output`);
   }
-  // A refused token is skipped, so a real API key next to it still counts.
-  const both = await usher(t, ["status", "--json"], undefined, { ANTHROPIC_OAUTH_TOKEN: TOKEN, ANTHROPIC_API_KEY: KEY });
   assert.deepEqual(usable(JSON.parse(both.stdout)), ["anthropic"]);
 });
 
