@@ -94,7 +94,8 @@ test("usher code --continue is taken, and without a terminal stops with the same
  * Skips the test where that cannot be arranged (a POSIX root user is not stopped by the mode).
  */
 function unreadableDir(t: { after: (fn: () => void) => void; skip: (why: string) => void }): string | undefined {
-  const dir = tempDir("unreadable");
+  // The child reports its working directory as the system names it (on macOS the temp directory is a link).
+  const dir = process.platform === "win32" ? tempDir("unreadable") : fs.realpathSync.native(tempDir("unreadable"));
   if (process.platform === "win32") {
     const user = os.userInfo().username;
     execFileSync("icacls", [dir, "/deny", `${user}:(RD)`], { stdio: "ignore" });
@@ -103,7 +104,8 @@ function unreadableDir(t: { after: (fn: () => void) => void; skip: (why: string)
       fs.rmSync(dir, { recursive: true, force: true });
     });
   } else {
-    fs.chmodSync(dir, 0o000);
+    // Entering stays allowed (a child process must start there); listing is what is denied.
+    fs.chmodSync(dir, 0o300);
     t.after(() => {
       fs.chmodSync(dir, 0o700);
       fs.rmSync(dir, { recursive: true, force: true });

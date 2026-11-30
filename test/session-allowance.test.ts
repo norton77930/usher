@@ -188,7 +188,10 @@ function ran(harness: Harness, id: string): boolean {
   return harness.events.includes(`tool_call_update:${id}:in_progress`);
 }
 
-const APPEND = "Add-Content -Path ran.txt -Value ran";
+// One new file per run, the command's text the same each time. (Appending to one file with
+// Add-Content fails now and then in Windows PowerShell 5.1 with "Stream was not readable".)
+const APPEND = 'New-Item -ItemType File -Name ("ran-" + [guid]::NewGuid()) | Out-Null';
+const runs = (dir: string): number => fs.readdirSync(dir).filter((name) => name.startsWith("ran-")).length;
 
 test("over ACP a shell request offers an allow_always option for this exact command, and after it the same command runs unasked", async () => {
   h = await startHarness({ profile: codingProfile });
@@ -216,11 +219,11 @@ test("over ACP a shell request offers an allow_always option for this exact comm
 
   assert.deepEqual(h.permissionRequests.map((r) => r.toolCall.toolCallId), ["call_1"]);
   for (const id of ["call_1", "call_2", "call_3"]) assert.ok(ran(h, id), `${id} ran`);
-  assert.equal(fs.readFileSync(path.join(h.cwd, "ran.txt"), "utf8").trim().split(/\r?\n/).length, 3);
+  assert.equal(runs(h.cwd), 3);
 
   // Anything else still asks.
   h.answerPermissions("reject");
-  oneCommandTurn(h, "call_4", `${APPEND}; Add-Content -Path ran.txt -Value more`);
+  oneCommandTurn(h, "call_4", `${APPEND}; New-Item -ItemType File -Name more | Out-Null`);
   assert.equal((await h.prompt(sessionId, "Run a longer one")).stopReason, "end_turn");
   assert.deepEqual(h.permissionRequests.map((r) => r.toolCall.toolCallId), ["call_1", "call_4"]);
   assert.ok(!ran(h, "call_4"));
@@ -258,7 +261,7 @@ test("a new session, and the same session loaded again, start with no allowance"
   oneCommandTurn(h, "call_4", APPEND);
   assert.equal((await h.prompt(sessionId, "Run it")).stopReason, "end_turn");
   assert.deepEqual(h.permissionRequests.map((r) => r.toolCall.toolCallId), ["call_4"]);
-  assert.equal(fs.readFileSync(path.join(cwd, "ran.txt"), "utf8").trim().split(/\r?\n/).length, 1);
+  assert.equal(runs(cwd), 1);
   // Nothing about the allowance was written to the session store.
   for (const file of fs.readdirSync(agentDir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile())) {
     assert.doesNotMatch(fs.readFileSync(path.join(file.parentPath, file.name), "utf8"), /allow-for-session|allow_always|allow-session/, file.name);
