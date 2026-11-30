@@ -2,7 +2,7 @@
 // The ACP path through the gate is covered end to end in permission.test.ts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { browserProfile } from "../src/profile.ts";
+import { browserProfile, codingProfile } from "../src/profile.ts";
 import { createPermissionGate, type AskUser, type PermissionAnswer, type PermissionQuestion } from "../src/permission-gate.ts";
 
 const call = { id: "call-1", toolName: "navigate", input: { url: "https://example.com" } };
@@ -79,6 +79,43 @@ test("a cancel while the user is being asked decides cancelled at once, and a la
 
   assert.equal(await decision, "cancelled");
   answer("allow-once");
+});
+
+/** Whether `toolName` runs unasked in `modeId` of the coding profile (`run`), or asks (`ask`). */
+async function codingDecision(toolName: string, modeId: string): Promise<"run" | "ask"> {
+  const gate = createPermissionGate(codingProfile);
+  const { ask, asked } = askerAnswering("allow-once");
+  await gate.decide({ id: "call-1", toolName, input: {} }, { modeId, ask, cancelled: new AbortController().signal });
+  return asked.length === 0 ? "run" : "ask";
+}
+
+test("in the coding profile each mode lets the tool kinds of the mode table run and asks for the rest", async () => {
+  const tools = ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell", "mcp__fake__navigate"];
+  const expected: Record<string, string[]> = {
+    ask: ["run", "run", "run", "run", "ask", "ask", "ask", "ask", "ask"],
+    "auto-edit": ["run", "run", "run", "run", "run", "run", "ask", "ask", "ask"],
+    "full-auto": ["run", "run", "run", "run", "run", "run", "run", "run", "run"],
+  };
+  for (const [modeId, decisions] of Object.entries(expected)) {
+    const actual = [];
+    for (const tool of tools) actual.push(await codingDecision(tool, modeId));
+    assert.deepEqual(actual, decisions, modeId);
+  }
+});
+
+test("in the coding profile a tool the gate does not know asks, except in full auto", async () => {
+  for (const toolName of ["fetch", "Read", "mcp_fake_navigate", "constructor"]) {
+    assert.equal(await codingDecision(toolName, "ask"), "ask", toolName);
+    assert.equal(await codingDecision(toolName, "auto-edit"), "ask", toolName);
+    assert.equal(await codingDecision(toolName, "full-auto"), "run", toolName);
+  }
+});
+
+test("in the coding profile a mode id it does not list asks for every tool, read included", async () => {
+  for (const modeId of ["yolo", "auto", "default", "constructor", "__proto__", "toString"]) {
+    assert.equal(await codingDecision("read", modeId), "ask", modeId);
+    assert.equal(await codingDecision("bash", modeId), "ask", modeId);
+  }
 });
 
 test("an asker that fails makes the decision fail", async () => {

@@ -6,7 +6,8 @@
 //   Whether a tool call runs or asks is decided in permission-gate.ts; acpPermissionRequest()
 //   is how the gate asks an ACP client.
 //   startSession() runs it for both `session/new` and `session/load`. The session's MCP
-//   servers come from mcp-servers.ts; its storage from newSessionStore() / openSessionStore().
+//   servers come from mcp-servers.ts; its shell tools' environment from shell-env.ts; its
+//   storage from newSessionStore() / openSessionStore().
 // - toSessionUpdate(): how Pi session events become ACP `session/update` notifications.
 // - AdapterOptions.modelRuntime / model: which models a session can use. model-options.ts
 //   turns them into the ACP model option and the missing-credential error.
@@ -39,6 +40,7 @@ import {
   type ToolDecision,
 } from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
+import { shellTools } from "./shell-env.ts";
 import {
   envValueRedactor,
   MCP_CALL_TIMEOUT_SECONDS,
@@ -129,6 +131,20 @@ const NO_REDACTION: Redact = (text) => text;
 /** Pi 1.5.2's built-in tools. The ones a profile does not keep are removed from the registry. */
 const PI_BUILTIN_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
 
+/** Pi's built-in tools that run shell commands: Usher creates them itself (shell-env.ts). */
+const SHELL_TOOLS = ["bash", "powershell"];
+
+/**
+ * Pi's generated prompt names Pi's README, docs and examples by absolute path, and Usher's package
+ * ships none of them: the section is replaced before each run (it can be replaced, not removed).
+ */
+const NO_PI_DOCS = "Pi's own documentation is not installed with Usher. Do not look for it on disk.";
+const withoutPiDocs: ExtensionFactory = (pi) => {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections.docs = NO_PI_DOCS;
+  });
+};
+
 const USHER_VERSION = usherVersion();
 
 /** Pi's package, loaded on first use (Node loads it once). */
@@ -153,6 +169,12 @@ async function createPiSession(
     compaction: { enabled: true, ...COMPACTION, ...options.compaction },
     retry: { enabled: true, ...RETRY, ...options.retry },
   });
+  // Pi's generated prompt is used when the loader gives no prompt of its own. An empty string, not
+  // undefined, keeps the loader from looking for a prompt file on disk.
+  const prompt = profile.systemPrompt;
+  const ownPrompt = prompt.kind === "own" ? prompt.text : "";
+  const addenda = prompt.kind === "pi-default" ? [prompt.addendum] : [];
+  if (prompt.kind === "pi-default") extensionFactories = [withoutPiDocs, ...extensionFactories];
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir: options.agentDir,
@@ -162,13 +184,19 @@ async function createPiSession(
     noPromptTemplates: true,
     noThemes: true,
     noContextFiles: true,
-    systemPrompt: profile.systemPrompt,
+    systemPrompt: ownPrompt,
     appendSystemPrompt: [],
-    systemPromptOverride: () => profile.systemPrompt,
-    appendSystemPromptOverride: () => [],
+    systemPromptOverride: () => ownPrompt || undefined,
+    appendSystemPromptOverride: () => addenda,
     extensionFactories,
   });
   await resourceLoader.reload();
+  // The profile's shell tools, created to run each command without the credential variables.
+  const shellToolsKept = profile.builtinTools.some((name) => SHELL_TOOLS.includes(name))
+    ? (
+        await shellTools(cwd, modelRuntime, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() })
+      ).filter((tool) => profile.builtinTools.includes(tool.name))
+    : undefined;
   const { session } = await createAgentSession({
     cwd,
     agentDir: options.agentDir,
@@ -177,8 +205,11 @@ async function createPiSession(
     resourceLoader,
     settingsManager,
     sessionManager: store.sessionManager,
-    noTools: profile.builtinTools.length === 0 ? "builtin" : undefined,
+    // Pi turns on only some built-in tools by default: `+name` adds each one the profile keeps.
+    ...(profile.builtinTools.length === 0 ? { noTools: "builtin" as const } : { tools: profile.builtinTools.map((name) => `+${name}`) }),
     excludeTools: PI_BUILTIN_TOOLS.filter((name) => !profile.builtinTools.includes(name)),
+    // They take the place of Pi's built-in tools of the same name.
+    customTools: shellToolsKept,
   });
   // Starts the extensions (session_start), which connects the MCP servers.
   await session.bindExtensions({});

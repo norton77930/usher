@@ -131,7 +131,7 @@ class LoggedStdioTransport extends StdioTransport {
  * Pi package Usher runs (the bundle's entry sets it; see bundle-bin.ts), which is nothing to a
  * server, and a Pi-based server would take it as its own.
  */
-const NOT_INHERITED = ["PI_PACKAGE_DIR"];
+export const NOT_INHERITED = ["PI_PACKAGE_DIR"];
 
 /**
  * A server's environment: Usher's own, without NOT_INHERITED, with the entry's `env` over it (an

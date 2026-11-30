@@ -4,11 +4,12 @@
 // permission request, a menu) is handed to it by the caller, which also shows the question.
 //
 // Where later work plugs in:
-// - decideWithoutAsking(): rules that settle a call without asking (by tool kind, by path).
+// - decideWithoutAsking(): rules that settle a call without asking. By tool kind (toolKind(), and
+//   the profile's runWithoutAsking for the mode) today; by path later.
 // - PermissionChoice / choicesFor(): what a permission request offers for a given call.
 // - PermissionGate: one per session, so per-session state (what the session allowed) lives here.
 import type { ExtensionFactory, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
-import type { Profile } from "./profile.ts";
+import type { Profile, ToolKind } from "./profile.ts";
 
 /** A tool call as the gate sees it: Pi's call id, the tool's name and the call's arguments. */
 export interface GatedToolCall {
@@ -70,11 +71,38 @@ const DECISION_OF: Record<PermissionAnswer, ToolDecision> = {
   unanswered: "unanswered",
 };
 
+/** The kind of each of Pi's built-in tools. */
+const BUILTIN_TOOL_KINDS: Readonly<Record<string, ToolKind>> = {
+  read: "read",
+  grep: "read",
+  find: "read",
+  ls: "read",
+  edit: "edit",
+  write: "edit",
+  bash: "shell",
+  powershell: "shell",
+};
+
+/**
+ * The kind of the tool named `toolName`: a Pi built-in tool's, `mcp` for an MCP tool (Pi names
+ * every MCP tool `mcp__<server>__<tool>`), else none. A tool of no kind runs unasked only in a
+ * mode that lets every tool call run.
+ */
+export function toolKind(toolName: string): ToolKind | undefined {
+  if (Object.hasOwn(BUILTIN_TOOL_KINDS, toolName)) return BUILTIN_TOOL_KINDS[toolName];
+  if (toolName.startsWith("mcp__")) return "mcp";
+  return undefined;
+}
+
 /** The permission gate of one session of `profile`. */
 export function createPermissionGate(profile: Profile): PermissionGate {
-  /** A decision reached without asking, or `ask`. */
-  function decideWithoutAsking(_call: GatedToolCall, modeId: string): "run" | "ask" {
-    return profile.autoApproveModes.includes(modeId) ? "run" : "ask";
+  /** A decision reached without asking, or `ask`: from what the profile lets `modeId` run. */
+  function decideWithoutAsking(call: GatedToolCall, modeId: string): "run" | "ask" {
+    // Own keys only: a mode id such as `constructor` names no mode.
+    const runs = Object.hasOwn(profile.runWithoutAsking, modeId) ? profile.runWithoutAsking[modeId] : undefined;
+    if (runs === "all") return "run";
+    const kind = toolKind(call.toolName);
+    return Array.isArray(runs) && kind !== undefined && runs.includes(kind) ? "run" : "ask";
   }
 
   return {
