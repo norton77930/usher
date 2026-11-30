@@ -61,6 +61,8 @@ export class StoredSessionError extends Error {
 
 /** Run the terminal interface until the user leaves it (Pi then ends the process). */
 export async function runTerminal({ cwd, continueLatest = false, terminal }: TerminalOptions): Promise<void> {
+  // Before Pi can start anything: rg, fd, git and where come from PATH, not the working directory.
+  findProgramsOnPathOnly();
   // Read by Pi when the model runtime is created (no catalogue requests) and by the interface.
   process.env.PI_OFFLINE = "1";
   process.env.PI_SKIP_VERSION_CHECK = "1";
@@ -117,6 +119,19 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   const host = new pi.AgentSessionRuntime(first.session, first.services, build);
   refuseBrowserImports(host, path.join(agentDir, browserProfile.sessionStore.dir));
   await new pi.InteractiveMode(host, { terminal }).run();
+}
+
+/**
+ * From here on, a program this process starts by name alone is found on PATH only. Pi starts rg,
+ * fd and fdfind (at every start and on each grep and find, rg in the folder searched), git and
+ * where by name alone, with Usher's whole environment; on Windows, Node would first take a program
+ * of that name from the folder it is started in, such as one the working directory holds. Node
+ * (libuv) skips that folder while this process's own environment has
+ * NoDefaultCurrentDirectoryInExePath, read at each start, and the programs started inherit the
+ * variable. A PATH entry that is itself relative (such as `.`) is still searched.
+ */
+export function findProgramsOnPathOnly(): void {
+  if (process.platform === "win32") process.env.NoDefaultCurrentDirectoryInExePath = "1";
 }
 
 /** What Pi's /import of a browser session is answered with. */

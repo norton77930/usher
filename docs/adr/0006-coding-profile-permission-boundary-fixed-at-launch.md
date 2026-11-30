@@ -20,6 +20,8 @@ A shell permission request can also allow the command for the rest of the sessio
 
 Shell tools, and the commands the user types with `!` in the terminal interface, run without the variables Pi reads provider credentials from (each provider's API key variables that are set, and Amazon Bedrock's key variables) and without `PI_PACKAGE_DIR`. Variables Pi does not read as credentials still reach a command, for example `GOOGLE_APPLICATION_CREDENTIALS` or `AWS_PROFILE`, and a command can use whatever they point to.
 
+In the terminal interface, a program Pi starts by name alone, such as ripgrep and fd for grep and find or git for the branch in the footer, is found on `PATH` only. Windows would first look in the folder the program is started in (the working directory, or the folder grep searches), so a project's own `rg.exe` would run in its place, unasked and with Usher's whole environment.
+
 An allowed shell command is not confined. It runs as the user: it can read and write anywhere the user can and reach the network. The rule about the working directory applies to the file tools only. This is why shell commands ask in both modes that ask.
 
 Instruction files (`AGENTS.md`, `CLAUDE.md`) reach the model, but they cannot change the mode or answer a permission request; the system prompt says so, and nothing in Usher reads a mode from them.
@@ -33,6 +35,7 @@ Instruction files (`AGENTS.md`, `CLAUDE.md`) reach the model, but they cannot ch
 - A hard link inside the working directory to a file outside it is judged inside: a hard link is not a link that resolving the path can see.
 - A path is judged before its tool runs, and all calls of one tool round are judged before any of them runs. A shell command allowed in a tool round that creates a link, followed in the same round by a read through that link, is therefore not caught.
 - For a search, only its root is judged. Links or junctions inside the search root are not followed by the check; what the search then reaches through them is up to ripgrep and fd.
+- A `PATH` entry that is itself relative, such as `.`, is the user's own set-up and is searched as written: through it, a program in the folder a program is started in can still take the place of one Pi starts by name.
 - Only Windows was verified. macOS and Linux were not.
 
 ## Ruled out for now

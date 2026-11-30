@@ -3,8 +3,10 @@
 // for them as Pi's tools-manager does, and names the missing ones with how to install them.
 //
 // Pi looks first in its agent directory's `bin` (`rg` / `fd`, `.exe` on Windows), then runs each
-// name it accepts (`rg`; `fd` or `fdfind`) without a shell. Without a shell, Windows finds only
-// `.com` and `.exe` files on PATH, so a `.cmd` or `.bat` shim listed in PATHEXT does not count.
+// name it accepts (`rg`; `fd` or `fdfind`) without a shell. The terminal interface has such a name
+// found on PATH only (terminal.ts findProgramsOnPathOnly), not in the folder it is started in, which
+// Windows would search first. Without a shell, Windows finds only `.com` and `.exe` files on PATH,
+// so a `.cmd` or `.bat` shim listed in PATHEXT does not count.
 import path from "node:path";
 
 export type SearchTool = "rg" | "fd";
