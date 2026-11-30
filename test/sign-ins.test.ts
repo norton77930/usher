@@ -145,3 +145,47 @@ test("a plain API key in the auth file still resolves", async (t) => {
   assert.deepEqual(await credentials.refusedSignIns(), []);
   assert.equal(ran(), false);
 });
+
+test("a read while another process writes the auth file (holding Pi's lock) waits for the write", async (t) => {
+  const { credentials, authFile } = await authFileStore(t, () => "fake-openai-key-1234");
+  assert.equal((await credentials.read("openai"))?.key, "fake-openai-key-1234");
+  // A writer as Pi's: it holds the auth file's lock across a truncate, then a write.
+  const lock = `${authFile}.lock`;
+  fs.mkdirSync(lock);
+  fs.writeFileSync(authFile, "");
+  let settled = false;
+  const reading = credentials.read("openai", { signal: AbortSignal.timeout(10_000) }).finally(() => (settled = true));
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(settled, false, "the read waits while the lock is held");
+  fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "fake-openai-key-5678" } }));
+  fs.rmdirSync(lock);
+  assert.deepEqual(await reading, { type: "api_key", key: "fake-openai-key-5678" }, "the written credential, not the truncated file");
+});
+
+test("a damaged auth file fails a read that can be cancelled, and leaves the last credentials for one that cannot", async (t) => {
+  const { credentials, authFile } = await authFileStore(t, () => "fake-openai-key-1234");
+  assert.equal((await credentials.read("openai"))?.key, "fake-openai-key-1234");
+  fs.writeFileSync(authFile, "{");
+  await assert.rejects(credentials.read("openai", { signal: AbortSignal.timeout(10_000) }), { name: "AuthFileError" });
+  assert.equal((await credentials.read("openai"))?.key, "fake-openai-key-1234");
+});
+
+test("a read after Usher's own write sees what was written", async (t) => {
+  const { credentials } = await authFileStore(t, () => "fake-openai-key-1234");
+  assert.equal((await credentials.read("openai"))?.key, "fake-openai-key-1234");
+  await credentials.modify("openai", async () => ({ type: "api_key", key: "fake-openai-key-5678" }));
+  assert.equal((await credentials.read("openai"))?.key, "fake-openai-key-5678");
+});
+
+test("the refusal of a command key ends when the key is replaced or removed", async (t) => {
+  const { credentials } = await authFileStore(t, (command) => command);
+  assert.equal((await credentials.read("openai"))?.key, undefined);
+  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", reason: COMMAND_KEY_REASON }]);
+  await credentials.modify("openai", async () => ({ type: "api_key", key: "fake-openai-key-5678" }));
+  assert.deepEqual(await credentials.refusedSignIns(), [], "replaced");
+
+  await credentials.modify("openai", async () => ({ type: "api_key", key: "!fake-command" }));
+  assert.equal((await credentials.read("openai"))?.key, undefined);
+  await credentials.delete("openai");
+  assert.deepEqual(await credentials.refusedSignIns(), [], "removed");
+});

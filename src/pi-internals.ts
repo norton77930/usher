@@ -22,7 +22,7 @@ function checked<T>(module: T, file: string, name: string): T {
 }
 
 /** Pi's `core/auth-storage.js`, checked to export `name`. */
-export async function piAuthStorageModule(name: "AuthStorage" | "ReadOnlyAuthStorage"): Promise<AuthStorageModule> {
+export async function piAuthStorageModule(name: "AuthStorage" | "ReadOnlyAuthStorage" | "FileAuthStorageBackend"): Promise<AuthStorageModule> {
   return checked(await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js"), "./core/auth-storage.js", name);
 }
 
