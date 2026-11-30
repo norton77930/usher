@@ -6,7 +6,8 @@
 // - "continue": `usher code --continue`: the earlier conversation is shown, the mode is ask and the
 //   same command asks again; a model picked by /model answers the next turn; /login to GitHub
 //   Copilot ends in Usher's refusal, the account sign-ins offered are Usher's only, and no account
-//   sign-in flow ran (each is a stub that records); /resume lists this directory's sessions only.
+//   sign-in flow ran (each is a stub that records); /resume lists this directory's sessions only;
+//   /import of a browser session is refused.
 // Every connection that is not local is recorded and refused.
 import fs from "node:fs";
 import net from "node:net";
@@ -140,6 +141,19 @@ try {
     const listed = terminal.text().slice(since);
     seen.resume = ["first question", "allowance turn", "browser question", "other directory question"].filter((text) => listed.includes(text));
     await terminal.keys(KEY.escape);
+    await sleep(300);
+
+    // /import of a browser session, named through a junction to the browser store, is refused.
+    const store = path.join(process.env.USHER_HOME!, "pi-agent", "sessions");
+    const link = path.join(path.dirname(process.cwd()), "browser-store-link");
+    fs.symlinkSync(store, link, "junction");
+    since = terminal.mark();
+    await terminal.submit(`/import ${path.join(link, fs.readdirSync(store)[0]!)}`);
+    await terminal.waitFor("Replace current session", since);
+    await sleep(300);
+    await terminal.keys(KEY.enter); // Yes
+    await terminal.waitFor("Import cancelled", since);
+    seen.importBrowser = terminal.text().slice(since).replace(/\s+/g, " ").match(/Usher does not import [^.]*\./)?.[0];
   }
 } catch (error) {
   seen.failed = String((error as Error)?.stack ?? error);

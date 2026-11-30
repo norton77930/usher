@@ -15,12 +15,16 @@
 //   writes there) is Usher's, never ~/.pi/agent. Pi's auth file stays where `usher login` writes it.
 // - Sessions live in the working directory's folder of the coding store, the first one (a new one,
 //   or with --continue the latest) and those Pi starts from inside (/new, /fork), so Pi's /resume
-//   lists only that folder: this directory's coding sessions.
+//   lists only that folder: this directory's coding sessions. Pi's /import of a browser session is
+//   refused (refuseBrowserImports).
 // - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside), as
 //   Usher (sign-ins.ts USHER_SIGN_IN_IDENTITY).
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
+  AgentSessionRuntime,
   AgentSessionServices,
   CreateAgentSessionRuntimeFactory,
   CreateAgentSessionRuntimeResult,
@@ -30,7 +34,7 @@ import type {
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
 import { defaultModel } from "./model-options.ts";
 import { usherHome } from "./paths.ts";
-import { codingProfile } from "./profile.ts";
+import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
 import { userShellExtension } from "./shell-env.ts";
 import { openUsherModels } from "./sign-ins.ts";
@@ -111,7 +115,64 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
 
   const first = await build({ cwd, agentDir, sessionManager: firstSession(pi.SessionManager, agentDir, cwd, continueLatest) });
   const host = new pi.AgentSessionRuntime(first.session, first.services, build);
+  refuseBrowserImports(host, path.join(agentDir, browserProfile.sessionStore.dir));
   await new pi.InteractiveMode(host, { terminal }).run();
+}
+
+/** What Pi's /import of a browser session is answered with. */
+export const BROWSER_IMPORT_REFUSAL = "Usher does not import a browser session into the coding profile: each profile opens only its own sessions.";
+
+/**
+ * Pi's /import copies a session file into the current session's folder and opens it. A file in the
+ * browser profile's store (`browserStore`), compared real path to real path (links, and on Windows
+ * 8.3 short names and letter case, resolved), is refused before anything is copied: the interface
+ * shows BROWSER_IMPORT_REFUSAL and the import ends as cancelled (Pi ends the process on any error
+ * it does not know). Pi asks to confirm the import first; it offers no earlier hook that sees the
+ * file named. Any other file is imported as Pi does it.
+ */
+function refuseBrowserImports(host: AgentSessionRuntime, browserStore: string): void {
+  const importFromJsonl = host.importFromJsonl.bind(host);
+  host.importFromJsonl = async (inputPath, cwdOverride) => {
+    if (!isIn(browserStore, importSourcePath(inputPath))) return importFromJsonl(inputPath, cwdOverride);
+    const runner = host.session.extensionRunner;
+    if (runner.hasUI()) runner.getUIContext().notify(BROWSER_IMPORT_REFUSAL, "error");
+    return { cancelled: true };
+  };
+}
+
+/**
+ * The file Pi 1.5.2's /import reads for `input` (its resolvePath with default options, in
+ * dist/utils/paths.js): a Git Bash, MSYS, Cygwin or WSL drive path read as a Windows path on
+ * Windows, a leading `~` as the home directory, a file URL as its path, then made absolute against
+ * this process's directory.
+ */
+function importSourcePath(input: string): string {
+  let normalized = input;
+  if (process.platform === "win32" && normalized.startsWith("/") && !normalized.startsWith("//") && !normalized.includes("\\")) {
+    const match = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i.exec(normalized);
+    if (match) normalized = `${match[1]!.toUpperCase()}:\\${match[2]?.replaceAll("/", "\\") ?? ""}`;
+  }
+  if (normalized === "~") normalized = os.homedir();
+  else if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) normalized = path.join(os.homedir(), normalized.slice(2));
+  else if (/^file:\/\//.test(normalized)) normalized = fileURLToPath(normalized);
+  return path.resolve(normalized);
+}
+
+/**
+ * Whether the existing file `file` lies in `folder`, real path to real path, case-insensitive on
+ * Windows. False when either cannot be resolved: a missing folder holds nothing, and a file that
+ * cannot be found is left to Pi, which reports it.
+ */
+function isIn(folder: string, file: string): boolean {
+  let real: { folder: string; file: string };
+  try {
+    real = { folder: fs.realpathSync.native(folder), file: fs.realpathSync.native(file) };
+  } catch {
+    return false;
+  }
+  const key = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const root = key(real.folder);
+  return key(real.file).startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
 
 /**

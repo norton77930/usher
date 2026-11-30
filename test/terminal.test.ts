@@ -54,7 +54,7 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
 
 const CONTINUE_FIXTURE = fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));
 
-test("usher code --continue shows the latest conversation and continues it in ask mode with nothing allowed; /model, /login and /resume follow Usher's rules", { timeout: 300_000 }, async (t) => {
+test("usher code --continue shows the latest conversation and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
   const base = tempDir("terminal-continue");
   const home = path.join(base, "home");
   const cwd = path.join(base, "work");
@@ -108,4 +108,13 @@ test("usher code --continue shows the latest conversation and continues it in as
   assert.deepEqual(next.accountProviders, ["OpenAI"], "the account sign-ins offered are Usher's only");
   assert.deepEqual(next.flowsStarted, [], "no account sign-in flow ran");
   assert.deepEqual(next.resume, ["first question", "allowance turn"], "/resume lists this directory's coding sessions only");
+  assert.equal(
+    next.importBrowser,
+    "Usher does not import a browser session into the coding profile: each profile opens only its own sessions.",
+    "/import of a browser session is refused",
+  );
+  assert.ok(
+    fs.readdirSync(group).every((name) => !fs.readFileSync(path.join(group, name), "utf8").includes("browser question")),
+    "no copy of the browser session in this directory's folder",
+  );
 });
