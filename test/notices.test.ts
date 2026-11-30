@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 // @ts-expect-error: a plain build script, without type declarations
-import { packageDirsOf, thirdPartyNotices } from "../scripts/notices.mjs";
+import { packageDirsOf, thirdPartyNotices, vendorScripts } from "../scripts/notices.mjs";
 import { tempDir } from "./harness.ts";
 
 /** A fixture tree: `node_modules/<name>/package.json` (plus `files`) per package, removed after `t`. */
@@ -122,4 +122,77 @@ test("the notices step fails for a package with neither a licence file nor a lic
   const dir = (name: string) => path.join(root, "node_modules", name);
   assert.throws(() => thirdPartyNotices([dir("fine"), dir("bare")]), /bare 2\.0\.0/);
   assert.throws(() => thirdPartyNotices([dir("fine"), dir("odd")]), /odd 3\.0\.0/);
+});
+
+const HIGHLIGHT_BANNER = (version: string, licence = "BSD-3-Clause") =>
+  `/*!\n  Highlight.js v${version} (git: f47103d4f1)\n  (c) 2006-2023 undefined and other contributors\n  License: ${licence}\n */\nvar hljs=1;`;
+const HIGHLIGHT_LICENCE = "BSD 3-Clause License\n\nCopyright (c) 2006, Ivan Sagalaev.\n";
+
+/** Vendored scripts as Pi ships them (`vendor/<name>`) in a temp root, with a highlight.js package holding `licence` unless null. */
+function vendorFixture(t: TestContext, scripts: Record<string, string>, licence: string | null = HIGHLIGHT_LICENCE) {
+  const root = tempDir("notices-vendor");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "vendor"));
+  for (const [name, text] of Object.entries(scripts)) fs.writeFileSync(path.join(root, "vendor", name), text);
+  if (licence !== null) {
+    fs.mkdirSync(path.join(root, "node_modules", "highlight.js"), { recursive: true });
+    fs.writeFileSync(path.join(root, "node_modules", "highlight.js", "LICENSE"), licence);
+  }
+  return { root, script: (name: string) => path.join(root, "vendor", name) };
+}
+
+test("a vendored highlight.js gets its own section, at the version of its banner, with the BSD-3-Clause text of the highlight.js package", (t) => {
+  const { root, script } = vendorFixture(t, { "highlight.min.js": HIGHLIGHT_BANNER("11.9.0") });
+  const pkgs = fixture(t, { "highlight.js": { manifest: { version: "10.7.3", license: "BSD-3-Clause" }, files: { LICENSE: "Bundled licence B" } } });
+  const notices = thirdPartyNotices([path.join(pkgs, "node_modules", "highlight.js")], vendorScripts([script("highlight.min.js")], root));
+  assert.deepEqual(notices.packages, ["highlight.js 10.7.3", "highlight.js 11.9.0"]);
+  const parts: string[] = notices.text.split("=".repeat(78));
+  const section = parts[parts.findIndex((part) => part.startsWith("\nhighlight.js 11.9.0\n")) + 1] ?? "";
+  assert.match(section, /vendored in Pi's export template/);
+  assert.match(section, /BSD 3-Clause License\n\nCopyright \(c\) 2006, Ivan Sagalaev\./);
+});
+
+test("a vendored highlight.js at the version of the bundled package adds no second section", (t) => {
+  const { root, script } = vendorFixture(t, { "highlight.min.js": HIGHLIGHT_BANNER("10.7.3") });
+  const pkgs = fixture(t, { "highlight.js": { manifest: { version: "10.7.3", license: "BSD-3-Clause" }, files: { LICENSE: "Bundled licence B" } } });
+  const notices = thirdPartyNotices([path.join(pkgs, "node_modules", "highlight.js")], vendorScripts([script("highlight.min.js")], root));
+  assert.deepEqual(notices.packages, ["highlight.js 10.7.3"]);
+});
+
+test("the build fails for a vendored highlight.js whose banner cannot be read, names another licence or an unverified major, or whose licence file is missing", (t) => {
+  const check = (banner: string, licence: string | null, expected: RegExp) => {
+    const { root, script } = vendorFixture(t, { "highlight.min.js": banner }, licence);
+    assert.throws(() => vendorScripts([script("highlight.min.js")], root), expected);
+  };
+  check("var hljs=1;", HIGHLIGHT_LICENCE, /no "highlight\.js v<version>" in its banner/);
+  check(HIGHLIGHT_BANNER("11.9.0", "MIT"), HIGHLIGHT_LICENCE, /names the licence MIT, not BSD-3-Clause/);
+  check(HIGHLIGHT_BANNER("12.0.0"), HIGHLIGHT_LICENCE, /verified identical for majors 10 and 11 only/);
+  check(HIGHLIGHT_BANNER("9.18.5"), HIGHLIGHT_LICENCE, /verified identical for majors 10 and 11 only/);
+  check(HIGHLIGHT_BANNER("11.9.0"), null, /node_modules[\\/]highlight\.js[\\/]LICENSE is missing/);
+});
+
+test("the build fails for a vendored script whose library and version the notices do not name, or that it does not know", (t) => {
+  const { root, script } = vendorFixture(t, {
+    "marked.min.js": "/**\n * marked v18.0.11 - a markdown parser\n */",
+    "marked-cjk-friendly.min.js": "/**\n * marked-cjk-friendly v0.1.2\n */",
+    "other.min.js": "/** other v1.0.0 */",
+  });
+  const pkgs = fixture(t, {
+    marked: { manifest: { version: "18.0.11", license: "MIT" } },
+    "marked-cjk-friendly": { manifest: { version: "0.1.2", license: "MIT" } },
+  });
+  const dirs = ["marked", "marked-cjk-friendly"].map((name) => path.join(pkgs, "node_modules", name));
+  const vendored = vendorScripts([script("marked.min.js"), script("marked-cjk-friendly.min.js")], root);
+  assert.deepEqual(
+    vendored.map(({ library, version }: { library: string; version: string }) => `${library} ${version}`),
+    ["marked 18.0.11", "marked-cjk-friendly 0.1.2"],
+  );
+  assert.doesNotThrow(() => thirdPartyNotices(dirs, vendored));
+  // Not bundled at all, or bundled at another version.
+  assert.throws(() => thirdPartyNotices([dirs[1]], vendored), /marked 18\.0\.11 \(marked\.min\.js\)/);
+  const stale = fixture(t, { marked: { manifest: { version: "17.0.0", license: "MIT" } } });
+  assert.throws(() => thirdPartyNotices([path.join(stale, "node_modules", "marked"), dirs[1]], vendored), /marked 18\.0\.11 \(marked\.min\.js\)/);
+  assert.throws(() => vendorScripts([script("other.min.js")], root), /does not know/);
+  fs.writeFileSync(script("marked.min.js"), "(function(){})()");
+  assert.throws(() => vendorScripts([script("marked.min.js")], root), /no "marked v<version>" in its banner/);
 });

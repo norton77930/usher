@@ -649,6 +649,13 @@ test("THIRD-PARTY-NOTICES names every package esbuild bundled, and photon, each 
   // and openai's vendored partial-json-parser (whose licence openai ships under src/ only).
   assert.match(notices, /Copyright \(c\) 2020 Ethan Arrowood/);
   assert.match(notices, /--- src\/_vendor\/partial-json-parser\/LICENSE ---/);
+  // The highlight.js that Pi's export template vendors (11.9.0) is not the one esbuild bundled (10.7.3):
+  // a section of its own, with the BSD-3-Clause text.
+  const parts = notices.split("=".repeat(78));
+  const header = parts.findIndex((part) => part.startsWith("\nhighlight.js 11.9.0\n"));
+  assert.notEqual(header, -1, "THIRD-PARTY-NOTICES has a highlight.js 11.9.0 section");
+  assert.match(parts[header + 1], /vendored in Pi's export template/);
+  assert.match(parts[header + 1], /BSD 3-Clause License\n\nCopyright \(c\) 2006, Ivan Sagalaev\./);
 });
 
 test("the packed package, installed globally into an empty prefix, holds Usher only, and usher status --json exits 0 from it", async (t) => {

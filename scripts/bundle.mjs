@@ -36,7 +36,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
-import { packageDirsOf, thirdPartyNotices } from "./notices.mjs";
+import { packageDirsOf, thirdPartyNotices, vendorScripts } from "./notices.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const outdir = path.join(root, "bundle");
@@ -169,7 +169,10 @@ shipFiles(piTuiDir, outdir, PI_TUI_NATIVE);
 // unbundled output, which is not published, for the test that checks the notices against it.
 fs.mkdirSync(path.join(root, "dist"), { recursive: true });
 fs.writeFileSync(path.join(root, "dist", "bundle-metafile.json"), JSON.stringify(metafile));
-const notices = thirdPartyNotices([...packageDirsOf(Object.keys(metafile.inputs), root), photonDir]);
+// Pi's export template also vendors scripts, each named by the version in its banner.
+const vendorDir = withPiPackageDir(piDir, piConfig.getExportTemplateDir);
+const vendored = vendorScripts(PI_EXPORT_FILES.filter((file) => file.startsWith("vendor/")).map((file) => path.join(vendorDir, file)), root);
+const notices = thirdPartyNotices([...packageDirsOf(Object.keys(metafile.inputs), root), photonDir], vendored);
 fs.writeFileSync(path.join(root, "THIRD-PARTY-NOTICES"), notices.text);
 console.log(`THIRD-PARTY-NOTICES: ${notices.packages.length} packages`);
 if (notices.fallbacks.length > 0) {
