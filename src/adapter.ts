@@ -43,6 +43,8 @@ import { usherVersion } from "./version.ts";
 import { shellTools } from "./shell-env.ts";
 import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
+import { usherHome } from "./paths.ts";
+import { piConfigModule } from "./pi-internals.ts";
 import {
   envValueRedactor,
   MCP_CALL_TIMEOUT_SECONDS,
@@ -378,6 +380,18 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
   });
 }
 
+/**
+ * The folders the permission gate judges outside the working directory even where it contains
+ * them, so a file tool call into one asks (in every mode that asks): Usher's home (its session stores
+ * and Pi agent directory), the Pi agent directory this adapter was given, and Pi's agent
+ * directory as Pi resolves it, which holds the sign-in file (sign-ins.ts reads
+ * `<Pi agent dir>/auth.json`).
+ */
+async function usherOwnFolders(agentDir: string): Promise<string[]> {
+  const { getAgentDir } = await piConfigModule();
+  return [usherHome(), agentDir, getAgentDir()];
+}
+
 /** Connects the Pi extensions of a session to its running prompt, if one is running. */
 interface UpdateSink {
   send?: (update: acp.SessionUpdate) => void;
@@ -385,9 +399,14 @@ interface UpdateSink {
   decide?: (call: GatedToolCall) => Promise<ToolDecision>;
 }
 
-/** The ACP option of each permission choice. Hallpass picks by kind; the ids are Usher's own. */
+/**
+ * The ACP option of each permission choice. Hallpass picks by kind; the ids are Usher's own.
+ * `allow-for-session` is offered only for the calls the gate says (a shell command of the coding
+ * profile); ACP's `allow_always` is the nearest kind, and its name says how far it reaches.
+ */
 const PERMISSION_OPTIONS: Record<PermissionChoice, acp.PermissionOption> = {
   "allow-once": { optionId: "allow", name: "Allow", kind: "allow_once" },
+  "allow-for-session": { optionId: "allow-session", name: "Allow this exact command for the rest of this session", kind: "allow_always" },
   reject: { optionId: "reject", name: "Reject", kind: "reject_once" },
 };
 
@@ -920,6 +939,8 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     model: Model<Api> | undefined,
   ): Promise<UsherSession> {
     const runtime = await modelRuntime();
+    // Before anything is started that would have to be stopped if this failed.
+    const alwaysOutside = await usherOwnFolders(options.agentDir);
     const mcp = sessionMcpServers(mcpServers, {
       callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
       startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
@@ -946,7 +967,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       id: pi.sessionId,
       pi,
       modeId: profile.modes.currentModeId,
-      gate: createPermissionGate(profile, { workingDirectory: cwd }),
+      gate: createPermissionGate(profile, { workingDirectory: cwd, alwaysOutside }),
       updates,
       offer,
       redact: envValueRedactor(mcpServers),

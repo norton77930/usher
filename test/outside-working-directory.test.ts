@@ -411,6 +411,119 @@ test("reading Usher's sign-in file asks, and a rejected read does not show the m
   assert.ok(!results.call_auth.includes(fakeKey));
 });
 
+// Usher's home is always outside: a working directory that contains it (the user's home, say)
+// still asks before a file tool reaches into it.
+
+/** A working directory holding `notes.txt` and Usher's home (`usher`, with `pi-agent/auth.json`). */
+function homeInsideWorkingDirectory() {
+  const root = tempDir("home-inside");
+  dirs.push(root);
+  const home = path.join(root, "usher");
+  fs.mkdirSync(path.join(home, "pi-agent"), { recursive: true });
+  fs.writeFileSync(path.join(home, "pi-agent", "auth.json"), "{}");
+  fs.writeFileSync(path.join(root, "notes.txt"), "hello\n");
+  return { root, home, signInFile: path.join(home, "pi-agent", "auth.json") };
+}
+
+/** As `decision`, with `alwaysOutside` handed to the gate. */
+async function decisionGuarding(toolName: string, input: Record<string, unknown>, workingDirectory: string, alwaysOutside: string[], modeId = "ask") {
+  const gate = createPermissionGate(codingProfile, { workingDirectory, alwaysOutside });
+  let asked = false;
+  const ask: AskUser = async () => {
+    asked = true;
+    return "allow-once";
+  };
+  await gate.decide({ id: "call-1", toolName, input }, { modeId, ask, cancelled: new AbortController().signal });
+  return asked ? "ask" : "run";
+}
+
+test("a file tool target inside Usher's home asks in ask and auto-edit even when the working directory contains it, and runs in full auto", async () => {
+  const { root, home, signInFile } = homeInsideWorkingDirectory();
+  const calls: [string, Record<string, unknown>][] = [
+    ["read", { path: signInFile }],
+    ["read", { path: path.join("usher", "pi-agent", "auth.json") }],
+    ["grep", { pattern: "key", path: home }],
+    ["find", { pattern: "*.json", path: path.join(home, "pi-agent") }],
+    ["ls", { path: "usher" }],
+    ["edit", { path: signInFile, edits: [{ oldText: "{}", newText: "[]" }] }],
+    ["write", { path: path.join(home, "not-yet", "new.txt"), content: "x" }],
+  ];
+  for (const modeId of ["ask", "auto-edit"]) {
+    for (const [toolName, input] of calls) {
+      assert.equal(await decisionGuarding(toolName, input, root, [home], modeId), "ask", `${modeId} ${toolName} ${JSON.stringify(input)}`);
+    }
+    assert.equal(await decisionGuarding("read", { path: "notes.txt" }, root, [home], modeId), "run", `${modeId} notes.txt`);
+    assert.equal(await decisionGuarding("read", { path: path.join(root, "notes.txt") }, root, [home], modeId), "run", `${modeId} notes.txt in full`);
+  }
+  for (const [toolName, input] of calls) {
+    assert.equal(await decisionGuarding(toolName, input, root, [home], "full-auto"), "run", `full-auto ${toolName}`);
+  }
+});
+
+test("Usher's home is compared after links are resolved, without letter case on Windows, and before it exists", async () => {
+  const { root, home, signInFile } = homeInsideWorkingDirectory();
+  // A link inside the working directory to Usher's home.
+  linkFolder(home, path.join(root, "to-home"));
+  assert.equal(await decisionGuarding("read", { path: path.join("to-home", "pi-agent", "auth.json") }, root, [home]), "ask");
+  // Usher's home named through a link.
+  assert.equal(await decisionGuarding("read", { path: signInFile }, root, [path.join(root, "to-home")]), "ask");
+  if (process.platform === "win32") {
+    assert.equal(await decisionGuarding("read", { path: signInFile }, root, [home.toUpperCase()]), "ask");
+  }
+  // A home that does not exist yet: what would be written into it is inside it.
+  assert.equal(await decisionGuarding("write", { path: path.join(root, "later", "auth.json"), content: "{}" }, root, [path.join(root, "later")], "auto-edit"), "ask");
+  // A folder whose name only begins like Usher's home's is not in it.
+  fs.mkdirSync(path.join(root, "usher-notes"));
+  fs.writeFileSync(path.join(root, "usher-notes", "a.txt"), "a\n");
+  assert.equal(await decisionGuarding("read", { path: path.join("usher-notes", "a.txt") }, root, [home]), "run");
+});
+
+test("in ask and auto-edit, reading the sign-in file in Usher's home inside the working directory asks; a file elsewhere in it still runs", async () => {
+  const { root, home, signInFile } = homeInsideWorkingDirectory();
+  const deviceId = path.join(home, "device-id");
+  fs.writeFileSync(deviceId, "device\n");
+  const piAgentDir = path.join(root, "pi-home");
+  fs.mkdirSync(piAgentDir);
+  const piSignInFile = path.join(piAgentDir, "auth.json");
+  fs.writeFileSync(piSignInFile, "{}");
+  const saved = { home: process.env.USHER_HOME, pi: process.env.PI_CODING_AGENT_DIR };
+  process.env.USHER_HOME = home;
+  process.env.PI_CODING_AGENT_DIR = piAgentDir;
+  try {
+    for (const modeId of ["ask", "auto-edit"]) {
+      const harness = await startHarness({ profile: codingProfile, agentDir: path.join(home, "pi-agent"), cwd: root });
+      h = harness;
+      const { sessionId } = await harness.newSession();
+      if (modeId !== "ask") await harness.agent.request("session/set_mode", { sessionId, modeId });
+      harness.answerPermissions("reject", "reject", "reject");
+      harness.faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("read", { path: signInFile }, { id: "call_auth" }),
+            fauxToolCall("read", { path: deviceId }, { id: "call_home" }),
+            fauxToolCall("read", { path: piSignInFile }, { id: "call_pi" }),
+            fauxToolCall("read", { path: "notes.txt" }, { id: "call_notes" }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("Done."),
+      ]);
+
+      assert.equal((await harness.prompt(sessionId, "Read them")).stopReason, "end_turn");
+
+      assert.deepEqual(harness.permissionRequests.map((r) => r.toolCall.toolCallId).sort(), ["call_auth", "call_home", "call_pi"], modeId);
+      assert.ok(harness.events.includes("tool_call_update:call_notes:in_progress"), `${modeId}: notes.txt ran`);
+      await harness.close();
+      h = undefined;
+    }
+  } finally {
+    for (const [name, value] of [["USHER_HOME", saved.home], ["PI_CODING_AGENT_DIR", saved.pi]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
 /** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
 function shortPath(p: string): string {
   const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
