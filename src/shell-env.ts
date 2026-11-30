@@ -120,17 +120,19 @@ async function powerShellOperations(): Promise<PowerShellOperations> {
 }
 
 /**
- * Throws when `shell`, the shell Pi found for a command run in `cwd`, is in `cwd` or beneath it.
- * On Windows Pi finds PowerShell, and bash when Git Bash is not in Program Files, with `where`,
- * which looks in its current directory (the working directory) before PATH, whatever
- * NoDefaultCurrentDirectoryInExePath says. Compared as resolved and as real paths, without case;
- * a path that is not absolute counts as in it. Only called on Windows: elsewhere Pi takes
- * /bin/bash or what `which` finds on PATH.
+ * Throws when `shell`, the shell Pi found for a command run in `cwd`, lies in `cwd` itself or in
+ * the folder Usher's process is in. On Windows Pi finds PowerShell, and bash when Git Bash is not
+ * in Program Files, with `where`, which looks in its current directory (Usher's own: the working
+ * directory) before PATH, whatever NoDefaultCurrentDirectoryInExePath says. Only that folder
+ * itself is refused, not what lies beneath it: `where` does not look there, and Usher started in
+ * the home folder would otherwise refuse the user's own PowerShell installed under it. Compared
+ * as resolved and as real paths, without case; a path that is not absolute counts as in it. Only
+ * called on Windows: elsewhere Pi takes /bin/bash or what `which` finds on PATH.
  */
 async function refuseShellInWorkingDirectory(shell: string, cwd: string): Promise<void> {
-  const folders = await resolvedAndReal(cwd);
+  const folders = [...(await resolvedAndReal(cwd)), ...(await resolvedAndReal(process.cwd()))];
   const files = path.win32.isAbsolute(shell) ? await resolvedAndReal(shell) : [];
-  if (files.length === 0 || folders.some((folder) => files.some((file) => isWithin(folder, file)))) {
+  if (files.length === 0 || folders.some((folder) => files.some((file) => isDirectlyIn(folder, file)))) {
     throw new Error(`Usher does not run a shell found in the working directory: ${shell}`);
   }
 }
@@ -145,9 +147,8 @@ async function resolvedAndReal(target: string): Promise<string[]> {
   }
 }
 
-/** Whether the Windows path `file` is `folder` or beneath it, compared without case. */
-function isWithin(folder: string, file: string): boolean {
+/** Whether the Windows path `file` is a file of `folder` itself, compared without case. */
+function isDirectlyIn(folder: string, file: string): boolean {
   const root = folder.toLowerCase().replace(/\\+$/, "");
-  const target = file.toLowerCase();
-  return target === root || target.startsWith(`${root}\\`);
+  return path.win32.dirname(file).toLowerCase().replace(/\\+$/, "") === root;
 }
