@@ -21,7 +21,7 @@ import type {
   CreateAgentSessionRuntimeResult,
   InteractiveModeOptions,
 } from "@earendil-works/pi-coding-agent";
-import { createPiSession, newSessionStore } from "./adapter.ts";
+import { createPiSession, newSessionStore, usherOwnFolders } from "./adapter.ts";
 import { defaultModel } from "./model-options.ts";
 import { usherHome } from "./paths.ts";
 import { codingProfile } from "./profile.ts";
@@ -47,6 +47,9 @@ export async function runTerminal({ cwd, terminal }: TerminalOptions): Promise<v
   // its path is kept by the runtime's credential store: the variable can change afterwards.
   const { runtime } = await openUsherModels();
   const agentDir = path.join(usherHome(), "pi-agent");
+  // Asked about even inside the working directory: Usher's home (which holds Pi's directory from
+  // here on) and the sign-in file's directory, read before the variable moves.
+  const alwaysOutside = await usherOwnFolders(agentDir);
   process.env.PI_CODING_AGENT_DIR = agentDir;
 
   // Where Pi's grep and find tools will look for rg and fd (terminal-search-tools.ts). Pi's own
@@ -73,7 +76,7 @@ export async function runTerminal({ cwd, terminal }: TerminalOptions): Promise<v
     // A session with messages keeps the model it last used (Pi restores it); a new one gets Usher's default.
     const model = sessionManager.buildSessionContext().messages.length === 0 ? await defaultModel(runtime) : undefined;
     // The notice is shown once, in the first session.
-    const extensions = [...terminalControls(codingProfile, { workingDirectory: cwd, header, notice }), userShell];
+    const extensions = [...terminalControls(codingProfile, { workingDirectory: cwd, alwaysOutside, header, notice }), userShell];
     notice = undefined;
     const session = await createPiSession(options, runtime, cwd, extensions, { sessionManager, model }, { bind: false });
     const services: AgentSessionServices = {

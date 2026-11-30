@@ -39,7 +39,7 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   assert.equal(seen.afterReject, "one\n", "a rejected edit leaves the file unchanged");
   assert.equal(seen.secondMenu, true, "the second menu is the second edit's");
   assert.equal(seen.afterAllow, "two\n", "an allowed edit changes it");
-  assert.deepEqual(seen.autoEdit, { editAsked: false, file: "three\n", command: true }, "auto-edit: the edit ran unasked, the shell command asks");
+  assert.deepEqual(seen.autoEdit, { editAsked: false, file: "three\n", command: true, forSession: true }, "auto-edit: the edit ran unasked, the shell command asks, offering the session allowance");
   assert.deepEqual(seen.afterCancel, { file: "three\n", pendingResponses: 2 }, "cancel ended the turn: the command did not run and the model was not asked again");
   assert.deepEqual(seen.fullAuto, { asked: false, outside: "out\n" }, "full auto: a write outside the working directory ran unasked");
   assert.deepEqual(seen.network, [], "no connection left the machine");

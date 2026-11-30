@@ -99,9 +99,14 @@ try {
   await terminal.submit("turn two");
   await terminal.waitFor("Allow powershell?", since);
   await sleep(300);
-  seen.autoEdit = { editAsked: terminal.shows("Allow edit?", since), file: read(), command: terminal.shows("Remove-Item notes.txt", since) };
+  seen.autoEdit = {
+    editAsked: terminal.shows("Allow edit?", since),
+    file: read(),
+    command: terminal.shows("Remove-Item notes.txt", since),
+    forSession: terminal.shows("Allow this exact command for the rest of this session", since),
+  };
   since = terminal.mark();
-  await terminal.keys(KEY.down, KEY.down, KEY.enter); // Cancel the turn
+  await terminal.keys(KEY.down, KEY.down, KEY.down, KEY.enter); // Cancel the turn
   await terminal.waitFor("Operation aborted", since);
   seen.afterCancel = { file: fs.existsSync(notes) ? read() : "deleted", pendingResponses: faux.getPendingResponseCount() };
 

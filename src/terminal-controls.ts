@@ -13,9 +13,14 @@ import {
 } from "./permission-gate.ts";
 import type { Profile } from "./profile.ts";
 
-/** The menu entry of each answer the gate offers. A choice not listed here is shown by its id. */
-const CHOICE_LABELS: Readonly<Partial<Record<PermissionChoice, string>>> = {
+/**
+ * The menu entry of each answer the gate offers. `allow-for-session` is offered only where the gate
+ * says (a shell command of the coding profile), and allows the same command, exactly, until the
+ * session ends.
+ */
+const CHOICE_LABELS: Readonly<Record<PermissionChoice, string>> = {
   "allow-once": "Allow once",
+  "allow-for-session": "Allow this exact command for the rest of this session",
   reject: "Reject",
 };
 
@@ -55,7 +60,7 @@ export function askedAbout(call: GatedToolCall): string {
 export function terminalAsker(ui: Pick<ExtensionUIContext, "select">): AskUser {
   return async ({ call, choices }, cancelled) => {
     if (cancelled.aborted) return "cancel";
-    const entries = choices.map((choice) => ({ choice, label: CHOICE_LABELS[choice] ?? choice }));
+    const entries = choices.map((choice) => ({ choice, label: CHOICE_LABELS[choice] }));
     const title = `Allow ${call.toolName}?\n${askedAbout(call)}`;
     const answer = await ui.select(title, [...entries.map((entry) => entry.label), CANCEL_TURN], { signal: cancelled });
     if (answer === undefined || answer === CANCEL_TURN) return "cancel";
@@ -69,6 +74,8 @@ export type HeaderFactory = Parameters<ExtensionUIContext["setHeader"]>[0];
 export interface TerminalControlsOptions {
   /** The session's working directory: file tool calls outside it ask (permission-gate.ts). */
   workingDirectory: string;
+  /** Folders judged outside the working directory even inside it (adapter.ts usherOwnFolders). */
+  alwaysOutside?: readonly string[];
   /** Replaces Pi's start-up header. Unset: Pi's header stays. */
   header?: HeaderFactory;
   /** A warning shown in the interface when the session starts. */
@@ -82,9 +89,9 @@ export interface TerminalControlsOptions {
  * interface to ask through (the session was not bound to one), every call that would ask is
  * refused.
  */
-export function terminalControls(profile: Profile, { workingDirectory, header, notice }: TerminalControlsOptions): ExtensionFactory[] {
+export function terminalControls(profile: Profile, { workingDirectory, alwaysOutside, header, notice }: TerminalControlsOptions): ExtensionFactory[] {
   const modes = profile.modes.availableModes;
-  const gate = createPermissionGate(profile, { workingDirectory });
+  const gate = createPermissionGate(profile, { workingDirectory, alwaysOutside });
   let modeId = profile.modes.currentModeId;
   // The context of the bound session, whose `ui` and `signal` are read when used.
   let context: ExtensionContext | undefined;

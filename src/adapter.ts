@@ -385,9 +385,10 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
  * them, so a file tool call into one asks (in every mode that asks): Usher's home (its session stores
  * and Pi agent directory), the Pi agent directory this adapter was given, and Pi's agent
  * directory as Pi resolves it, which holds the sign-in file (sign-ins.ts reads
- * `<Pi agent dir>/auth.json`).
+ * `<Pi agent dir>/auth.json`). The terminal interface (terminal.ts) calls it before it moves
+ * PI_CODING_AGENT_DIR, so the last one is still the sign-in file's.
  */
-async function usherOwnFolders(agentDir: string): Promise<string[]> {
+export async function usherOwnFolders(agentDir: string): Promise<string[]> {
   const { getAgentDir } = await piConfigModule();
   return [usherHome(), agentDir, getAgentDir()];
 }

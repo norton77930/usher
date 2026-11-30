@@ -34,7 +34,7 @@ function fakeInterface(answers: (string | undefined)[] = []) {
 }
 
 /** The coding profile's terminal controls on a stand-in extension API, started with `ctx`. */
-function started(workingDirectory: string, ctx: Partial<ExtensionContext> & { abort?: () => void }) {
+function started(workingDirectory: string, ctx: Partial<ExtensionContext> & { abort?: () => void }, alwaysOutside: string[] = []) {
   const handlers = new Map<string, Handler[]>();
   const commands = new Map<string, any>();
   const shortcuts = new Map<string, any>();
@@ -43,7 +43,7 @@ function started(workingDirectory: string, ctx: Partial<ExtensionContext> & { ab
     registerCommand: (name: string, options: unknown) => commands.set(name, options),
     registerShortcut: (key: string, options: unknown) => shortcuts.set(key, options),
   } as unknown as ExtensionAPI;
-  for (const factory of terminalControls(codingProfile, { workingDirectory })) void factory(api);
+  for (const factory of terminalControls(codingProfile, { workingDirectory, alwaysOutside })) void factory(api);
   for (const handler of handlers.get("session_start") ?? []) handler({ type: "session_start", reason: "startup" }, ctx);
   /** Runs the tool_call hooks as Pi would: the first result that blocks wins. */
   const toolCall = async (toolName: string, input: Record<string, unknown>) => {
@@ -55,6 +55,8 @@ function started(workingDirectory: string, ctx: Partial<ExtensionContext> & { ab
   };
   return { toolCall, commands, shortcuts };
 }
+
+const FOR_SESSION = "Allow this exact command for the rest of this session";
 
 function workingDirectory(t: { after: (fn: () => void) => void }): string {
   const dir = tempDir("controls-cwd");
@@ -94,6 +96,26 @@ test("a shell command's menu shows the whole command; Cancel the turn, or closin
   assert.equal(shown.aborted, 2);
 });
 
+test("a shell command offers the session allowance, which lets the same command run unasked afterwards", async (t) => {
+  const cwd = workingDirectory(t);
+  const { ui, shown } = fakeInterface([FOR_SESSION]);
+  const session = started(cwd, { ui: ui as any, hasUI: true, signal: new AbortController().signal, abort: () => shown.aborted++ });
+  assert.equal(await session.toolCall("bash", { command: "npm test" }), undefined);
+  assert.deepEqual(shown.menus[0].options, ["Allow once", FOR_SESSION, "Reject", CANCEL_TURN]);
+  assert.equal(await session.toolCall("bash", { command: "npm test" }), undefined);
+  assert.equal(shown.menus.length, 1, "the same command did not ask again");
+});
+
+test("a folder the gate is told to judge outside asks even inside the working directory", async (t) => {
+  const cwd = workingDirectory(t);
+  const own = path.join(cwd, ".usher");
+  const { ui, shown } = fakeInterface(["Reject"]);
+  const session = started(cwd, { ui: ui as any, hasUI: true, signal: new AbortController().signal, abort: () => shown.aborted++ }, [own]);
+  assert.equal((await session.toolCall("read", { path: path.join(own, "auth.json") }))?.block, true);
+  assert.equal(shown.menus.length, 1);
+  assert.equal(await session.toolCall("read", { path: path.join(cwd, "a.txt") }), undefined, "the rest of the working directory does not ask");
+});
+
 test("with no interface to ask through, a call that would ask is refused and nothing is asked", async (t) => {
   const cwd = workingDirectory(t);
   const { ui, shown } = fakeInterface(["Allow once"]);
@@ -104,11 +126,11 @@ test("with no interface to ask through, a call that would ask is refused and not
 });
 
 test("the menu offers every choice the gate's question carries, in its order, and gives back the one picked", async () => {
-  const { ui, shown } = fakeInterface(["allow-for-session"]);
+  const { ui, shown } = fakeInterface([FOR_SESSION]);
   const choices = ["allow-once", "allow-for-session", "reject"] as unknown as PermissionChoice[];
   const answer = await terminalAsker(ui)({ call: { id: "c1", toolName: "bash", input: { command: "npm test" } }, choices }, new AbortController().signal);
   assert.equal(answer, "allow-for-session");
-  assert.deepEqual(shown.menus[0].options, ["Allow once", "allow-for-session", "Reject", CANCEL_TURN]);
+  assert.deepEqual(shown.menus[0].options, ["Allow once", FOR_SESSION, "Reject", CANCEL_TURN]);
 
   const cancelled = new AbortController();
   cancelled.abort();
