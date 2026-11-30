@@ -2,13 +2,9 @@
 // `usher code` (the terminal interface, terminal.ts, loaded only by that command). A credential is read from a hidden prompt (a terminal) or from stdin (a pipe), never from the
 // command line (visible in process lists), and is never echoed or printed. It is stored by Pi in
 // the auth file Usher reads (sign-ins.ts). Messages go to stderr; stdout carries only status's JSON.
-import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import readline from "node:readline";
 import type { AuthEvent, AuthInteraction, AuthPrompt } from "@earendil-works/pi-ai";
-import { usherHome } from "./paths.ts";
-import { AuthFileError, CHATGPT_SIGN_IN, isAuthFileError, openUsherModels, providerRefusal, signInRefusal, USHER_AGENT_NAME } from "./sign-ins.ts";
+import { AuthFileError, CHATGPT_SIGN_IN, isAuthFileError, openUsherModels, providerRefusal, signInRefusal, USHER_SIGN_IN_IDENTITY } from "./sign-ins.ts";
 import { usherStatus } from "./status.ts";
 
 export const USAGE = `Usage:
@@ -115,7 +111,7 @@ async function login(name: string, replace: boolean): Promise<number> {
   const prompts = new Prompts();
   try {
     if (chatgpt) {
-      await runtime.login(providerId, "oauth", prompts.interaction(), { agentName: USHER_AGENT_NAME, getDeviceId: deviceId });
+      await runtime.login(providerId, "oauth", prompts.interaction(), USHER_SIGN_IN_IDENTITY);
     } else {
       await runtime.login(providerId, "api_key", prompts.interaction());
     }
@@ -128,24 +124,6 @@ async function login(name: string, replace: boolean): Promise<number> {
   } finally {
     prompts.close();
   }
-}
-
-/**
- * This installation's id (a UUID), which Sign in with ChatGPT sends to OpenAI. Created on first
- * use and kept in Usher's home.
- */
-function deviceId(): string {
-  const file = path.join(usherHome(), "device-id");
-  try {
-    const stored = fs.readFileSync(file, "utf8").trim();
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stored)) return stored;
-  } catch {
-    // None yet.
-  }
-  const id = crypto.randomUUID();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, `${id}\n`, { mode: 0o600 });
-  return id;
 }
 
 /** Login prompts on the terminal (a secret is read without echo) or, from a pipe, one line each. */

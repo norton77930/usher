@@ -16,6 +16,8 @@
 // stored credential is hidden falls back to its environment variable, as with nothing stored.
 // Only the `sk-ant-oat` mark of a value is looked at; nothing here keeps or prints a credential
 // value, and refusals name the provider, the kind and at most the variable's name.
+import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type {
   ApiKeyAuth,
@@ -26,8 +28,10 @@ import type {
   Credential,
   CredentialInfo,
   CredentialStore,
+  LoginOptions,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { usherHome } from "./paths.ts";
 import { piAuthStorageModule, piConfigModule, piModelRuntimeModule } from "./pi-internals.ts";
 
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
@@ -35,6 +39,28 @@ export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } 
 
 /** The name Usher introduces itself with in a sign-in (OpenAI's agent name hint). */
 export const USHER_AGENT_NAME = "Usher";
+
+/**
+ * This installation's id (a UUID), which Sign in with ChatGPT sends to OpenAI. Created on first
+ * use and kept in Usher's home (`device-id`), whether the sign-in starts from `usher login` or
+ * from inside the terminal interface.
+ */
+export function usherDeviceId(): string {
+  const file = path.join(usherHome(), "device-id");
+  try {
+    const stored = fs.readFileSync(file, "utf8").trim();
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stored)) return stored;
+  } catch {
+    // None yet.
+  }
+  const id = crypto.randomUUID();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${id}\n`, { mode: 0o600 });
+  return id;
+}
+
+/** What an account sign-in started by Usher presents: Usher's name and Usher's device id. */
+export const USHER_SIGN_IN_IDENTITY: Readonly<LoginOptions> = { agentName: USHER_AGENT_NAME, getDeviceId: usherDeviceId };
 
 /** Providers Usher uses with no credential at all, and why. */
 const REFUSED_PROVIDERS: Readonly<Record<string, string>> = {
@@ -345,7 +371,9 @@ function guardClaudeTokens(runtime: ModelRuntime, credentials: UsherCredentialSt
  * does not use is taken off its provider, so it is not offered and no flow can start; a provider
  * Usher refuses outright keeps its API-key entry, whose sign-in ends at once in Usher's refusal;
  * and the runtime's `login` refuses every sign-in Usher does not use before any flow starts (a
- * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's.
+ * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's. An account
+ * sign-in it lets through presents what `usher login` presents (USHER_SIGN_IN_IDENTITY), whatever
+ * name and device id the caller (Pi's /login: Pi's name, and an id from its in-memory settings) gave.
  */
 function offerOnlySignInsUsherUses(runtime: ModelRuntime): void {
   for (const provider of runtime.getProviders()) {
@@ -364,7 +392,8 @@ function offerOnlySignInsUsherUses(runtime: ModelRuntime): void {
   const login = runtime.login.bind(runtime);
   runtime.login = (providerId, type, interaction, options) => {
     const refusal = signInRefusalMessage(providerId, type);
-    return refusal ? Promise.reject(new Error(refusal)) : login(providerId, type, interaction, options);
+    if (refusal) return Promise.reject(new Error(refusal));
+    return login(providerId, type, interaction, type === "oauth" ? { ...options, ...USHER_SIGN_IN_IDENTITY } : options);
   };
 }
 

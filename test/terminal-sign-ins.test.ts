@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import type { AuthInteraction, OAuthCredential } from "@earendil-works/pi-ai";
+import type { AuthInteraction, LoginOptions, OAuthCredential } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { openUsherModels, signInRefusal } from "../src/sign-ins.ts";
 import { tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
@@ -18,22 +18,29 @@ const FAKE_KEY = "sk-ant-api03-usher-test-not-a-key";
 
 /** The account sign-in flows that were started, by provider. */
 let flowsStarted: string[] = [];
+/** The options each started flow was given, in order. */
+let flowOptions: Array<LoginOptions | undefined> = [];
 let piDir: string;
+let usherDir: string;
 const create = ModelRuntime.create.bind(ModelRuntime);
 const setEnv: string[] = [];
 
 beforeEach(() => {
   flowsStarted = [];
+  flowOptions = [];
   piDir = tempDir("inside-pi");
+  usherDir = tempDir("inside-usher");
   process.env.PI_CODING_AGENT_DIR = piDir;
+  process.env.USHER_HOME = usherDir;
   // Every provider's account sign-in is a recording stub, put in place before Usher's rules apply.
   ModelRuntime.create = async (...args: Parameters<typeof create>) => {
     const runtime = await create(...args);
     for (const provider of runtime.getProviders()) {
       const oauth = provider.auth.oauth;
       if (!oauth) continue;
-      const login = async (): Promise<OAuthCredential> => {
+      const login = async (_interaction: unknown, options?: LoginOptions): Promise<OAuthCredential> => {
         flowsStarted.push(provider.id);
+        flowOptions.push(options);
         return { type: "oauth", access: `fake-${provider.id}-access`, refresh: `fake-${provider.id}-refresh`, expires: IN_A_DAY };
       };
       runtime.registerNativeProvider({ ...provider, auth: { ...provider.auth, oauth: { ...oauth, login } } });
@@ -46,7 +53,9 @@ afterEach(() => {
   ModelRuntime.create = create;
   for (const name of setEnv.splice(0)) delete process.env[name];
   delete process.env.PI_CODING_AGENT_DIR;
+  delete process.env.USHER_HOME;
   fs.rmSync(piDir, { recursive: true, force: true });
+  fs.rmSync(usherDir, { recursive: true, force: true });
 });
 
 /** Answers every prompt of a sign-in with `answer`, and counts them. */
@@ -113,6 +122,27 @@ test("a sign-in to a refused provider through the interface's runtime is refused
   await runtime.settleCredentialWrites();
   assert.deepEqual(flowsStarted, ["openai"]);
   assert.deepEqual(stored(), ["anthropic", "openai"]);
+});
+
+test("Sign in with ChatGPT from inside the interface presents what usher login presents: Usher's name and Usher's device id", async () => {
+  // Usher's device id file, as `usher login openai-chatgpt` left it.
+  const usherId = "0f8e5d2c-4b7a-4c1e-9d3f-2a6b8c0e1f47";
+  fs.writeFileSync(path.join(usherDir, "device-id"), `${usherId}\n`);
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  // As Pi's /login calls it: a device id from Pi's own settings, and no agent name.
+  await runtime.login("openai", "oauth", interaction(), { getDeviceId: () => "11111111-2222-4333-8444-555555555555" });
+  assert.deepEqual(flowsStarted, ["openai"]);
+  const [options] = flowOptions;
+  assert.equal(options?.agentName, "Usher");
+  assert.equal(options?.getDeviceId?.(), usherId);
+
+  // With no device id file yet, the one created is Usher's, kept for `usher login` too.
+  fs.rmSync(path.join(usherDir, "device-id"));
+  await runtime.login("openai", "oauth", interaction());
+  const created = flowOptions[1]?.getDeviceId?.();
+  assert.match(created ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  assert.equal(fs.readFileSync(path.join(usherDir, "device-id"), "utf8").trim(), created);
+  assert.equal(flowOptions[1]?.agentName, "Usher");
 });
 
 test("the interface's model list holds only the models of usable providers", async () => {

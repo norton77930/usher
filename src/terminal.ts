@@ -16,7 +16,8 @@
 // - Sessions live in the working directory's folder of the coding store, the first one (a new one,
 //   or with --continue the latest) and those Pi starts from inside (/new, /fork), so Pi's /resume
 //   lists only that folder: this directory's coding sessions.
-// - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside).
+// - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside), as
+//   Usher (sign-ins.ts USHER_SIGN_IN_IDENTITY).
 import fs from "node:fs";
 import path from "node:path";
 import type {
