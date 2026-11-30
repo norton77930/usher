@@ -524,6 +524,38 @@ test("in ask and auto-edit, reading the sign-in file in Usher's home inside the 
   }
 });
 
+test("a grep or find whose search root contains Usher's home asks in ask and auto-edit, and runs in full auto; ls and read reveal nothing beneath it and run", async () => {
+  const { root, home } = homeInsideWorkingDirectory();
+  fs.mkdirSync(path.join(root, "src"));
+  // Pi's grep and find search hidden files too, so a search of the working directory would read the sign-in file.
+  const searches: [string, Record<string, unknown>][] = [
+    ["grep", { pattern: "key" }],
+    ["grep", { pattern: "key", path: "" }],
+    ["grep", { pattern: "key", path: "." }],
+    ["grep", { pattern: "key", path: root }],
+    ["find", { pattern: "*.json" }],
+    ["find", { pattern: "*.json", path: root }],
+  ];
+  for (const modeId of ["ask", "auto-edit"]) {
+    for (const [toolName, input] of searches) {
+      assert.equal(await decisionGuarding(toolName, input, root, [home], modeId), "ask", `${modeId} ${toolName} ${JSON.stringify(input)}`);
+    }
+  }
+  for (const [toolName, input] of searches) {
+    assert.equal(await decisionGuarding(toolName, input, root, [home], "full-auto"), "run", `full-auto ${toolName} ${JSON.stringify(input)}`);
+  }
+  // A search root beside Usher's home, or with no Usher folder in it, runs as before.
+  assert.equal(await decisionGuarding("grep", { pattern: "key", path: "src" }, root, [home]), "run");
+  assert.equal(await decisionGuarding("grep", { pattern: "key" }, path.join(root, "src"), [home]), "run");
+  // ls shows one level (the home's name only) and read of a folder reads nothing.
+  assert.equal(await decisionGuarding("ls", {}, root, [home]), "run");
+  assert.equal(await decisionGuarding("read", { path: "." }, root, [home]), "run");
+  // Compared without letter case on Windows, and a home that does not exist yet is judged where it would be.
+  if (process.platform === "win32") assert.equal(await decisionGuarding("grep", { pattern: "key" }, root, [home.toUpperCase()]), "ask");
+  assert.equal(await decisionGuarding("find", { pattern: "*" }, root, [path.join(root, "later", "usher")]), "ask");
+  assert.equal(await decisionGuarding("find", { pattern: "*", path: "src" }, root, [path.join(root, "later", "usher")]), "run");
+});
+
 /** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
 function shortPath(p: string): string {
   const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
