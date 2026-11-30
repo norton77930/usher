@@ -14,6 +14,7 @@ import { usherStatus } from "./status.ts";
 export const USAGE = `Usage:
   usher                          serve the Agent Client Protocol on stdio
   usher code                     open the terminal interface with the coding profile in this directory
+  usher code --continue          the same, in the latest coding session of this directory
   usher status --json           print which providers Usher can use, as one JSON object
   usher login <provider>      store an API key for <provider>, read from a hidden prompt or stdin
   usher login ${CHATGPT_SIGN_IN.name}     sign in with ChatGPT (OpenAI)
@@ -37,22 +38,33 @@ function say(text: string): void {
   process.stderr.write(`${text}\n`);
 }
 
+const CONTINUE = "--continue";
+
 /**
- * `usher code`: the terminal interface in the current directory. It takes no arguments (none is
- * echoed: it may be a key typed in the wrong place), and needs a terminal on both stdin and stdout;
- * either is checked before the interface's code is loaded.
+ * `usher code [--continue]`: the terminal interface in the current directory, in a new session or,
+ * with --continue, in the latest coding session of that directory. It takes no other argument
+ * (none is echoed: it may be a key typed in the wrong place), and needs a terminal on both stdin
+ * and stdout; either is checked before the interface's code is loaded.
  */
 async function code(rest: readonly string[]): Promise<number> {
-  if (rest.length > 0) {
-    say("usher: usher code takes no arguments.");
+  const continueLatest = rest.length === 1 && rest[0] === CONTINUE;
+  if (rest.length > 0 && !continueLatest) {
+    say(`usher: usher code takes no argument other than ${CONTINUE}.`);
     return 2;
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     say("usher: usher code needs a terminal: run it in a terminal, not with its input or output piped or redirected.");
     return 1;
   }
-  const { runTerminal } = await import("./terminal.ts");
-  await runTerminal({ cwd: process.cwd() });
+  const { runTerminal, StoredSessionError } = await import("./terminal.ts");
+  try {
+    await runTerminal({ cwd: process.cwd(), continueLatest });
+  } catch (error) {
+    // The one failure with a message of its own; its text names no part of the file.
+    if (!(error instanceof StoredSessionError)) throw error;
+    say(`usher: ${error.message}`);
+    return 1;
+  }
   return 0;
 }
 

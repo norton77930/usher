@@ -61,6 +61,17 @@ const REFUSED_ENV: Readonly<Record<string, string>> = {
   ANTHROPIC_OAUTH_TOKEN: `a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN, ${CLAUDE_TOKEN_REASON}`,
 };
 
+/**
+ * What a refused sign-in of `type` to `providerId` is answered with, as `usher login` words it, or
+ * undefined when Usher uses that sign-in (signInRefusal).
+ */
+export function signInRefusalMessage(providerId: string, type: string): string | undefined {
+  const provider = providerRefusal(providerId);
+  if (provider) return `Usher does not sign in to ${providerId}: ${provider}.`;
+  const refusal = signInRefusal(providerId, type);
+  return refusal && `Usher does not use ${refusal}.`;
+}
+
 /** Whether `value` is (or holds) a Claude Pro/Max token. Only the mark is looked at. */
 export function isClaudeSubscriptionToken(value: string | undefined): boolean {
   return value !== undefined && value.includes(CLAUDE_SUBSCRIPTION_TOKEN_MARK);
@@ -328,6 +339,35 @@ function guardClaudeTokens(runtime: ModelRuntime, credentials: UsherCredentialSt
   }
 }
 
+/**
+ * For an interface that offers sign-ins from inside (the terminal interface's /login, which lists
+ * each provider's sign-in methods and starts the one chosen): an account (OAuth) sign-in Usher
+ * does not use is taken off its provider, so it is not offered and no flow can start; a provider
+ * Usher refuses outright keeps its API-key entry, whose sign-in ends at once in Usher's refusal;
+ * and the runtime's `login` refuses every sign-in Usher does not use before any flow starts (a
+ * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's.
+ */
+function offerOnlySignInsUsherUses(runtime: ModelRuntime): void {
+  for (const provider of runtime.getProviders()) {
+    const { oauth, ...kept } = provider.auth;
+    if (oauth && signInRefusal(provider.id, "oauth") !== undefined) runtime.registerNativeProvider({ ...provider, auth: kept });
+  }
+  for (const providerId of Object.keys(REFUSED_PROVIDERS)) {
+    const provider = runtime.getProvider(providerId);
+    const apiKey = provider?.auth.apiKey;
+    if (!provider || !apiKey) continue;
+    const login = async (): Promise<ApiKeyCredential> => {
+      throw new Error(signInRefusalMessage(providerId, "api_key"));
+    };
+    runtime.registerNativeProvider({ ...provider, auth: { ...provider.auth, apiKey: { ...apiKey, login } } });
+  }
+  const login = runtime.login.bind(runtime);
+  runtime.login = (providerId, type, interaction, options) => {
+    const refusal = signInRefusalMessage(providerId, type);
+    return refusal ? Promise.reject(new Error(refusal)) : login(providerId, type, interaction, options);
+  };
+}
+
 export interface UsherModels {
   runtime: ModelRuntime;
   credentials: UsherCredentialStore;
@@ -340,8 +380,12 @@ export interface UsherModels {
  * (availability is then checked on first use). `readOnly` (for `usher status`) reads the auth file
  * without writing, locking or running anything (see `piAuthStorage`): a command key then counts as
  * configured by its presence, since what it would print is not known; a sign-in is never refreshed.
+ * `signInsFromInside` (for the terminal interface, whose /login signs in through this runtime)
+ * offers and starts only the sign-ins Usher uses (see `offerOnlySignInsUsherUses`).
  */
-export async function openUsherModels(options: { refreshOnCreate?: boolean; readOnly?: boolean } = {}): Promise<UsherModels> {
+export async function openUsherModels(
+  options: { refreshOnCreate?: boolean; readOnly?: boolean; signInsFromInside?: boolean } = {},
+): Promise<UsherModels> {
   const [{ getAgentDir }, { ModelRuntime }, { registerLazyOAuthFlows }, { registerLazyBedrockProvider }] = await Promise.all([
     piConfigModule(),
     piModelRuntimeModule(),
@@ -362,6 +406,7 @@ export async function openUsherModels(options: { refreshOnCreate?: boolean; read
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   blockRefusedProviders(runtime);
   guardClaudeTokens(runtime, credentials);
+  if (options.signInsFromInside) offerOnlySignInsUsherUses(runtime);
   if (options.refreshOnCreate !== false) {
     await runtime.refresh({ allowNetwork: false });
     // Blocking a provider also starts a background refresh (Pi's registerNativeProvider). When

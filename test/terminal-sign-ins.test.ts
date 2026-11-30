@@ -1,0 +1,136 @@
+// Signing in from inside the terminal interface (Pi's /login), at the model runtime the interface
+// uses (terminal.ts: openUsherModels with signInsFromInside). Run in this process with a temporary
+// Pi directory; every account sign-in flow is replaced by a stub that records it was called, so no
+// browser opens, nothing leaves the machine and no real credential is used.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
+import type { AuthInteraction, OAuthCredential } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { openUsherModels, signInRefusal } from "../src/sign-ins.ts";
+import { tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
+
+process.env.PI_OFFLINE = "1";
+
+const IN_A_DAY = Date.now() + 24 * 3600_000;
+const FAKE_KEY = "sk-ant-api03-usher-test-not-a-key";
+
+/** The account sign-in flows that were started, by provider. */
+let flowsStarted: string[] = [];
+let piDir: string;
+const create = ModelRuntime.create.bind(ModelRuntime);
+const setEnv: string[] = [];
+
+beforeEach(() => {
+  flowsStarted = [];
+  piDir = tempDir("inside-pi");
+  process.env.PI_CODING_AGENT_DIR = piDir;
+  // Every provider's account sign-in is a recording stub, put in place before Usher's rules apply.
+  ModelRuntime.create = async (...args: Parameters<typeof create>) => {
+    const runtime = await create(...args);
+    for (const provider of runtime.getProviders()) {
+      const oauth = provider.auth.oauth;
+      if (!oauth) continue;
+      const login = async (): Promise<OAuthCredential> => {
+        flowsStarted.push(provider.id);
+        return { type: "oauth", access: `fake-${provider.id}-access`, refresh: `fake-${provider.id}-refresh`, expires: IN_A_DAY };
+      };
+      runtime.registerNativeProvider({ ...provider, auth: { ...provider.auth, oauth: { ...oauth, login } } });
+    }
+    return runtime;
+  };
+});
+
+afterEach(() => {
+  ModelRuntime.create = create;
+  for (const name of setEnv.splice(0)) delete process.env[name];
+  delete process.env.PI_CODING_AGENT_DIR;
+  fs.rmSync(piDir, { recursive: true, force: true });
+});
+
+/** Answers every prompt of a sign-in with `answer`, and counts them. */
+function interaction(answer = FAKE_KEY): AuthInteraction & { prompts: number } {
+  const result = {
+    prompts: 0,
+    prompt: async () => {
+      result.prompts++;
+      return answer;
+    },
+    notify: () => undefined,
+  };
+  return result;
+}
+
+/** The providers Pi's auth file holds an entry for. */
+function stored(): string[] {
+  const file = path.join(piDir, "auth.json");
+  return fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8") || "{}")).sort() : [];
+}
+
+test("the interface offers account sign-in only where Usher uses it, and API keys as before", async () => {
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  const providers = runtime.getProviders();
+  const offered = (type: "oauth" | "api_key") =>
+    providers.filter((p) => (type === "oauth" ? p.auth.oauth : p.auth.apiKey)).map((p) => p.id);
+
+  // The same rule `usher login` and the credential store apply decides it.
+  assert.deepEqual(offered("oauth"), providers.filter((p) => p.auth.oauth && signInRefusal(p.id, "oauth") === undefined).map((p) => p.id));
+  assert.deepEqual(offered("oauth"), ["openai"], "Sign in with ChatGPT only");
+  for (const id of ["anthropic", "openrouter", "radius", "xai", "kimi-coding", "meta", "openai"]) {
+    assert.equal(typeof runtime.getProvider(id)?.auth.apiKey?.login, "function", `${id}'s API key sign-in stays`);
+  }
+  assert.deepEqual(runtime.getProvider("openai-codex")?.auth, {}, "the Codex CLI sign-in was its only one");
+});
+
+test("a sign-in to a refused provider through the interface's runtime is refused before any flow starts, and nothing is stored", async () => {
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  const refused: Array<[string, "oauth" | "api_key", RegExp]> = [
+    ["anthropic", "oauth", /^Usher does not use a Claude Pro\/Max sign-in, which Anthropic does not allow in third-party tools\.$/],
+    ["openai-codex", "oauth", /^Usher does not use a Codex CLI sign-in/],
+    ["xai", "oauth", /^Usher does not use an xAI subscription sign-in/],
+    ["radius", "oauth", /^Usher does not use a radius subscription sign-in/],
+    ["github-copilot", "api_key", /^Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity/],
+    ["github-copilot", "oauth", /^Usher does not sign in to github-copilot:/],
+  ];
+  for (const [providerId, type, message] of refused) {
+    const asked = interaction();
+    await assert.rejects(runtime.login(providerId, type, asked), { message }, `${providerId} ${type}`);
+    assert.equal(asked.prompts, 0, `${providerId} ${type}: nothing was asked`);
+  }
+  // GitHub Copilot's API key entry ends in the same refusal when Pi calls its sign-in directly.
+  await assert.rejects(
+    async () => runtime.getProvider("github-copilot")!.auth.apiKey!.login!(interaction() as AuthInteraction & { signal: AbortSignal }),
+    { message: /^Usher does not sign in to github-copilot:/ },
+  );
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(flowsStarted, [], "no account sign-in flow ran");
+  assert.deepEqual(stored(), [], "the sign-in file holds no entry");
+
+  // Sign-ins Usher uses still go through: an API key, and Sign in with ChatGPT (its stub).
+  await runtime.login("anthropic", "api_key", interaction());
+  await runtime.login("openai", "oauth", interaction());
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(flowsStarted, ["openai"]);
+  assert.deepEqual(stored(), ["anthropic", "openai"]);
+});
+
+test("the interface's model list holds only the models of usable providers", async () => {
+  fs.writeFileSync(
+    path.join(piDir, "auth.json"),
+    JSON.stringify({
+      anthropic: { type: "api_key", key: FAKE_KEY },
+      "openai-codex": { type: "oauth", access: "fake-codex-access", refresh: "fake-codex-refresh", expires: IN_A_DAY },
+      xai: { type: "oauth", access: "fake-xai-access", refresh: "fake-xai-refresh", expires: IN_A_DAY },
+    }),
+  );
+  // A GitHub token where Pi's GitHub Copilot provider looks for one.
+  for (const name of ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]) {
+    process.env[name] = "fake-github-token-for-usher-test";
+    setEnv.push(name);
+  }
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  const available = runtime.getAvailableSnapshot();
+  assert.ok(available.length > 0);
+  assert.deepEqual([...new Set(available.map((model) => model.provider))], ["anthropic"]);
+});
