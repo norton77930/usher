@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { codingProfile } from "../src/profile.ts";
+import { findProgramsOnPathOnly } from "../src/terminal.ts";
 import { FAKE_MCP_TOOLS, fakeMcpServer, fauxAssistantMessage, fauxToolCall, startHarness, toolsOffered, type Harness, type PermissionAnswer } from "./harness.ts";
 
 // Pi's grep and find download ripgrep and fd when they are missing: keep the suite offline.
@@ -266,3 +267,52 @@ for (const [shell, command] of Object.entries(SHELL_PROBES)) {
     }
   });
 }
+
+test(
+  "shell commands get NoDefaultCurrentDirectoryInExePath only when the user had set it before Usher set it",
+  { skip: process.platform !== "win32" && "Usher sets the variable on Windows only" },
+  async (t) => {
+    const NAME = "NoDefaultCurrentDirectoryInExePath";
+    const probes = {
+      powershell: `Write-Output "seen=[$env:${NAME}]"`,
+      bash: `echo "seen=[$${NAME}]"`,
+    };
+    const saved = process.env[NAME];
+    try {
+      h = await startHarness({ profile: codingProfile });
+      const { sessionId } = await h.newSession();
+      await h.agent.request("session/set_mode", { sessionId, modeId: "full-auto" });
+      let calls = 0;
+      const seen = async (shell: keyof typeof probes) => {
+        // Each call its own id: the session keeps the earlier results.
+        const id = `call_v${++calls}`;
+        let text = "";
+        h.faux.setResponses([
+          fauxAssistantMessage([fauxToolCall(shell, { command: probes[shell] }, { id })], { stopReason: "toolUse" }),
+          (context) => {
+            text = toolResultText(context.messages, id);
+            return fauxAssistantMessage("Done.");
+          },
+        ]);
+        assert.equal((await h.prompt(sessionId, "Show the variable")).stopReason, "end_turn");
+        return text;
+      };
+      const shells = (await seen("bash")).includes("seen=") ? (["powershell", "bash"] as const) : (["powershell"] as const);
+      if (shells.length === 1) t.diagnostic("no bash on this system: powershell only");
+
+      // Set by the user before the terminal interface started: Usher leaves it, and commands get it.
+      process.env[NAME] = "set-by-the-user";
+      findProgramsOnPathOnly();
+      for (const shell of shells) assert.match(await seen(shell), /seen=\[set-by-the-user\]/, shell);
+
+      // Set by Usher for the programs it starts: commands do not get it.
+      delete process.env[NAME];
+      findProgramsOnPathOnly();
+      assert.equal(process.env[NAME], "1");
+      for (const shell of shells) assert.match(await seen(shell), /seen=\[\]/, shell);
+    } finally {
+      if (saved === undefined) delete process.env[NAME];
+      else process.env[NAME] = saved;
+    }
+  },
+);

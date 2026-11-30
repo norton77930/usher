@@ -37,7 +37,7 @@ import { defaultModel } from "./model-options.ts";
 import { usherHome } from "./paths.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
-import { userShellExtension } from "./shell-env.ts";
+import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
 import { openUsherModels } from "./sign-ins.ts";
 import { MODE_SHORTCUT, terminalControls, type HeaderFactory } from "./terminal-controls.ts";
 import { missingSearchTools, searchToolsNotice } from "./terminal-search-tools.ts";
@@ -131,10 +131,13 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
  * of that name from the folder it is started in, such as one the working directory holds. Node
  * (libuv) skips that folder while this process's own environment has
  * NoDefaultCurrentDirectoryInExePath, read at each start, and the programs started inherit the
- * variable. A PATH entry that is itself relative (such as `.`) is still searched.
+ * variable. A PATH entry that is itself relative (such as `.`) is still searched. Shell commands
+ * (the shell tools, `!`) do not get it when Usher set it, so a `cmd /c gradlew` or a batch file's
+ * `call setenv.bat` finds its own file as in the user's terminal: the shell itself is started by
+ * its full path. One the user had set already stays as it is, for the commands too.
  */
 export function findProgramsOnPathOnly(): void {
-  if (process.platform === "win32") process.env.NoDefaultCurrentDirectoryInExePath = "1";
+  if (process.platform === "win32") setForUsherOnly("NoDefaultCurrentDirectoryInExePath", "1");
 }
 
 /**

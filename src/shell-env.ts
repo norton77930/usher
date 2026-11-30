@@ -23,7 +23,8 @@ const BEDROCK_CREDENTIALS = ["AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID", "A
 /**
  * The names of the variables set in Usher's environment that the shell tools do not get: each
  * provider's API-key variables as Pi finds them set (pi-ai's findEnvKeys, for every provider of
- * the model runtime), Bedrock's credentials, and NOT_INHERITED.
+ * the model runtime), Bedrock's credentials, NOT_INHERITED, and those Usher set for itself only
+ * (setForUsherOnly).
  */
 type HiddenNames = () => Iterable<string>;
 
@@ -33,11 +34,25 @@ export function withoutHidden(env: NodeJS.ProcessEnv, hidden: Iterable<string>):
   return Object.fromEntries(Object.entries(env).filter(([name]) => !names.has(name.toUpperCase())));
 }
 
+/** The variables Usher set in its own environment for the programs it starts itself (setForUsherOnly). */
+const usherOnly = new Set<string>();
+
+/**
+ * Set `name` to `value` in Usher's environment, for the programs Usher (and Pi in it) starts, and
+ * keep it from the shell commands, which then run as in the user's terminal. A variable the user
+ * had set before is left as it is, and the commands still get it.
+ */
+export function setForUsherOnly(name: string, value: string): void {
+  if (process.env[name] !== undefined) return;
+  process.env[name] = value;
+  usherOnly.add(name);
+}
+
 /** The hidden variables of `modelRuntime`'s shell commands (HiddenNames), read when called. */
 async function hiddenNames(modelRuntime: ModelRuntime): Promise<HiddenNames> {
   const { findEnvKeys } = await import("@earendil-works/pi-ai/compat");
   // Read when each command starts, so a variable set later is hidden too.
-  return () => [...modelRuntime.getProviders().flatMap((provider) => findEnvKeys(provider.id) ?? []), ...BEDROCK_CREDENTIALS, ...NOT_INHERITED];
+  return () => [...modelRuntime.getProviders().flatMap((provider) => findEnvKeys(provider.id) ?? []), ...BEDROCK_CREDENTIALS, ...NOT_INHERITED, ...usherOnly];
 }
 
 /**
