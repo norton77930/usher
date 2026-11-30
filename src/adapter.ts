@@ -154,17 +154,23 @@ function loadPi() {
   return import("@earendil-works/pi-coding-agent");
 }
 
+/** What building a Pi session takes from the adapter's options. */
+export type PiSessionOptions = Pick<AdapterOptions, "profile" | "agentDir" | "compaction" | "retry">;
+
 /**
  * Build a Pi session for `profile` that loads nothing implicitly from disk: no extensions,
  * skills, prompt templates, themes, settings or system prompt files, and of the context files
- * only the project's instruction files when the profile asks for them.
+ * only the project's instruction files when the profile asks for them. The session's extensions
+ * are started here (bound) unless `bind` is false: the terminal interface binds them itself, and
+ * a second bind would start every extension (and MCP server) twice.
  */
-async function createPiSession(
-  options: AdapterOptions,
+export async function createPiSession(
+  options: PiSessionOptions,
   modelRuntime: ModelRuntime,
   cwd: string,
   extensionFactories: ExtensionFactory[],
   store: { sessionManager: SessionManager; model: Model<Api> | undefined },
+  { bind = true }: { bind?: boolean } = {},
 ): Promise<AgentSession> {
   const { profile } = options;
   const { createAgentSession, DefaultResourceLoader, SettingsManager } = await loadPi();
@@ -220,7 +226,7 @@ async function createPiSession(
     customTools: shellToolsKept,
   });
   // Starts the extensions (session_start), which connects the MCP servers.
-  await session.bindExtensions({});
+  if (bind) await session.bindExtensions({});
   return session;
 }
 
@@ -252,7 +258,7 @@ function sessionNotFound(sessionId: string): acp.RequestError {
  * A new persistent session. Pi writes a session file only once it holds a message, so the
  * header is written here: a session that was opened but never prompted can still be loaded.
  */
-async function newSessionStore(options: AdapterOptions, cwd: string): Promise<SessionManager> {
+export async function newSessionStore(options: Pick<AdapterOptions, "profile" | "agentDir">, cwd: string): Promise<SessionManager> {
   const { SessionManager } = await loadPi();
   const dir = newSessionDir(options.agentDir, options.profile.sessionStore, cwd);
   fs.mkdirSync(dir, { recursive: true });

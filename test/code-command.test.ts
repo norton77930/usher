@@ -1,0 +1,99 @@
+// `usher code` at the bin entry (dist/bin.js, built by `npm run build`), run as a real subprocess.
+// A subprocess here never has a terminal: its stdin and stdout are pipes. The terminal interface
+// itself is covered by terminal.test.ts.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { BIN, startUsher } from "./bin-client.ts";
+import { HALLPASS_INITIALIZE, tempDir } from "./harness.ts";
+
+/** A preload that lists every module the bin loads (bin-loaded-modules.ts). */
+const LOADED_MODULES = new URL("./bin-loaded-modules.ts", import.meta.url).href;
+
+/** The terminal interface's module in the built output. */
+const TERMINAL_MODULE = /\/dist\/terminal[^/]*\.js$/;
+
+interface Run {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** The URLs of the modules the process loaded after the preload. */
+  loaded: string[];
+}
+
+/** Run `usher <args>` with piped stdio and the module-listing preload, in fresh temp directories. */
+async function usher(t: { after: (fn: () => void) => void }, args: string[], stdin = ""): Promise<Run> {
+  assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
+  const home = tempDir("code-home");
+  const cwd = tempDir("code-cwd");
+  const list = path.join(home, "loaded-modules.txt");
+  t.after(() => {
+    for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const child = spawn(process.execPath, ["--import", LOADED_MODULES, BIN, ...args], {
+    cwd,
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      PI_CODING_AGENT_DIR: path.join(home, "pi-agent"),
+      USHER_HOME: path.join(home, "usher"),
+      USHER_TEST_LOADED_MODULES: list,
+    },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+  const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  child.stdin.on("error", () => undefined);
+  child.stdin.end(stdin);
+  const timer = setTimeout(() => child.kill(), 90_000);
+  t.after(() => child.kill());
+  const code = await exited;
+  clearTimeout(timer);
+  const loaded = fs.existsSync(list) ? fs.readFileSync(list, "utf8").split("\n").filter(Boolean) : [];
+  return { code, stdout, stderr, loaded };
+}
+
+test("usher code without a terminal prints one line to stderr, exits non-zero and loads no terminal code", async (t) => {
+  const run = await usher(t, ["code"]);
+  assert.notEqual(run.code, 0, `exit code; stderr:\n${run.stderr}`);
+  assert.equal(run.stdout, "");
+  assert.equal(run.stderr, "usher: usher code needs a terminal: run it in a terminal, not with its input or output piped or redirected.\n");
+  assert.ok(run.loaded.some((url) => url.endsWith("/dist/cli.js")), "the preload sees Usher's modules");
+  assert.deepEqual(run.loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
+});
+
+test("usher code with an argument it does not take prints one line naming none of it and exits non-zero", async (t) => {
+  for (const args of [["code", "--continue"], ["code", "sk-typed-in-the-wrong-place"]]) {
+    const run = await usher(t, args);
+    assert.notEqual(run.code, 0, `exit code for ${args.join(" ")}; stderr:\n${run.stderr}`);
+    assert.equal(run.stdout, "");
+    assert.equal(run.stderr, "usher: usher code takes no arguments.\n", args.join(" "));
+  }
+});
+
+test("usher with no arguments serves ACP without loading the terminal interface's code", async (t) => {
+  const home = tempDir("noargs-home");
+  const cwd = tempDir("noargs-cwd");
+  const list = path.join(home, "loaded-modules.txt");
+  t.after(() => {
+    for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const bin = startUsher(t, home, { USHER_TEST_LOADED_MODULES: list }, LOADED_MODULES);
+  await bin.call("initialize", HALLPASS_INITIALIZE);
+  const created = await bin.call("session/new", { cwd, mcpServers: [] });
+  const sessionId: string = created.result.sessionId;
+  const turn = await bin.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "hello" }] });
+  assert.equal(turn.result?.stopReason, "end_turn", JSON.stringify(turn.error));
+  assert.equal(await bin.close(), 0, `exit; stderr:\n${bin.stderr()}`);
+  const loaded = fs.readFileSync(list, "utf8").split("\n").filter(Boolean);
+  // Proof the list sees the no-argument path's own modules.
+  assert.ok(loaded.some((url) => url.endsWith("/dist/adapter.js")), "the preload sees Usher's modules");
+  assert.deepEqual(loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
+  assert.deepEqual(loaded.filter((url) => url.endsWith("/dist/cli.js")), [], "the command module is not loaded either");
+});
