@@ -76,6 +76,8 @@ async function isInside(
 ): Promise<boolean> {
   const root = await fsp.realpath(path.resolve(normalizeAsPi(workingDirectory, false)));
   let resolved = resolveAsPi(target, workingDirectory);
+  // Before the file system is touched: read looks its target up first (readPathAsPi).
+  checkPath(resolved);
   if (isRead) resolved = await readPathAsPi(resolved);
   const real = await realPath(resolved);
   if (!within(root, real)) return false;
@@ -147,16 +149,26 @@ export function resolveAsPi(input: string, cwd: string): string {
 
 /**
  * Pi's resolveReadPathAsync: when `resolved` does not exist, read uses the first variant of it
- * that does (macOS screenshot names, NFD, curly apostrophes).
+ * that does (macOS screenshot names, NFD, curly apostrophes). `resolved` has passed checkPath; a
+ * variant that would not is not looked up.
  */
 async function readPathAsPi(resolved: string): Promise<string> {
   if (await exists(resolved)) return resolved;
   const nfd = resolved.normalize("NFD");
   const curly = (p: string) => p.replace(/'/g, "\u2019");
   for (const variant of [resolved.replace(/ (AM|PM)\./gi, "\u202F$1."), nfd, curly(resolved), curly(nfd)]) {
-    if (variant !== resolved && (await exists(variant))) return variant;
+    if (variant !== resolved && passesCheck(variant) && (await exists(variant))) return variant;
   }
   return resolved;
+}
+
+function passesCheck(target: string): boolean {
+  try {
+    checkPath(target);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function exists(p: string): Promise<boolean> {
@@ -174,7 +186,7 @@ async function exists(p: string): Promise<boolean> {
  * ancestor. Throws when that cannot be told safely.
  */
 async function realPath(target: string): Promise<string> {
-  if (IS_WINDOWS) checkWindowsPath(target);
+  checkPath(target);
   const missing: string[] = [];
   let current = target;
   for (;;) {
@@ -194,6 +206,11 @@ async function realPath(target: string): Promise<string> {
   }
   // The promise API's realpath is the native one: on Windows it also expands 8.3 short names.
   return path.join(await fsp.realpath(current), ...missing);
+}
+
+/** Throws for an absolute path that cannot be judged safely, before anything looks it up (checkWindowsPath). */
+function checkPath(target: string): void {
+  if (IS_WINDOWS) checkWindowsPath(target);
 }
 
 /**

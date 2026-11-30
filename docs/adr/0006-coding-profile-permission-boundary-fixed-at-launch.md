@@ -12,7 +12,7 @@ A session has one of three modes and always starts in ask. There is no flag to s
 | auto-edit | run | run | ask | ask | ask |
 | full auto | run | run | run | run | run |
 
-Outside the working directory, every read, search, listing, edit and write asks in ask and auto-edit. A path is resolved the way Pi's file tools resolve it, then through links and junctions, before it is compared with the working directory's real path. A path that does not exist yet is judged by its nearest existing ancestor. A path that cannot be resolved asks, and so does a network or device path on Windows, which is not looked up at all.
+Outside the working directory, every read, search, listing, edit and write asks in ask and auto-edit. A path is resolved the way Pi's file tools resolve it, then through links and junctions, before it is compared with the working directory's real path. A path that does not exist yet is judged by its nearest existing ancestor. A path that cannot be resolved asks, and so does a network or device path on Windows, which is not looked up at all, for any file tool (read included, which otherwise tries variants of a name it cannot find).
 
 Usher's own folders count as outside even where the working directory contains them: Usher's home, its Pi agent directory, and Pi's agent directory where the sign-in file lives. A grep or find whose search root contains one of them asks too.
 

@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { after, afterEach, test } from "node:test";
 import { createPermissionGate, type AskUser } from "../src/permission-gate.ts";
@@ -276,10 +277,33 @@ test("on Windows, the 8.3 short and the long form of a path are the same place",
   assert.equal(await decision("read", { path: path.join(short, "notes.txt") }, long), "run");
 });
 
-test("on Windows, a network or device path asks without being looked up", windows, async () => {
+test("on Windows, a network or device path asks without being looked up", windows, async (t) => {
   const { project } = layout();
-  for (const remote of ["\\\\usher-test.invalid\\share\\x.txt", "//usher-test.invalid/share/x.txt", "\\\\?\\UNC\\usher-test.invalid\\share\\x", "\\\\.\\pipe\\x", "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x"]) {
-    assert.equal(await decision("read", { path: remote }, project), "ask", remote);
+  // Every path the check looks up, the working directory's own included.
+  const lookedUp: string[] = [];
+  for (const method of ["access", "lstat", "realpath"] as const) {
+    const original = fsp[method] as (...args: unknown[]) => Promise<unknown>;
+    t.mock.method(fsp, method, (target: unknown, ...rest: unknown[]) => {
+      lookedUp.push(String(target));
+      return original(target, ...rest);
+    });
+  }
+  const projectForms = [project, fs.realpathSync.native(project)].map((p) => p.toLowerCase());
+  const inProject = (p: string) => projectForms.some((form) => path.resolve(p).toLowerCase().startsWith(form));
+  const remotes = [
+    "\\\\usher-test.invalid\\share\\x.txt",
+    "//usher-test.invalid/share/x.txt",
+    "file://usher-test.invalid/share/x.txt",
+    "\\\\?\\UNC\\usher-test.invalid\\share\\x",
+    "\\\\.\\pipe\\x",
+    "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\x",
+  ];
+  for (const toolName of ["read", "ls", "grep", "find", "edit", "write"]) {
+    for (const remote of remotes) {
+      lookedUp.length = 0;
+      assert.equal(await decision(toolName, { path: remote, pattern: "x" }, project), "ask", `${toolName} ${remote}`);
+      assert.deepEqual(lookedUp.filter((p) => !inProject(p)), [], `${toolName} ${remote}: looked up`);
+    }
   }
 });
 
