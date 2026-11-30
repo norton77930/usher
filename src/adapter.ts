@@ -379,9 +379,14 @@ interface UpdateSink {
   decide?: (call: GatedToolCall) => Promise<ToolDecision>;
 }
 
-/** The ACP option of each permission choice. Hallpass picks by kind; the ids are Usher's own. */
+/**
+ * The ACP option of each permission choice. Hallpass picks by kind; the ids are Usher's own.
+ * `allow-for-session` is offered only for the calls the gate says (a shell command of the coding
+ * profile); ACP's `allow_always` is the nearest kind, and its name says how far it reaches.
+ */
 const PERMISSION_OPTIONS: Record<PermissionChoice, acp.PermissionOption> = {
   "allow-once": { optionId: "allow", name: "Allow", kind: "allow_once" },
+  "allow-for-session": { optionId: "allow-session", name: "Allow this exact command for the rest of this session", kind: "allow_always" },
   reject: { optionId: "reject", name: "Reject", kind: "reject_once" },
 };
 
