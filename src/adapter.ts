@@ -41,6 +41,7 @@ import {
 } from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
 import { shellTools } from "./shell-env.ts";
+import { newSessionDir, storedSessionFile } from "./session-store.ts";
 import {
   envValueRedactor,
   MCP_CALL_TIMEOUT_SECONDS,
@@ -226,9 +227,12 @@ async function closePiSession(pi: AgentSession): Promise<void> {
   }
 }
 
-// Session storage: one Pi session file per session, `<agentDir>/sessions/<session id>.jsonl`,
-// whatever the session's cwd. Pi appends every entry (each user message, assistant message
-// and tool result) to the file synchronously as it is produced.
+// Session storage: one Pi session file per session, in the profile's own store (session-store.ts):
+// for the browser profile `<agentDir>/sessions/<session id>.jsonl` whatever the session's cwd, for
+// the coding profile `<agentDir>/coding-sessions/<working directory key>/<session id>.jsonl`. A
+// profile looks only in its own store, so an id of another store is an unknown session. Pi
+// appends every entry (each user message, assistant message and tool result) to the file
+// synchronously as it is produced.
 
 /** The ids Usher hands out (Pi's UUIDv7, lowercase). Any other id names no session file. */
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -237,17 +241,13 @@ function sessionNotFound(sessionId: string): acp.RequestError {
   return new acp.RequestError(-32002, `Session not found: ${sessionId}`);
 }
 
-function sessionsDir(options: AdapterOptions): string {
-  return path.join(options.agentDir, "sessions");
-}
-
 /**
  * A new persistent session. Pi writes a session file only once it holds a message, so the
  * header is written here: a session that was opened but never prompted can still be loaded.
  */
 async function newSessionStore(options: AdapterOptions, cwd: string): Promise<SessionManager> {
   const { SessionManager } = await loadPi();
-  const dir = sessionsDir(options);
+  const dir = newSessionDir(options.agentDir, options.profile.sessionStore, cwd);
   fs.mkdirSync(dir, { recursive: true });
   const header = SessionManager.inMemory(cwd).getHeader();
   if (!header) throw internalError("Pi created a session without a header.");
@@ -264,8 +264,9 @@ async function newSessionStore(options: AdapterOptions, cwd: string): Promise<Se
 async function openSessionStore(options: AdapterOptions, sessionId: string, cwd: string): Promise<SessionManager> {
   if (!SESSION_ID.test(sessionId)) throw sessionNotFound(sessionId);
   const { SessionManager } = await loadPi();
-  const dir = sessionsDir(options);
-  const file = path.join(dir, `${sessionId}.jsonl`);
+  const file = storedSessionFile(options.agentDir, options.profile.sessionStore, sessionId);
+  if (!file) throw sessionNotFound(sessionId);
+  const dir = path.dirname(file);
   let text: string;
   try {
     text = fs.readFileSync(file, "utf8");

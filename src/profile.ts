@@ -20,6 +20,17 @@ export type ToolKind = "read" | "edit" | "shell" | "mcp";
  */
 export type SystemPrompt = { kind: "own"; text: string } | { kind: "pi-default"; addendum: string };
 
+/**
+ * Where a profile keeps its sessions: the folder `dir` under Usher's Pi agent directory, with one
+ * file per session, either directly in it (`<dir>/<session id>.jsonl`) or in a folder per working
+ * directory (`<dir>/<working directory key>/<session id>.jsonl`, session-store.ts). A profile opens
+ * only the sessions of its own store; built-in profiles never share a `dir`.
+ */
+export interface SessionStoreLayout {
+  dir: string;
+  groupByWorkingDirectory: boolean;
+}
+
 export interface Profile {
   /** Stable identifier, for example `browser`. */
   id: string;
@@ -39,6 +50,8 @@ export interface Profile {
    * permission before it runs, and so does every call in a mode id not listed here.
    */
   runWithoutAsking: Readonly<Record<string, "all" | readonly ToolKind[]>>;
+  /** Where the profile's sessions are stored and looked up. */
+  sessionStore: SessionStoreLayout;
   // Reserved for later allowlists and signing (spec user story 48). Built-in profiles
   // leave them unset; P0 has no loader for third-party profiles.
   /** Where the profile came from (for example a URL or package name). */
@@ -73,6 +86,8 @@ export const browserProfile: Profile = {
     ],
   },
   runWithoutAsking: { auto: "all" },
+  // Where 0.3.0 kept them.
+  sessionStore: { dir: "sessions", groupByWorkingDirectory: false },
 };
 
 /** Appended to Pi's generated coding prompt in the coding profile. */
@@ -103,4 +118,5 @@ export const codingProfile: Profile = {
     "auto-edit": ["read", "edit"],
     "full-auto": "all",
   },
+  sessionStore: { dir: "coding-sessions", groupByWorkingDirectory: true },
 };
