@@ -6,5 +6,6 @@ A web page can inject instructions into an agent that reads it. Instead of relyi
 
 - A file the client names in a prompt cannot be read by Usher in this profile.
 - Any tool Usher adds of its own to this profile widens what a page can reach, so it needs its own decision.
+- Shell and file tools live in a separate profile, the coding profile, which only `usher code` opens and nothing can switch a browser session to; see ADR 0006.
 
 Source: issue #1, "Browser profile", user stories 31 to 34 and "Further Notes" (prompt injection).
