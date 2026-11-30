@@ -294,8 +294,11 @@ async function openSessionStore(options: AdapterOptions, sessionId: string, cwd:
   return SessionManager.open(file, dir, cwd);
 }
 
-/** Why `text` is not a complete Pi session file for `sessionId`, or undefined when it is. */
-function sessionFileProblem(text: string, sessionId: string): string | undefined {
+/**
+ * Why `text` is not a complete Pi session file for `sessionId`, or undefined when it is. Names
+ * no part of the text. Also checks the session the terminal interface continues (terminal.ts).
+ */
+export function sessionFileProblem(text: string, sessionId: string): string | undefined {
   if (text.length === 0) return "it is empty";
   if (!text.endsWith("\n")) return "its last entry is cut off";
   const lines = text.slice(0, -1).split("\n");
