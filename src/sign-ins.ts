@@ -32,7 +32,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { usherHome } from "./paths.ts";
-import { piAuthStorageModule, piConfigModule, piModelRuntimeModule, piShellModule } from "./pi-internals.ts";
+import { piAuthStorageModule, piConfigModule, piConfigValueModule, piModelRuntimeModule } from "./pi-internals.ts";
 
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
 export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } as const;
@@ -278,58 +278,45 @@ export function isAuthFileError(error: unknown): boolean {
 
 /**
  * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
- * with its command keys checked (withCommandKeysChecked, which notes a refusal with `note`), or
- * with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory,
- * cannot write, and leaves a key that is a command (`!…`) unresolved instead of running it.
+ * whose reads Usher answers itself (withoutCommandKeys, which notes a refusal with `note`), or with
+ * `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory, cannot
+ * write, and leaves a key that is a command (`!…`) unresolved instead of running it.
  */
 async function piAuthStorage(authPath: string, readOnly: boolean, note: (refused: RefusedSignIn) => void): Promise<CredentialStore> {
   const module = await piAuthStorageModule(readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
   if (readOnly) return withoutFileText(new module.ReadOnlyAuthStorage(authPath));
-  return withoutFileText(withCommandKeysChecked(module.AuthStorage.create(authPath), (providerId) => module.readStoredCredential(providerId, authPath), note));
+  return withoutFileText(withoutCommandKeys(module.AuthStorage.create(authPath), authFileReader(authPath), await piConfigValueModule(), note));
 }
 
-/**
- * Command keys Pi has run in this process. Pi keeps a command's output, or its failure, for the
- * life of the process (resolve-config-value.js commandResultCache, which nothing Usher runs clears)
- * and never runs it again, so reading one of these runs nothing.
- */
-const commandKeysRun = new Set<string>();
-
-/** The check in progress (commandShellRefusal), which every read arriving meanwhile shares. */
-let shellCheck: Promise<string | undefined> | undefined;
+/** Why Usher leaves an API key stored as a command (`!…`) unresolved. */
+const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not run";
 
 /**
- * `store`, Pi's writable auth-file store, which runs an API key stored as a command (`!…`) to read
- * it, in Pi's shell (resolve-config-value.js: `getShellConfig()`, Usher's whole environment, Usher's
- * own folder). On Windows Pi takes bash from `where` when Git Bash is not in Program Files, and
- * `where` looks in Usher's folder first. So every read that would run such a key (one Pi has not
- * run yet, commandKeysRun) first applies the shell tools' check (shell-env.ts
- * refuseShellInWorkingDirectory) to the shell Pi finds then: a refused key is left unresolved, as
- * Pi leaves a command that fails, nothing runs, and `note` records why; the next read checks again.
- * The stored value is read from the file as it is (`stored`, Pi's readStoredCredential) to tell a
- * command key, so the check costs nothing for any other credential. Pi looks bash up again when it
- * runs the command, so a shell put in the folder between the check and the run is not caught.
+ * `store`, Pi's writable auth-file store, whose `read` is never called. Pi's read runs an API key
+ * stored as a command (`!…`) to get the key, in a shell it finds then (on Windows possibly one in
+ * the working directory), and when the file cannot be read it does so from its last snapshot of it.
+ * Usher does not run such a key at all, so `read` is answered here from the credentials as the file
+ * holds them (`stored`): a key Pi would take as a command (Pi's own test, isCommandConfigValue) is
+ * left unresolved, as Pi leaves a command that fails, and `note` records why; any other key is
+ * resolved by Pi's own resolveConfigValue, given only that very value. Whatever the file holds or
+ * held, nothing is run. `list`, `modify` and `delete` resolve no key and stay Pi's.
  */
-function withCommandKeysChecked(
+function withoutCommandKeys(
   store: CredentialStore,
-  stored: (providerId: string) => Credential | undefined,
+  stored: (options?: AuthOperationOptions) => Record<string, Credential | undefined>,
+  values: { isCommandConfigValue(config: string): boolean; resolveConfigValue(config: string, env?: Record<string, string>): string | undefined },
   note: (refused: RefusedSignIn) => void,
 ): CredentialStore {
   return {
     read: async (providerId, options) => {
-      const credential = stored(providerId);
-      // Pi's own test of a command key (resolve-config-value.js parseConfigValueReference).
-      const command = credential?.type === "api_key" && credential.key?.startsWith("!") ? credential.key : undefined;
-      if (process.platform !== "win32" || command === undefined || commandKeysRun.has(command)) return store.read(providerId, options);
-      shellCheck ??= commandShellRefusal().finally(() => (shellCheck = undefined));
-      const refusal = await shellCheck;
-      if (refusal) {
-        note({ providerId, reason: refusal });
-        return { ...(credential as ApiKeyCredential), key: undefined };
+      options?.signal?.throwIfAborted();
+      const credential = stored(options)[providerId];
+      if (credential?.type !== "api_key" || credential.key === undefined) return credential;
+      if (values.isCommandConfigValue(credential.key)) {
+        note({ providerId, reason: COMMAND_KEY_REASON });
+        return { ...credential, key: undefined };
       }
-      const read = await store.read(providerId, options);
-      commandKeysRun.add(command);
-      return read;
+      return { ...credential, key: values.resolveConfigValue(credential.key, credential.env) };
     },
     list: (options) => store.list(options),
     modify: (providerId, fn, options) => store.modify(providerId, fn, options),
@@ -338,24 +325,38 @@ function withCommandKeysChecked(
 }
 
 /**
- * Why Pi's shell for a command key, as Pi finds it now, is not run (refuseShellInWorkingDirectory
- * for Usher's own folder), or undefined. Pi finding no bash is left to Pi, which then runs the
- * command with its default shell.
+ * The credentials Pi's auth file at `authPath` holds, unresolved, as Pi's AuthStorage reads them:
+ * parsed again only when the file changed (its size, times or identity; Pi's getFileRevision), so a
+ * read costs a stat. No file holds none. A file that cannot be parsed leaves the last credentials
+ * read, as Pi keeps its last snapshot, and is not read again until it changes; a read that can be
+ * cancelled (one with a signal, as Pi's model runtime makes) then fails with an AuthFileError, as
+ * Pi's does.
  */
-async function commandShellRefusal(): Promise<string | undefined> {
-  const [{ getShellConfig }, { refuseShellInWorkingDirectory }] = await Promise.all([piShellModule(), import("./shell-env.ts")]);
-  let shell: string;
-  try {
-    shell = getShellConfig().shell;
-  } catch {
-    return undefined;
-  }
-  try {
-    await refuseShellInWorkingDirectory(shell, process.cwd());
-    return undefined;
-  } catch (error) {
-    return `an API key stored as a command, as ${error instanceof Error ? error.message : String(error)}`;
-  }
+function authFileReader(authPath: string): (options?: AuthOperationOptions) => Record<string, Credential | undefined> {
+  let last: { revision?: string; credentials: Record<string, Credential | undefined>; damaged: boolean } = { credentials: {}, damaged: false };
+  return (options) => {
+    let revision: string | undefined;
+    try {
+      const stats = fs.statSync(authPath, { bigint: true, throwIfNoEntry: false });
+      revision = stats && `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+    } catch {
+      revision = undefined;
+    }
+    if (revision === undefined) {
+      last = { credentials: {}, damaged: false };
+    } else if (revision !== last.revision) {
+      try {
+        const text = fs.readFileSync(authPath, "utf8").replace(/^\uFEFF/, "");
+        const parsed: unknown = text ? JSON.parse(text) : {};
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
+        last = { revision, credentials: parsed as Record<string, Credential>, damaged: false };
+      } catch {
+        last = { ...last, revision, damaged: true };
+      }
+    }
+    if (last.damaged && options?.signal) throw new AuthFileError();
+    return last.credentials;
+  };
 }
 
 /**

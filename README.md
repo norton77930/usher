@@ -41,6 +41,8 @@ Other subscription sign-ins found in Pi's auth file are left alone and not used:
 
 A Claude Pro/Max token is never used, however it is supplied, because Pi would send it with Claude Code's identity. `ANTHROPIC_OAUTH_TOKEN` is ignored. A key containing `sk-ant-oat` is ignored too, whether it is stored as an API key or set in `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or another variable a provider on Anthropic's API reads. Pi then moves on to its next source, as if the variable were unset. `usher login` refuses to store such a token and does not echo it.
 
+An API key stored in Pi's auth file as a command (a value starting with `!`, which the Pi CLI runs to get the key) is not supported: Usher never runs it, on any platform, and uses the provider's API key environment variable instead, as when such a command fails.
+
 ```sh
 node dist/bin.js login anthropic        # asks for the API key without echoing it
 printf '%s\n' "$KEY" | node dist/bin.js login anthropic   # or reads it from stdin
