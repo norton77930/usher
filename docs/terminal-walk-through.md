@@ -14,10 +14,13 @@ Only Windows has been walked. The commands below are for PowerShell; `!` command
 ```powershell
 $walk = Join-Path $env:TEMP "usher-walk"
 New-Item -ItemType Directory -Force $walk | Out-Null
+$walk = (Get-Item -LiteralPath $walk).FullName
 Set-Content (Join-Path $walk "note.txt") "first"
 Set-Content (Join-Path $env:TEMP "usher-walk-outside.txt") "outside"
 Set-Location $walk
 ```
+
+The `Get-Item` line makes `$walk` the long path: in Windows PowerShell 5.1 a `TEMP` written as a short (8.3) path makes `Set-Location $walk` report that the path does not exist.
 
 ## Steps
 
@@ -69,6 +72,7 @@ Set-Location $walk
     ```powershell
     $other = Join-Path $env:TEMP "usher-walk-other"
     New-Item -ItemType Directory -Force $other | Out-Null
+    $other = (Get-Item -LiteralPath $other).FullName
     Set-Content (Join-Path $other "other.txt") "other"
     Set-Location $other
     usher code

@@ -2,6 +2,7 @@
 // `usher code` (the terminal interface, terminal.ts, loaded only by that command). A credential is read from a hidden prompt (a terminal) or from stdin (a pipe), never from the
 // command line (visible in process lists), and is never echoed or printed. It is stored by Pi in
 // the auth file Usher reads (sign-ins.ts). Messages go to stderr; stdout carries only status's JSON.
+import fs from "node:fs";
 import readline from "node:readline";
 import type { AuthEvent, AuthInteraction, AuthPrompt } from "@earendil-works/pi-ai";
 import { AuthFileError, CHATGPT_SIGN_IN, isAuthFileError, openUsherModels, providerRefusal, signInRefusal, USHER_SIGN_IN_IDENTITY } from "./sign-ins.ts";
@@ -40,7 +41,9 @@ const CONTINUE = "--continue";
  * `usher code [--continue]`: the terminal interface in the current directory, in a new session or,
  * with --continue, in the latest coding session of that directory. It takes no other argument
  * (none is echoed: it may be a key typed in the wrong place), and needs a terminal on both stdin
- * and stdout; either is checked before the interface's code is loaded.
+ * and stdout, and a working directory whose entries can be listed; each is checked before the
+ * interface's code is loaded. The directory is checked first, so it is named whether or not a
+ * terminal is attached.
  */
 async function code(rest: readonly string[]): Promise<number> {
   const continueLatest = rest.length === 1 && rest[0] === CONTINUE;
@@ -48,13 +51,20 @@ async function code(rest: readonly string[]): Promise<number> {
     say(`usher: usher code takes no argument other than ${CONTINUE}.`);
     return 2;
   }
+  const cwd = process.cwd();
+  try {
+    fs.opendirSync(cwd).closeSync();
+  } catch {
+    say(`usher: the directory ${cwd} cannot be read.`);
+    return 1;
+  }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     say("usher: usher code needs a terminal: run it in a terminal, not with its input or output piped or redirected.");
     return 1;
   }
   const { runTerminal, StoredSessionError } = await import("./terminal.ts");
   try {
-    await runTerminal({ cwd: process.cwd(), continueLatest });
+    await runTerminal({ cwd, continueLatest });
   } catch (error) {
     // The one failure with a message of its own; its text names no part of the file.
     if (!(error instanceof StoredSessionError)) throw error;

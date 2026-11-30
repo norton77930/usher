@@ -2,8 +2,9 @@
 // A subprocess here never has a terminal: its stdin and stdout are pipes. The terminal interface
 // itself is covered by terminal.test.ts.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { BIN, startUsher } from "./bin-client.ts";
@@ -23,14 +24,17 @@ interface Run {
   loaded: string[];
 }
 
-/** Run `usher <args>` with piped stdio and the module-listing preload, in fresh temp directories. */
-async function usher(t: { after: (fn: () => void) => void }, args: string[], stdin = ""): Promise<Run> {
+/**
+ * Run `usher <args>` with piped stdio and the module-listing preload, in fresh temp directories.
+ * A `cwd` the caller passes is the caller's to clean up (it may need its permissions restored first).
+ */
+async function usher(t: { after: (fn: () => void) => void }, args: string[], stdin = "", ownCwd?: string): Promise<Run> {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("code-home");
-  const cwd = tempDir("code-cwd");
+  const cwd = ownCwd ?? tempDir("code-cwd");
   const list = path.join(home, "loaded-modules.txt");
   t.after(() => {
-    for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+    for (const dir of ownCwd ? [home] : [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   });
   const child = spawn(process.execPath, ["--import", LOADED_MODULES, BIN, ...args], {
     cwd,
@@ -83,6 +87,47 @@ test("usher code --continue is taken, and without a terminal stops with the same
   assert.equal(run.stdout, "");
   assert.equal(run.stderr, "usher: usher code needs a terminal: run it in a terminal, not with its input or output piped or redirected.\n");
   assert.deepEqual(run.loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
+});
+
+/**
+ * A temp directory whose entries the current user cannot list, restored in t.after so it can be removed.
+ * Skips the test where that cannot be arranged (a POSIX root user is not stopped by the mode).
+ */
+function unreadableDir(t: { after: (fn: () => void) => void; skip: (why: string) => void }): string | undefined {
+  const dir = tempDir("unreadable");
+  if (process.platform === "win32") {
+    const user = os.userInfo().username;
+    execFileSync("icacls", [dir, "/deny", `${user}:(RD)`], { stdio: "ignore" });
+    t.after(() => {
+      execFileSync("icacls", [dir, "/remove:d", user], { stdio: "ignore" });
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  } else {
+    fs.chmodSync(dir, 0o000);
+    t.after(() => {
+      fs.chmodSync(dir, 0o700);
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+  }
+  try {
+    fs.readdirSync(dir);
+  } catch {
+    return dir;
+  }
+  t.skip("this account is not stopped from listing a directory it was denied");
+  return undefined;
+}
+
+test("usher code and usher code --continue in a directory that cannot be read print one line naming it, exit non-zero and load no terminal code", async (t) => {
+  const dir = unreadableDir(t);
+  if (dir === undefined) return;
+  for (const args of [["code"], ["code", "--continue"]]) {
+    const run = await usher(t, args, "", dir);
+    assert.notEqual(run.code, 0, `exit code for ${args.join(" ")}; stderr:\n${run.stderr}`);
+    assert.equal(run.stdout, "");
+    assert.equal(run.stderr, `usher: the directory ${dir} cannot be read.\n`, args.join(" "));
+    assert.deepEqual(run.loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
+  }
 });
 
 test("usher with no arguments serves ACP without loading the terminal interface's code", async (t) => {
