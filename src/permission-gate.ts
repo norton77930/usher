@@ -1,0 +1,153 @@
+// Permission gate: decides, for each tool call of a tool round, whether it runs, asks the user
+// first, or does not run, from the profile, the session's current mode and what the session has
+// already allowed. It knows nothing about ACP or a terminal: whatever asks the user (an ACP
+// permission request, a menu) is handed to it by the caller, which also shows the question.
+//
+// Where later work plugs in:
+// - decideWithoutAsking(): rules that settle a call without asking (by tool kind, by path).
+// - PermissionChoice / choicesFor(): what a permission request offers for a given call.
+// - PermissionGate: one per session, so per-session state (what the session allowed) lives here.
+import type { ExtensionFactory, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import type { Profile } from "./profile.ts";
+
+/** A tool call as the gate sees it: Pi's call id, the tool's name and the call's arguments. */
+export interface GatedToolCall {
+  id: string;
+  toolName: string;
+  input: Record<string, unknown>;
+}
+
+/** An answer a permission request offers. Cancelling the turn is always possible besides these. */
+export type PermissionChoice = "allow-once" | "reject";
+
+/** A permission request: the call and the choices to offer for it, in this order. */
+export interface PermissionQuestion {
+  call: GatedToolCall;
+  choices: readonly PermissionChoice[];
+}
+
+/**
+ * The user's answer: one of the offered choices, `cancel` (end the turn), or `unanswered` (no
+ * usable answer: the call was never shown, the request failed, an unknown option came back).
+ */
+export type PermissionAnswer = PermissionChoice | "cancel" | "unanswered";
+
+/**
+ * Asks the user. `cancelled` aborts when the turn is cancelled: the asker should then not start
+ * asking; an answer that comes after it is ignored. Throwing counts as no answer.
+ */
+export type AskUser = (question: PermissionQuestion, cancelled: AbortSignal) => Promise<PermissionAnswer>;
+
+/**
+ * What became of a tool call's permission. Only `run` lets the call run. `refused`: the user
+ * rejected it. `cancelled`: the user cancelled the turn; the turn ends. `unanswered`: no usable
+ * answer.
+ */
+export type ToolDecision = "run" | "refused" | "cancelled" | "unanswered";
+
+/** What a decision needs besides the call: the mode at this moment, the asker, the turn's cancel. */
+export interface DecisionContext {
+  modeId: string;
+  ask: AskUser;
+  cancelled: AbortSignal;
+}
+
+export interface PermissionGate {
+  /**
+   * Whether `call`, about to run, may run. Asks only when the rules leave it open, and waits for
+   * the answer with no timeout unless the turn is cancelled: then the decision is `cancelled` at
+   * once. Throws if the asker throws; the caller treats that as no answer.
+   */
+  decide(call: GatedToolCall, context: DecisionContext): Promise<ToolDecision>;
+}
+
+const ASK_CHOICES: readonly PermissionChoice[] = ["allow-once", "reject"];
+
+const DECISION_OF: Record<PermissionAnswer, ToolDecision> = {
+  "allow-once": "run",
+  reject: "refused",
+  cancel: "cancelled",
+  unanswered: "unanswered",
+};
+
+/** The permission gate of one session of `profile`. */
+export function createPermissionGate(profile: Profile): PermissionGate {
+  /** A decision reached without asking, or `ask`. */
+  function decideWithoutAsking(_call: GatedToolCall, modeId: string): "run" | "ask" {
+    return profile.autoApproveModes.includes(modeId) ? "run" : "ask";
+  }
+
+  return {
+    async decide(call, { modeId, ask, cancelled }) {
+      if (cancelled.aborted) return "cancelled";
+      if (decideWithoutAsking(call, modeId) === "run") return "run";
+      const answer = await unlessAborted(ask({ call, choices: ASK_CHOICES }, cancelled), cancelled);
+      // Whatever the user answered, an answer after the cancel does not let the call run.
+      if (cancelled.aborted) return "cancelled";
+      return (answer && DECISION_OF[answer]) ?? "unanswered";
+    },
+  };
+}
+
+/** The tool result the model receives for a call that did not run. */
+const NOT_RUN_REASON: Record<Exclude<ToolDecision, "run">, string> = {
+  refused: "The user refused this tool call, so it did not run.",
+  cancelled: "The user cancelled the turn, so this tool call did not run.",
+  unanswered: "Permission for this tool call could not be obtained, so it did not run.",
+};
+
+/**
+ * The Pi hook of the gate: every tool call waits here for `decider.decide` (the running turn's
+ * decision) and runs only on `run`. Any other decision, no decider (no running turn), or an error
+ * blocks the call; Pi then reports it failed with the reason as its result. `cancelled` also
+ * aborts the run, which ends the turn. Belongs before any hook that reports a call as running,
+ * so a blocked call is never reported running.
+ */
+export function permissionExtension(decider: { decide?: (call: GatedToolCall) => Promise<ToolDecision> }): ExtensionFactory {
+  return (pi) => {
+    pi.on("tool_call", async (event, ctx): Promise<ToolCallEventResult | undefined> => {
+      let decision: ToolDecision = "unanswered";
+      try {
+        if (decider.decide) {
+          decision = await decider.decide({ id: event.toolCallId, toolName: event.toolName, input: event.input as Record<string, unknown> });
+        }
+      } catch {
+        decision = "unanswered";
+      }
+      if (decision === "run") return undefined;
+      if (decision === "cancelled") {
+        try {
+          ctx.abort();
+        } catch {
+          // The call is blocked below whether or not the abort took.
+        }
+      }
+      return { block: true, reason: NOT_RUN_REASON[decision] ?? NOT_RUN_REASON.unanswered };
+    });
+  };
+}
+
+/**
+ * `promise`'s value, or `undefined` as soon as `signal` aborts. The promise is left to settle on
+ * its own; once aborted, its value or error is ignored.
+ */
+function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.resolve(undefined);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}

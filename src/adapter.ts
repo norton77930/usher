@@ -3,6 +3,8 @@
 //
 // Where later work plugs in:
 // - createPiSession(): how a Pi session is built (extensions such as the permission hook).
+//   Whether a tool call runs or asks is decided in permission-gate.ts; acpPermissionRequest()
+//   is how the gate asks an ACP client.
 //   startSession() runs it for both `session/new` and `session/load`. The session's MCP
 //   servers come from mcp-servers.ts; its storage from newSessionStore() / openSessionStore().
 // - toSessionUpdate(): how Pi session events become ACP `session/update` notifications.
@@ -22,12 +24,20 @@ import type {
   ExtensionFactory,
   ModelRuntime,
   SessionManager,
-  ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
+import {
+  createPermissionGate,
+  permissionExtension,
+  type AskUser,
+  type GatedToolCall,
+  type PermissionChoice,
+  type PermissionGate,
+  type ToolDecision,
+} from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
 import {
   envValueRedactor,
@@ -101,6 +111,8 @@ interface UsherSession {
   id: string;
   pi: AgentSession;
   modeId: string;
+  /** Decides whether each tool call runs or asks; one per session, for what the session allowed. */
+  gate: PermissionGate;
   /** Where Pi extensions of this session send updates during a prompt. */
   updates: UpdateSink;
   /** The model offer the client last saw: sent in a response or in `config_option_update`. */
@@ -325,54 +337,14 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
 interface UpdateSink {
   send?: (update: acp.SessionUpdate) => void;
   /** Decides whether a tool call of the running prompt may run. Unset: no tool call runs. */
-  decide?: (toolCallId: string) => Promise<ToolDecision>;
+  decide?: (call: GatedToolCall) => Promise<ToolDecision>;
 }
 
-/**
- * What became of a tool call's permission. Only `run` lets the call run. `refused`: the user
- * rejected it. `cancelled`: the user cancelled the prompt; the turn ends. `unanswered`: no
- * usable answer (the request failed, the connection closed, an unknown option was selected).
- */
-type ToolDecision = "run" | "refused" | "cancelled" | "unanswered";
-
-/** The two options of a permission prompt. Hallpass picks by kind; the ids are Usher's own. */
-const ALLOW_OPTION: acp.PermissionOption = { optionId: "allow", name: "Allow", kind: "allow_once" };
-const REJECT_OPTION: acp.PermissionOption = { optionId: "reject", name: "Reject", kind: "reject_once" };
-
-/** The tool result the model receives for a call that did not run. */
-const NOT_RUN_REASON: Record<Exclude<ToolDecision, "run">, string> = {
-  refused: "The user refused this tool call, so it did not run.",
-  cancelled: "The user cancelled the turn, so this tool call did not run.",
-  unanswered: "Permission for this tool call could not be obtained, so it did not run.",
+/** The ACP option of each permission choice. Hallpass picks by kind; the ids are Usher's own. */
+const PERMISSION_OPTIONS: Record<PermissionChoice, acp.PermissionOption> = {
+  "allow-once": { optionId: "allow", name: "Allow", kind: "allow_once" },
+  reject: { optionId: "reject", name: "Reject", kind: "reject_once" },
 };
-
-/**
- * The permission gate: every tool call waits here for the running prompt's decision and runs
- * only on `run`. Any other decision, no running prompt, or an error blocks the call; Pi then
- * reports it failed with the reason as its result. `cancelled` also aborts the run, which ends
- * the turn. Belongs before toolProgressExtension, so a blocked call is never reported running.
- */
-function permissionExtension(sink: UpdateSink): ExtensionFactory {
-  return (pi) => {
-    pi.on("tool_call", async (event, ctx): Promise<ToolCallEventResult | undefined> => {
-      let decision: ToolDecision = "unanswered";
-      try {
-        if (sink.decide) decision = await sink.decide(event.toolCallId);
-      } catch {
-        decision = "unanswered";
-      }
-      if (decision === "run") return undefined;
-      if (decision === "cancelled") {
-        try {
-          ctx.abort();
-        } catch {
-          // The call is blocked below whether or not the abort took.
-        }
-      }
-      return { block: true, reason: NOT_RUN_REASON[decision] ?? NOT_RUN_REASON.unanswered };
-    });
-  };
-}
 
 /**
  * Reports a tool call as `in_progress` when it is about to run. Pi announces the call
@@ -512,30 +484,6 @@ function promptContent(prompt: acp.ContentBlock[]): { text: string; images: Imag
   return { text, images };
 }
 
-/**
- * `promise`'s value, or `undefined` as soon as `signal` aborts. The promise is left to settle on
- * its own; once aborted, its value or error is ignored.
- */
-function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-  if (signal.aborted) {
-    promise.catch(() => undefined);
-    return Promise.resolve(undefined);
-  }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => resolve(undefined);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
 
 /** A JSON-RPC internal error whose human-readable reason is also in `data.message`. */
 function internalError(message: string): acp.RequestError {
@@ -811,8 +759,10 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // Each tool call as its `tool_call` update announced it (redacted); its permission request repeats these.
     const announced = new Map<string, acp.ToolCallUpdate>();
     let permissionCancelled = false;
-    session.updates.decide = async (toolCallId) => {
-      const decision = await decideToolCall(session, announced.get(toolCallId), client, () => sent, cancelled);
+    const ask = acpPermissionRequest(session, announced, client, () => sent);
+    session.updates.decide = async (call) => {
+      // The mode at this moment: `session/set_mode` may change it during the turn.
+      const decision = await session.gate.decide(call, { modeId: session.modeId, ask, cancelled });
       if (decision === "cancelled") permissionCancelled = true;
       return decision;
     };
@@ -951,6 +901,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       id: pi.sessionId,
       pi,
       modeId: profile.modes.currentModeId,
+      gate: createPermissionGate(profile),
       updates,
       offer,
       redact: envValueRedactor(mcpServers),
@@ -975,41 +926,33 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   }
 
   /**
-   * Whether a tool call that is about to run may run, by the session's mode at this moment.
-   * In a mode that asks, the client is asked through `session/request_permission` (after the
-   * call's announcement has been sent) and only the allow option lets it run. Waits for the
-   * answer with no timeout, unless the turn is cancelled: then the decision is `cancelled` at
-   * once and an answer that comes later is ignored. Throws if the request fails; the caller
-   * treats that as no answer.
+   * The permission gate's asker for `session`'s running turn: a `session/request_permission`
+   * request (sent after the call's announcement has gone out) with the call as its `tool_call`
+   * update announced it and one option per offered choice. Throws if the request fails; the
+   * gate's caller treats that as no answer.
    */
-  async function decideToolCall(
+  function acpPermissionRequest(
     session: UsherSession,
-    toolCall: acp.ToolCallUpdate | undefined,
+    announced: ReadonlyMap<string, acp.ToolCallUpdate>,
     client: acp.AgentContext,
     announcementsSent: () => Promise<void>,
-    cancelled: AbortSignal,
-  ): Promise<ToolDecision> {
-    if (cancelled.aborted) return "cancelled";
-    if (profile.autoApproveModes.includes(session.modeId)) return "run";
-    // Never ask about a call the client was not shown: Hallpass could only reject it.
-    if (!toolCall) return "unanswered";
-    await announcementsSent();
-    if (cancelled.aborted) return "cancelled";
-    const response = await unlessAborted(
-      client.request("session/request_permission", {
+  ): AskUser {
+    return async ({ call, choices }, cancelled) => {
+      // Never ask about a call the client was not shown: Hallpass could only reject it.
+      const toolCall = announced.get(call.id);
+      if (!toolCall) return "unanswered";
+      await announcementsSent();
+      if (cancelled.aborted) return "cancel";
+      const response = await client.request("session/request_permission", {
         sessionId: session.id,
         toolCall,
-        options: [ALLOW_OPTION, REJECT_OPTION],
-      }),
-      cancelled,
-    );
-    // Whatever the client answered, an answer after the cancel does not let the call run.
-    if (cancelled.aborted) return "cancelled";
-    const outcome = response?.outcome;
-    if (outcome?.outcome === "selected" && outcome.optionId === ALLOW_OPTION.optionId) return "run";
-    if (outcome?.outcome === "selected" && outcome.optionId === REJECT_OPTION.optionId) return "refused";
-    if (outcome?.outcome === "cancelled") return "cancelled";
-    return "unanswered";
+        options: choices.map((choice) => PERMISSION_OPTIONS[choice]),
+      });
+      const outcome = response?.outcome;
+      if (outcome?.outcome === "cancelled") return "cancel";
+      if (outcome?.outcome !== "selected") return "unanswered";
+      return choices.find((choice) => PERMISSION_OPTIONS[choice].optionId === outcome.optionId) ?? "unanswered";
+    };
   }
 
   /**
