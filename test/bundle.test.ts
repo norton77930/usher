@@ -8,9 +8,10 @@ import assert from "node:assert/strict";
 import { execSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { before, test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import zlib from "node:zlib";
 import { fakeMcpServer, HALLPASS_INITIALIZE, tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
@@ -24,6 +25,62 @@ const USHER_VERSION: string = readJson(path.join(ROOT, "package.json")).version;
 const PI_VERSION: string = readJson(path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "package.json")).version;
 /** How long one request or one command may take, startup included (as in bin-client.ts). */
 const BOUND_MS = 90_000;
+const PI_DIR = path.join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent");
+const PI_TUI_DIR = path.join(ROOT, "node_modules", "@earendil-works", "pi-tui");
+/** A preload that lists every module the process loads (bundle-loaded-modules.ts). */
+const LOADED_CHUNKS = new URL("./bundle-loaded-modules.ts", import.meta.url).href;
+
+/**
+ * The files Pi's terminal interface reads by path, as the package holds them: pi-tui's native
+ * Windows helper beside the chunks (where pi-tui looks beside its own module), and, under the copy
+ * of Pi's package directory the bin entry points Pi at, the theme and HTML export files where Pi
+ * looks for them in its package (`dist/...`). Each is Pi's or pi-tui's file, unchanged.
+ */
+const SHIPPED: { packed: string; from: string }[] = [
+  ...["x64", "arm64"].map((arch) => {
+    const file = `native/win32/prebuilds/win32-${arch}/win32-platform.node`;
+    return { packed: `bundle/${file}`, from: path.join(PI_TUI_DIR, file) };
+  }),
+  ...[
+    "dist/modes/interactive/theme/dark.json",
+    "dist/modes/interactive/theme/light.json",
+    "dist/core/export-html/template.html",
+    "dist/core/export-html/template.css",
+    "dist/core/export-html/template.js",
+    "dist/core/export-html/vendor/marked.min.js",
+    "dist/core/export-html/vendor/marked-cjk-friendly.min.js",
+    "dist/core/export-html/vendor/highlight.min.js",
+  ].map((file) => ({ packed: `bundle/pi/${file}`, from: path.join(PI_DIR, file) })),
+];
+
+/** esbuild's record of the last build, written beside the unbundled output (scripts/bundle.mjs). */
+function metafile(): { outputs: Record<string, { inputs: Record<string, unknown> }> } {
+  return readJson(path.join(ROOT, "dist", "bundle-metafile.json"));
+}
+
+/** The file name of the one chunk in bundle/ that holds an input matching `input`. */
+function chunkHolding(input: RegExp): string {
+  const chunks = Object.entries(metafile().outputs)
+    .filter(([, output]) => Object.keys(output.inputs).some((file) => input.test(file.replace(/\\/g, "/"))))
+    .map(([file]) => path.basename(file));
+  assert.equal(chunks.length, 1, `one chunk holds ${input}: ${chunks.join(", ")}`);
+  return chunks[0]!;
+}
+
+/**
+ * The chunks that hold terminal code, by esbuild's own record of which inputs each chunk holds:
+ * Usher's terminal modules (src/terminal*.ts), Pi's interactive mode and the modules that start
+ * Pi's modes (modes/index.js, main.js). Pi's core modules import a few other modules of Pi's
+ * modes/interactive/ (its theme and some components, for drawing tool calls) and pi-tui, so those
+ * are not the interface's alone and are not counted.
+ */
+function terminalChunks(): string[] {
+  const terminal = /^src\/terminal[^/]*\.ts$|\/pi-coding-agent\/dist\/(main\.js|modes\/index\.js|modes\/interactive\/interactive-mode\.js)$/;
+  return Object.entries(metafile().outputs)
+    .filter(([file]) => file.endsWith(".js"))
+    .filter(([, output]) => Object.keys(output.inputs).some((file) => terminal.test(file.replace(/\\/g, "/"))))
+    .map(([file]) => path.basename(file));
+}
 
 /** The bundled bin entry in the package copy outside the checkout (set up in `before`). */
 let BUNDLED = "";
@@ -95,11 +152,11 @@ interface Reply {
  * servers and exits (killed after 15 s), before its home and the directories made after this call
  * are removed (after-hooks run in the order they were added). `extraEnv` as in `home`.
  */
-function acp(t: TestContext, bin: string, extraEnv: Record<string, string> = {}) {
+function acp(t: TestContext, bin: string, extraEnv: Record<string, string> = {}, nodeArgs: string[] = []) {
   let stop: () => Promise<void> = async () => undefined;
   t.after(() => stop());
   const { env } = home(t, undefined, extraEnv);
-  const child = spawn(process.execPath, [bin], { stdio: ["pipe", "pipe", "pipe"], env });
+  const child = spawn(process.execPath, [...nodeArgs, bin], { stdio: ["pipe", "pipe", "pipe"], env });
   child.stdin.on("error", () => undefined);
   const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()));
   stop = async () => {
@@ -203,6 +260,59 @@ test("the bundled status --json prints what the unbundled one prints for the sam
     ["anthropic"],
   );
   assert.ok(!(bundled.stdout + bundled.stderr).includes(KEY), "no key text in the output");
+});
+
+test("the bundled usher code without a terminal prints the unbundled one's one line and exits non-zero", async (t) => {
+  for (const args of [["code"], ["code", "--continue"]]) {
+    const unbundled = await command(t, UNBUNDLED, args);
+    const bundled = await command(t, BUNDLED, args);
+    assert.notEqual(bundled.code, 0, `${args.join(" ")}: exit code\n${bundled.stderr}`);
+    assert.equal(bundled.code, unbundled.code, args.join(" "));
+    assert.equal(bundled.stdout, "");
+    assert.equal(bundled.stderr, unbundled.stderr, args.join(" "));
+    assert.match(bundled.stderr, /^usher: usher code (needs a terminal|takes no arguments)[^\n]*\.\n$/);
+  }
+});
+
+test("the bundled usher with no arguments loads no chunk that holds terminal code, through initialize and session/new", async (t) => {
+  const terminal = terminalChunks();
+  assert.ok(terminal.length > 0, "the metafile names the chunks that hold terminal code");
+  const list = path.join(tempDir("bundle-loaded"), "loaded-modules.txt");
+  const agent = acp(t, BUNDLED, { USHER_TEST_LOADED_MODULES: list }, ["--import", LOADED_CHUNKS]);
+  // Removed after the bin has stopped (after-hooks run in the order they were added).
+  t.after(() => fs.rmSync(path.dirname(list), { recursive: true, force: true }));
+  await agent.call("initialize", HALLPASS_INITIALIZE);
+  const cwd = tempDir("bundle-cwd");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const created = await agent.call("session/new", { cwd, mcpServers: [] });
+  assert.equal(typeof created.result?.sessionId, "string", JSON.stringify(created));
+  const loaded = fs.readFileSync(list, "utf8").split("\n").filter(Boolean);
+  const chunks = loaded.filter((url) => url.startsWith("file:")).map((url) => path.basename(fileURLToPath(url)));
+  // Proof the list sees the bundle's chunks: the entry and the chunk with Pi's session code.
+  assert.ok(chunks.includes("bin.js"), `the preload sees the bundle's chunks: ${chunks.join(", ")}`);
+  assert.ok(chunks.includes(chunkHolding(/\/pi-coding-agent\/dist\/core\/agent-session\.js$/)), "the preload sees Pi's session chunk");
+  assert.deepEqual(chunks.filter((chunk) => terminal.includes(chunk)), []);
+});
+
+test("pi-tui, loaded from the bundle copy outside the checkout, finds and loads its native Windows helper beside its chunk", { skip: process.platform !== "win32" }, async () => {
+  // pi-tui's own lookup (native-module-path.js), as the bundled chunk runs it: resolving the package
+  // from the chunk (no node_modules above the copy, so it fails), then the paths around the chunk.
+  const { getNativeModuleCandidates } = await import(pathToFileURL(path.join(PI_TUI_DIR, "dist", "native-module-path.js")).href);
+  const chunk = path.join(path.dirname(BUNDLED), chunkHolding(/\/pi-tui\/dist\/native-module-path\.js$/));
+  const fromChunk = createRequire(chunk);
+  const nativePath = (arch: string) => path.join("native", "win32", "prebuilds", `win32-${arch}`, "win32-platform.node");
+  const candidates: string[] = getNativeModuleCandidates(nativePath(process.arch), {
+    moduleUrl: pathToFileURL(chunk).href,
+    resolvePackage: (id: string) => fromChunk.resolve(id),
+  });
+  const found = candidates.find((file) => fs.existsSync(file));
+  assert.ok(found, `one of pi-tui's candidates exists: ${candidates.join(", ")}`);
+  assert.ok(found.startsWith(path.dirname(BUNDLED) + path.sep), `found in the bundle: ${found}`);
+  const helper = fromChunk(found);
+  assert.equal(typeof helper.getText, "function", "the helper pi-tui accepts: getText");
+  assert.equal(typeof helper.getImage, "function", "the helper pi-tui accepts: getImage");
+  // The arm64 helper sits at the same place for its architecture (it cannot load on x64).
+  assert.ok(fs.existsSync(path.join(path.dirname(BUNDLED), nativePath("arm64"))), "the arm64 helper is shipped beside the chunks");
 });
 
 test("the bundled login refuses what the unbundled one refuses, with the same output, and stores nothing", async (t) => {
@@ -463,7 +573,7 @@ test("the bundle's picture-resize worker resizes a picture with photon, from the
   assert.ok(reply.result.width < WIDE_PICTURE.width, `resized to ${reply.result.width}x${reply.result.height}`);
 });
 
-test("the npm package holds the bundle's bin entry, photon's script and wasm unchanged, the resize worker, Pi's package.json copy and the notices, and no shrinkwrap", () => {
+test("the npm package holds the bundle's bin entry, photon's script and wasm unchanged, the resize worker, Pi's package.json copy, the files the terminal interface reads by path and the notices, and no shrinkwrap", () => {
   // --dry-run writes no tarball; --ignore-scripts runs no build.
   const output = execSync("npm pack --dry-run --json --ignore-scripts", { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const [packed] = JSON.parse(output) as { files: { path: string }[] }[];
@@ -475,6 +585,7 @@ test("the npm package holds the bundle's bin entry, photon's script and wasm unc
     "bundle/photon/photon_rs.js",
     "bundle/photon/photon_rs_bg.wasm",
     "bundle/pi/package.json",
+    ...SHIPPED.map(({ packed }) => packed),
     "THIRD-PARTY-NOTICES",
   ];
   assert.deepEqual(
@@ -482,6 +593,16 @@ test("the npm package holds the bundle's bin entry, photon's script and wasm unc
     [],
     "missing from the package",
   );
+  // Of Pi's package directory, the package holds its package.json and the files the interface
+  // reads, nothing else: not Pi's README, docs, examples or changelog.
+  assert.deepEqual(
+    [...files].filter((file) => file.startsWith("bundle/pi/")).sort(),
+    ["bundle/pi/package.json", ...SHIPPED.map(({ packed }) => packed).filter((file) => file.startsWith("bundle/pi/"))].sort(),
+    "Pi's package directory in the package",
+  );
+  for (const { packed, from } of SHIPPED) {
+    assert.ok(fs.readFileSync(path.join(ROOT, packed)).equals(fs.readFileSync(from)), `${packed} is ${path.relative(ROOT, from)}, unchanged`);
+  }
   assert.deepEqual(
     [...files].filter((file) => file === "npm-shrinkwrap.json" || file.startsWith("dist/")),
     [],
@@ -547,6 +668,26 @@ test("the packed package, installed globally into an empty prefix, holds Usher o
   const installed = fs.readdirSync(modules).flatMap((entry) => (entry.startsWith("@") ? fs.readdirSync(path.join(modules, entry)).map((name) => `${entry}/${name}`) : [entry]));
   assert.deepEqual(installed.filter((name) => name !== ".bin"), ["@norton77930/usher"]);
   assert.ok(!fs.existsSync(path.join(modules, "@norton77930", "usher", "node_modules")), "no package under Usher's node_modules");
+  const usher = path.join(modules, "@norton77930", "usher");
+  assert.deepEqual(
+    SHIPPED.filter(({ packed }) => !fs.existsSync(path.join(usher, packed))).map(({ packed }) => packed),
+    [],
+    "the files the interface reads by path, installed",
+  );
+  // Where Pi itself looks for its theme and export files, with its package directory set to the
+  // installed copy as the bin entry sets it (src/bundle-bin.ts).
+  const { getExportTemplateDir, getThemesDir } = await import(pathToFileURL(path.join(PI_DIR, "dist", "config.js")).href);
+  const previous = process.env.PI_PACKAGE_DIR;
+  process.env.PI_PACKAGE_DIR = path.join(usher, "bundle", "pi");
+  try {
+    for (const file of ["dark.json", "light.json"]) assert.ok(fs.existsSync(path.join(getThemesDir(), file)), `Pi finds ${file}`);
+    for (const file of ["template.html", "template.css", "template.js", "vendor/marked.min.js", "vendor/marked-cjk-friendly.min.js", "vendor/highlight.min.js"]) {
+      assert.ok(fs.existsSync(path.join(getExportTemplateDir(), file)), `Pi finds export-html/${file}`);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_PACKAGE_DIR;
+    else process.env.PI_PACKAGE_DIR = previous;
+  }
 
   const bin = process.platform === "win32" ? path.join(prefix, "usher.cmd") : path.join(prefix, "bin", "usher");
   const { env } = home(t);
