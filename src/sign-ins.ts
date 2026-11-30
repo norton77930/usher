@@ -32,7 +32,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { usherHome } from "./paths.ts";
-import { piAuthStorageModule, piConfigModule, piModelRuntimeModule } from "./pi-internals.ts";
+import { piAuthStorageModule, piConfigModule, piModelRuntimeModule, piShellModule } from "./pi-internals.ts";
 
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
 export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } as const;
@@ -278,12 +278,84 @@ export function isAuthFileError(error: unknown): boolean {
 
 /**
  * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
- * or with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory,
+ * with its command keys checked (withCommandKeysChecked, which notes a refusal with `note`), or
+ * with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no file or directory,
  * cannot write, and leaves a key that is a command (`!…`) unresolved instead of running it.
  */
-async function piAuthStorage(authPath: string, readOnly: boolean): Promise<CredentialStore> {
+async function piAuthStorage(authPath: string, readOnly: boolean, note: (refused: RefusedSignIn) => void): Promise<CredentialStore> {
   const module = await piAuthStorageModule(readOnly ? "ReadOnlyAuthStorage" : "AuthStorage");
-  return withoutFileText(readOnly ? new module.ReadOnlyAuthStorage(authPath) : module.AuthStorage.create(authPath));
+  if (readOnly) return withoutFileText(new module.ReadOnlyAuthStorage(authPath));
+  return withoutFileText(withCommandKeysChecked(module.AuthStorage.create(authPath), (providerId) => module.readStoredCredential(providerId, authPath), note));
+}
+
+/**
+ * Command keys Pi has run in this process. Pi keeps a command's output, or its failure, for the
+ * life of the process (resolve-config-value.js commandResultCache, which nothing Usher runs clears)
+ * and never runs it again, so reading one of these runs nothing.
+ */
+const commandKeysRun = new Set<string>();
+
+/** The check in progress (commandShellRefusal), which every read arriving meanwhile shares. */
+let shellCheck: Promise<string | undefined> | undefined;
+
+/**
+ * `store`, Pi's writable auth-file store, which runs an API key stored as a command (`!…`) to read
+ * it, in Pi's shell (resolve-config-value.js: `getShellConfig()`, Usher's whole environment, Usher's
+ * own folder). On Windows Pi takes bash from `where` when Git Bash is not in Program Files, and
+ * `where` looks in Usher's folder first. So every read that would run such a key (one Pi has not
+ * run yet, commandKeysRun) first applies the shell tools' check (shell-env.ts
+ * refuseShellInWorkingDirectory) to the shell Pi finds then: a refused key is left unresolved, as
+ * Pi leaves a command that fails, nothing runs, and `note` records why; the next read checks again.
+ * The stored value is read from the file as it is (`stored`, Pi's readStoredCredential) to tell a
+ * command key, so the check costs nothing for any other credential. Pi looks bash up again when it
+ * runs the command, so a shell put in the folder between the check and the run is not caught.
+ */
+function withCommandKeysChecked(
+  store: CredentialStore,
+  stored: (providerId: string) => Credential | undefined,
+  note: (refused: RefusedSignIn) => void,
+): CredentialStore {
+  return {
+    read: async (providerId, options) => {
+      const credential = stored(providerId);
+      // Pi's own test of a command key (resolve-config-value.js parseConfigValueReference).
+      const command = credential?.type === "api_key" && credential.key?.startsWith("!") ? credential.key : undefined;
+      if (process.platform !== "win32" || command === undefined || commandKeysRun.has(command)) return store.read(providerId, options);
+      shellCheck ??= commandShellRefusal().finally(() => (shellCheck = undefined));
+      const refusal = await shellCheck;
+      if (refusal) {
+        note({ providerId, reason: refusal });
+        return { ...(credential as ApiKeyCredential), key: undefined };
+      }
+      const read = await store.read(providerId, options);
+      commandKeysRun.add(command);
+      return read;
+    },
+    list: (options) => store.list(options),
+    modify: (providerId, fn, options) => store.modify(providerId, fn, options),
+    delete: (providerId, options) => store.delete(providerId, options),
+  };
+}
+
+/**
+ * Why Pi's shell for a command key, as Pi finds it now, is not run (refuseShellInWorkingDirectory
+ * for Usher's own folder), or undefined. Pi finding no bash is left to Pi, which then runs the
+ * command with its default shell.
+ */
+async function commandShellRefusal(): Promise<string | undefined> {
+  const [{ getShellConfig }, { refuseShellInWorkingDirectory }] = await Promise.all([piShellModule(), import("./shell-env.ts")]);
+  let shell: string;
+  try {
+    shell = getShellConfig().shell;
+  } catch {
+    return undefined;
+  }
+  try {
+    await refuseShellInWorkingDirectory(shell, process.cwd());
+    return undefined;
+  } catch (error) {
+    return `an API key stored as a command, as ${error instanceof Error ? error.message : String(error)}`;
+  }
 }
 
 /**
@@ -429,7 +501,8 @@ export async function openUsherModels(
   // sign-ins are used is still decided by the credential store below, not by what is loadable.
   registerLazyOAuthFlows();
   registerLazyBedrockProvider();
-  const credentials = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true));
+  const note = (refused: RefusedSignIn) => credentials.noteRefused(refused);
+  const credentials: UsherCredentialStore = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true, note));
   // Read-only, a damaged file fails here with an AuthFileError rather than inside Pi's passes.
   if (options.readOnly) await credentials.list();
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });

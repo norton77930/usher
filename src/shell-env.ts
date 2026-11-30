@@ -127,9 +127,10 @@ async function powerShellOperations(): Promise<PowerShellOperations> {
  * itself is refused, not what lies beneath it: `where` does not look there, and Usher started in
  * the home folder would otherwise refuse the user's own PowerShell installed under it. Compared
  * as resolved and as real paths, without case; a path that is not absolute counts as in it. Only
- * called on Windows: elsewhere Pi takes /bin/bash or what `which` finds on PATH.
+ * called on Windows: elsewhere Pi takes /bin/bash or what `which` finds on PATH. Also applied before
+ * Pi runs an API key stored as a command (sign-ins.ts withCommandKeysChecked).
  */
-async function refuseShellInWorkingDirectory(shell: string, cwd: string): Promise<void> {
+export async function refuseShellInWorkingDirectory(shell: string, cwd: string): Promise<void> {
   const folders = [...(await resolvedAndReal(cwd)), ...(await resolvedAndReal(process.cwd()))];
   const files = path.win32.isAbsolute(shell) ? await resolvedAndReal(shell) : [];
   if (files.length === 0 || folders.some((folder) => files.some((file) => isDirectlyIn(folder, file)))) {
