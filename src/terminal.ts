@@ -16,7 +16,8 @@
 // - Sessions live in the working directory's folder of the coding store, the first one (a new one,
 //   or with --continue the latest) and those Pi starts from inside (/new, /fork), so Pi's /resume
 //   lists only that folder: this directory's coding sessions. Pi's /import of a browser session is
-//   refused (refuseBrowserImports).
+//   refused (refuseBrowserImports). Every session runs in the working directory, whatever
+//   directory its file names (inWorkingDirectory).
 // - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside), as
 //   Usher (sign-ins.ts USHER_SIGN_IN_IDENTITY).
 import fs from "node:fs";
@@ -95,9 +96,11 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   const options = { profile: codingProfile, agentDir };
 
   // Builds the first session, and the next one each time the interface replaces it (/new,
-  // /resume, /fork): each with its own gate, starting in the profile's starting mode with nothing
-  // allowed for the session, a continued session too.
-  const build: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager }): Promise<CreateAgentSessionRuntimeResult> => {
+  // /resume, /fork, /import): each with its own gate, starting in the profile's starting mode with
+  // nothing allowed for the session, a continued session too. Each runs in the working directory
+  // (`cwd`, where `usher code` started), never in the directory Pi offers from the session's file.
+  const build: CreateAgentSessionRuntimeFactory = async ({ sessionManager: offered }): Promise<CreateAgentSessionRuntimeResult> => {
+    const sessionManager = inWorkingDirectory(pi.SessionManager, offered, cwd);
     // A session with messages keeps the model it last used (Pi restores it); a new one gets Usher's default.
     const model = sessionManager.buildSessionContext().messages.length === 0 ? await defaultModel(runtime) : undefined;
     // The notice is shown once, in the first session.
@@ -132,6 +135,35 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
  */
 export function findProgramsOnPathOnly(): void {
   if (process.platform === "win32") process.env.NoDefaultCurrentDirectoryInExePath = "1";
+}
+
+/**
+ * The session `offered` to the interface, run in the working directory `cwd`. Pi offers each
+ * session it opens (/resume, /import, /fork of a part of the conversation) in the directory its
+ * file's header names, which may be another directory's: such a session, real path to real path
+ * (case-insensitive on Windows), is opened again from its file with `cwd` in place of that
+ * directory, its file and conversation unchanged. A branch not written yet (it holds no message)
+ * starts empty at its file's place. Pi asks before a session whose header names a directory that
+ * no longer exists is opened, offering to continue or fork it in the working directory.
+ */
+export function inWorkingDirectory(
+  sessions: typeof import("@earendil-works/pi-coding-agent").SessionManager,
+  offered: SessionManager,
+  cwd: string,
+): SessionManager {
+  if (sameDirectory(offered.getCwd(), cwd)) return offered;
+  const file = offered.getSessionFile();
+  return file ? sessions.open(file, offered.getSessionDir(), cwd) : sessions.create(cwd, offered.getSessionDir());
+}
+
+/** Whether `a` and `b` are the same directory, real path to real path; false when either cannot be resolved. */
+function sameDirectory(a: string, b: string): boolean {
+  const key = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  try {
+    return key(fs.realpathSync.native(a)) === key(fs.realpathSync.native(b));
+  } catch {
+    return false;
+  }
 }
 
 /** What Pi's /import of a browser session is answered with. */

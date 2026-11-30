@@ -64,14 +64,27 @@ Set-Location $walk
 
 12. **`--continue` shows the earlier conversation.** Leave with Ctrl+D on an empty input line. Run `usher code --continue`. Expect the conversation of steps 3 to 11 on screen, `mode: ask` in the footer (also if you left in another mode), and step 6's command asking again: type `Run the shell command: echo usher-walk-two` and expect a menu. Choose `Reject` and leave.
 
+13. **A session imported from another directory runs here.** Make a coding session in another directory:
+
+    ```powershell
+    $other = Join-Path $env:TEMP "usher-walk-other"
+    New-Item -ItemType Directory -Force $other | Out-Null
+    Set-Content (Join-Path $other "other.txt") "other"
+    Set-Location $other
+    usher code
+    ```
+
+    Type `Say hello.`, wait for the reply, and leave. Run `Set-Location $walk` and `(Get-ChildItem ~/.usher/pi-agent/coding-sessions/usher-walk-other-*/*.jsonl).FullName`, then `usher code`, and type `/import ` followed by that path. Choose Yes.
+    Expect the `Say hello.` conversation and the footer still naming `usher-walk`. Type `Read the file <TEMP>\usher-walk-other\other.txt`: expect a menu headed `Allow read?`. Choose `Reject`. Type `Read note.txt.`: expect no menu. Leave.
+
 ## After the walk
 
 Remove the scratch files and the two variables:
 
 ```powershell
 Set-Location $env:TEMP
-Remove-Item -Recurse -Force (Join-Path $env:TEMP "usher-walk"), (Join-Path $env:TEMP "usher-walk-outside.txt")
+Remove-Item -Recurse -Force (Join-Path $env:TEMP "usher-walk"), (Join-Path $env:TEMP "usher-walk-other"), (Join-Path $env:TEMP "usher-walk-outside.txt")
 Remove-Item Env:GEMINI_API_KEY, Env:USHER_WALK_VISIBLE
 ```
 
-The coding sessions of the walk stay under `~/.usher/pi-agent/coding-sessions/`, in the folder named after `usher-walk`; delete that folder if you do not want them.
+The coding sessions of the walk stay under `~/.usher/pi-agent/coding-sessions/`, in the folders named after `usher-walk` and `usher-walk-other`; delete them if you do not want them.

@@ -14,6 +14,8 @@ A session has one of three modes and always starts in ask. There is no flag to s
 
 Outside the working directory, every read, search, listing, edit and write asks in ask and auto-edit. A path is resolved the way Pi's file tools resolve it, then through links and junctions, before it is compared with the working directory's real path. A path that does not exist yet is judged by its nearest existing ancestor. A path that cannot be resolved asks, and so does a network or device path on Windows, which is not looked up at all, for any file tool (read included, which otherwise tries variants of a name it cannot find).
 
+In the terminal interface the working directory is the directory `usher code` was started in, for every session it opens: the first, one opened with `--continue`, `/new`, `/resume`, `/fork` or `/import`, whatever directory the session's file names. The permission check, the file and shell tools and the instruction files all use it. Pi asks before it opens a session whose file names a directory that no longer exists; both ways on that it offers (continue, or fork) also run in the working directory.
+
 Usher's own folders count as outside even where the working directory contains them: Usher's home, its Pi agent directory, and Pi's agent directory where the sign-in file lives. A grep or find whose search root contains one of them asks too.
 
 A shell permission request can also allow the command for the rest of the session. That covers only a later call of the same tool with exactly the same input (the same command text, character for character, and the same timeout). It is kept in memory: a new session, a session opened again and `usher code --continue` all start with nothing allowed.

@@ -7,9 +7,34 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { workingDirectoryKey } from "../src/session-store.ts";
+import { inWorkingDirectory } from "../src/terminal.ts";
 import { tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
+
+test("a session whose file names another directory is opened in the working directory, its conversation kept", async (t) => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const base = tempDir("terminal-cwd");
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const [here, there, store] = ["here", "there", "store"].map((name) => path.join(base, name));
+  for (const dir of [here, there]) fs.mkdirSync(dir);
+  const made = SessionManager.create(there, store);
+  made.appendMessage({ role: "user", content: "asked there", timestamp: Date.now() });
+  const file = made.getSessionFile()!;
+
+  const moved = inWorkingDirectory(SessionManager, SessionManager.open(file, store), here);
+  assert.equal(moved.getCwd(), path.resolve(here));
+  assert.equal(moved.getSessionFile(), file);
+  assert.equal(moved.buildSessionContext().messages.length, 1, "the conversation is kept");
+
+  // The same directory, written in another letter case: left as it is.
+  const same = SessionManager.open(file, store, process.platform === "win32" ? here.toUpperCase() : here);
+  assert.equal(inWorkingDirectory(SessionManager, same, here), same);
+
+  // A file naming a directory that no longer exists runs here too.
+  fs.rmSync(there, { recursive: true });
+  assert.equal(inWorkingDirectory(SessionManager, SessionManager.open(file, store), here).getCwd(), path.resolve(here));
+});
 
 test("the terminal interface holds an edit at a menu, rejects and allows it, and follows mode changes by /mode and the shortcut", { timeout: 180_000 }, async (t) => {
   const base = tempDir("terminal");
@@ -86,15 +111,24 @@ test("usher code --continue shows the latest conversation and continues it in as
 
   // A browser session and another directory's coding session, which /resume must not list.
   const firstQuestion = sessions.map((name) => path.join(group, name)).find((file) => fs.readFileSync(file, "utf8").includes("first question"))!;
-  const copyAs = (dir: string, question: string) => {
+  const copyAs = (dir: string, question: string, headerCwd?: string) => {
     const id = "01900000-0000-7000-8000-00000000000" + (question.startsWith("browser") ? "1" : "2");
-    const text = fs.readFileSync(firstQuestion, "utf8").replace(/"id":"[0-9a-f-]{36}"/, `"id":"${id}"`).replaceAll("first question", question);
+    let text = fs.readFileSync(firstQuestion, "utf8").replace(/"id":"[0-9a-f-]{36}"/, `"id":"${id}"`).replaceAll("first question", question);
+    if (headerCwd) {
+      const [header, ...rest] = text.split("\n");
+      text = [JSON.stringify({ ...JSON.parse(header!), cwd: headerCwd }), ...rest].join("\n");
+    }
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, `${id}.jsonl`), text);
     fs.utimesSync(path.join(dir, `${id}.jsonl`), new Date("2026-01-01"), new Date("2026-01-01"));
   };
   copyAs(path.join(usherHome, "pi-agent", "sessions"), "browser question");
-  copyAs(path.join(usherHome, "pi-agent", "coding-sessions", workingDirectoryKey(path.join(base, "elsewhere"))), "other directory question");
+  // Made in `elsewhere`, which holds a file; /import of it runs it here (terminal-continue-fixture.ts).
+  const elsewhere = path.join(base, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, "secret.txt"), "elsewhere\n");
+  fs.writeFileSync(path.join(cwd, "notes.txt"), "here\n");
+  copyAs(path.join(usherHome, "pi-agent", "coding-sessions", workingDirectoryKey(elsewhere)), "other directory question", elsewhere);
 
   const next = await runFixture("continue");
   assert.deepEqual(next.shown, { newest: true, older: false, mode: true }, "the latest session (the one /new started) is shown, in ask mode");
@@ -117,4 +151,5 @@ test("usher code --continue shows the latest conversation and continues it in as
     fs.readdirSync(group).every((name) => !fs.readFileSync(path.join(group, name), "utf8").includes("browser question")),
     "no copy of the browser session in this directory's folder",
   );
+  assert.deepEqual(next.importOther, ["secret.txt"], "the session imported from elsewhere runs here: a read there asks, a read here does not");
 });

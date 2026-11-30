@@ -7,11 +7,13 @@
 //   same command asks again; a model picked by /model answers the next turn; /login to GitHub
 //   Copilot ends in Usher's refusal, the account sign-ins offered are Usher's only, and no account
 //   sign-in flow ran (each is a stub that records); /resume lists this directory's sessions only;
-//   /import of a browser session is refused.
+//   /import of a browser session is refused; a coding session made in ../elsewhere, once imported,
+//   runs here: a read of ../elsewhere/secret.txt asks and one of notes.txt here does not.
 // Every connection that is not local is recorded and refused.
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { workingDirectoryKey } from "../src/session-store.ts";
 import { KEY, ScriptedTerminal, sleep } from "./scripted-terminal.ts";
 
 const reportFile = process.argv[2]!;
@@ -43,11 +45,28 @@ const by = (message: (model: string) => ReturnType<typeof fauxAssistantMessage>)
   answeredBy.push(model.id);
   return message(model.id);
 };
+const elsewhere = path.join(path.dirname(process.cwd()), "elsewhere");
+const read = (file: string, id: string) => fauxAssistantMessage([fauxToolCall("read", { path: file }, { id })], { stopReason: "toolUse" });
 faux.setResponses(
   run === "first"
     ? [fauxAssistantMessage("OLD CONVERSATION"), shell("p1"), shell("p2"), fauxAssistantMessage("NEWEST CONVERSATION")]
-    : [by(() => shell("p3")), by((model) => fauxAssistantMessage(`ANSWER FROM ${model}`))],
+    : [
+        by(() => shell("p3")),
+        by((model) => fauxAssistantMessage(`ANSWER FROM ${model}`)),
+        read(path.join(elsewhere, "secret.txt"), "r1"),
+        read(path.join(process.cwd(), "notes.txt"), "r2"),
+        fauxAssistantMessage("READS DONE"),
+      ],
 );
+
+/** Waits until the screen since `since` shows one of `texts`; returns the first one shown. */
+async function waitForAny(texts: string[], since: number, ms = 30_000): Promise<string> {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
+    const shown = texts.find((text) => terminal.shows(text, since));
+    if (shown) return shown;
+  }
+  throw new Error(`none of ${texts.join(", ")} shown`);
+}
 
 /** The account sign-in flows that were started, by provider: each is a stub that records. */
 const flowsStarted: string[] = [];
@@ -154,6 +173,30 @@ try {
     await terminal.keys(KEY.enter); // Yes
     await terminal.waitFor("Import cancelled", since);
     seen.importBrowser = terminal.text().slice(since).replace(/\s+/g, " ").match(/Usher does not import [^.]*\./)?.[0];
+
+    // /import of the coding session made in ../elsewhere: it runs here, whatever its file says.
+    const otherGroup = path.join(process.env.USHER_HOME!, "pi-agent", "coding-sessions", workingDirectoryKey(elsewhere));
+    since = terminal.mark();
+    await terminal.submit(`/import ${path.join(otherGroup, fs.readdirSync(otherGroup)[0]!)}`);
+    await terminal.waitFor("Replace current session", since);
+    await sleep(300);
+    await terminal.keys(KEY.enter); // Yes
+    await terminal.waitFor("Session imported from", since);
+    await sleep(300);
+    // The model reads ../elsewhere/secret.txt, then notes.txt here: the file each menu names is
+    // recorded, and each read is allowed once.
+    const askedAbout: string[] = [];
+    since = terminal.mark();
+    await terminal.submit("read both");
+    while ((await waitForAny(["Allow read?", "READS DONE"], since)) !== "READS DONE" && askedAbout.length < 2) {
+      await sleep(300);
+      const menu = terminal.text().slice(since);
+      const named = menu.slice(menu.indexOf("Allow read?"));
+      askedAbout.push(["secret.txt", "notes.txt"].find((name) => named.includes(name)) ?? named.slice(0, 200));
+      since = terminal.mark();
+      await terminal.keys(KEY.enter); // Allow once
+    }
+    seen.importOther = askedAbout;
   }
 } catch (error) {
   seen.failed = String((error as Error)?.stack ?? error);
