@@ -41,6 +41,7 @@ import {
 } from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
 import { shellTools } from "./shell-env.ts";
+import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
 import {
   envValueRedactor,
@@ -155,7 +156,8 @@ function loadPi() {
 
 /**
  * Build a Pi session for `profile` that loads nothing implicitly from disk: no extensions,
- * skills, prompt templates, themes, context files, settings or system prompt files.
+ * skills, prompt templates, themes, settings or system prompt files, and of the context files
+ * only the project's instruction files when the profile asks for them.
  */
 async function createPiSession(
   options: AdapterOptions,
@@ -184,7 +186,12 @@ async function createPiSession(
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    noContextFiles: true,
+    // Pi finds the context files of the working directory, its ancestors and its agent directory:
+    // only the first two are kept.
+    noContextFiles: profile.instructionFiles === "none",
+    agentsFilesOverride: ({ agentsFiles }) => ({
+      agentsFiles: profile.instructionFiles === "none" ? [] : projectInstructionFiles(agentsFiles, cwd, options.agentDir),
+    }),
     systemPrompt: ownPrompt,
     appendSystemPrompt: [],
     systemPromptOverride: () => ownPrompt || undefined,

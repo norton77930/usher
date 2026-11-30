@@ -31,6 +31,14 @@ export interface SessionStoreLayout {
   groupByWorkingDirectory: boolean;
 }
 
+/**
+ * Which instruction files reach the model. `none`: no file. `project`: the context files Pi finds
+ * in the session's working directory and each folder above it (in each folder the first of
+ * `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`; outermost folder
+ * first), never the one in Pi's agent directory.
+ */
+export type InstructionFiles = "none" | "project";
+
 export interface Profile {
   /** Stable identifier, for example `browser`. */
   id: string;
@@ -42,6 +50,8 @@ export interface Profile {
   /** Where the session's other tools come from. */
   toolSources: readonly ToolSource[];
   systemPrompt: SystemPrompt;
+  /** Which instruction files (AGENTS.md, CLAUDE.md) are added to the system prompt. */
+  instructionFiles: InstructionFiles;
   /** The modes returned by `session/new`; `currentModeId` is the mode a new session starts in. */
   modes: SessionModeState;
   /**
@@ -76,6 +86,7 @@ export const browserProfile: Profile = {
   builtinTools: [],
   toolSources: ["acp-mcp-servers"],
   systemPrompt: { kind: "own", text: BROWSER_SYSTEM_PROMPT },
+  instructionFiles: "none",
   // The ids Hallpass 0.26.3 maps its panel's strict / agent-review modes to for claude-code
   // (packages/agent-host/src/broker/agents.ts:140-216).
   modes: {
@@ -105,6 +116,7 @@ export const codingProfile: Profile = {
   builtinTools: ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"],
   toolSources: ["acp-mcp-servers"],
   systemPrompt: { kind: "pi-default", addendum: CODING_PROMPT_ADDENDUM },
+  instructionFiles: "project",
   modes: {
     currentModeId: "ask",
     availableModes: [
