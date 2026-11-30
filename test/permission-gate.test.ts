@@ -118,6 +118,15 @@ test("in the coding profile a mode id it does not list asks for every tool, read
   }
 });
 
+test("in the coding profile, a gate given no working directory asks for every file tool call that names a path, except in full auto", async () => {
+  const gate = createPermissionGate(codingProfile);
+  for (const [modeId, expected] of [["ask", 1], ["auto-edit", 1], ["full-auto", 0]] as const) {
+    const { ask, asked } = askerAnswering("allow-once");
+    await gate.decide({ id: "call-1", toolName: "read", input: { path: "notes.txt" } }, { modeId, ask, cancelled: new AbortController().signal });
+    assert.equal(asked.length, expected, modeId);
+  }
+});
+
 test("an asker that fails makes the decision fail", async () => {
   const gate = createPermissionGate(browserProfile);
   const ask: AskUser = async () => {

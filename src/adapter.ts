@@ -940,7 +940,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       id: pi.sessionId,
       pi,
       modeId: profile.modes.currentModeId,
-      gate: createPermissionGate(profile),
+      gate: createPermissionGate(profile, { workingDirectory: cwd }),
       updates,
       offer,
       redact: envValueRedactor(mcpServers),

@@ -5,11 +5,13 @@
 //
 // Where later work plugs in:
 // - decideWithoutAsking(): rules that settle a call without asking. By tool kind (toolKind(), and
-//   the profile's runWithoutAsking for the mode) today; by path later.
+//   the profile's runWithoutAsking for the mode), and by path: a file tool call whose target is
+//   outside the working directory asks (working-directory.ts).
 // - PermissionChoice / choicesFor(): what a permission request offers for a given call.
 // - PermissionGate: one per session, so per-session state (what the session allowed) lives here.
 import type { ExtensionFactory, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import type { Profile, ToolKind } from "./profile.ts";
+import { staysInWorkingDirectory } from "./working-directory.ts";
 
 /** A tool call as the gate sees it: Pi's call id, the tool's name and the call's arguments. */
 export interface GatedToolCall {
@@ -94,21 +96,37 @@ export function toolKind(toolName: string): ToolKind | undefined {
   return undefined;
 }
 
+/** What a session's gate knows besides its profile. */
+export interface PermissionGateOptions {
+  /**
+   * The session's working directory. A file tool call whose target lies outside it asks, unless
+   * the mode lets every tool call run. Unset: every file tool call that names a path asks.
+   */
+  workingDirectory?: string;
+}
+
 /** The permission gate of one session of `profile`. */
-export function createPermissionGate(profile: Profile): PermissionGate {
-  /** A decision reached without asking, or `ask`: from what the profile lets `modeId` run. */
-  function decideWithoutAsking(call: GatedToolCall, modeId: string): "run" | "ask" {
+export function createPermissionGate(profile: Profile, { workingDirectory }: PermissionGateOptions = {}): PermissionGate {
+  /**
+   * A decision reached without asking, or `ask`: from what the profile lets `modeId` run, and,
+   * for a file tool call, from whether its target is inside the working directory.
+   */
+  async function decideWithoutAsking(call: GatedToolCall, modeId: string): Promise<"run" | "ask"> {
     // Own keys only: a mode id such as `constructor` names no mode.
     const runs = Object.hasOwn(profile.runWithoutAsking, modeId) ? profile.runWithoutAsking[modeId] : undefined;
     if (runs === "all") return "run";
     const kind = toolKind(call.toolName);
-    return Array.isArray(runs) && kind !== undefined && runs.includes(kind) ? "run" : "ask";
+    if (!(Array.isArray(runs) && kind !== undefined && runs.includes(kind))) return "ask";
+    return (await staysInWorkingDirectory(call.toolName, call.input, workingDirectory)) ? "run" : "ask";
   }
 
   return {
     async decide(call, { modeId, ask, cancelled }) {
       if (cancelled.aborted) return "cancelled";
-      if (decideWithoutAsking(call, modeId) === "run") return "run";
+      const unasked = await decideWithoutAsking(call, modeId);
+      // Judging a path takes file system calls: the turn may have been cancelled meanwhile.
+      if (cancelled.aborted) return "cancelled";
+      if (unasked === "run") return "run";
       const answer = await unlessAborted(ask({ call, choices: ASK_CHOICES }, cancelled), cancelled);
       // Whatever the user answered, an answer after the cancel does not let the call run.
       if (cancelled.aborted) return "cancelled";
