@@ -7,7 +7,7 @@ import path from "node:path";
 import { afterEach, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import { browserProfile, codingProfile, type Profile } from "../src/profile.ts";
-import { latestCodingSession } from "../src/session-store.ts";
+import { latestCodingSession, latestStoredCodingSession, newSessionDir } from "../src/session-store.ts";
 import { fauxAssistantMessage, startHarness, tempDir, type Harness } from "./harness.ts";
 
 // Pi's grep and find download ripgrep and fd when they are missing: keep the suite offline.
@@ -161,6 +161,33 @@ test("the latest coding session of a working directory is found, and another dir
   assert.equal(latestCodingSession(agentDir, other), elsewhere);
   assert.equal(latestCodingSession(agentDir, dir("empty")), undefined);
   assert.equal(latestCodingSession(dir("fresh-home"), project), undefined);
+});
+
+test("a session Pi writes from inside the terminal interface (/new, /fork: a timestamped file name) is found as the latest of its directory", async () => {
+  const agentDir = dir("usher-home");
+  const project = dir("project");
+  const other = dir("other");
+  const older = await codingSession(agentDir, project, "older");
+  touchCodingSession(agentDir, older, new Date("2026-01-01T00:00:01Z"));
+  // Written as Pi's /new writes it: SessionManager.create in the session's own folder.
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const write = (cwd: string, text: string) => {
+    const store = SessionManager.create(cwd, newSessionDir(agentDir, codingProfile.sessionStore, cwd));
+    store.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+    store.appendMessage(fauxAssistantMessage(`Answer to ${text}`));
+    return store;
+  };
+  const fromInside = write(project, "newest");
+  write(other, "elsewhere");
+  assert.match(path.basename(fromInside.getSessionFile()!), /^\d{4}-\d{2}-\d{2}T[\d-]+Z_[0-9a-f-]+\.jsonl$/, "Pi's own file name");
+  // A file that is not a session file is never taken.
+  fs.writeFileSync(path.join(path.dirname(fromInside.getSessionFile()!), "notes.jsonl"), "");
+
+  assert.equal(latestCodingSession(agentDir, project), fromInside.getSessionId());
+  assert.deepEqual(latestStoredCodingSession(agentDir, project), { id: fromInside.getSessionId(), file: fromInside.getSessionFile() });
+  touchCodingSession(agentDir, older, new Date(Date.now() + 60_000));
+  assert.equal(latestCodingSession(agentDir, project), older);
+  assert.equal(latestStoredCodingSession(agentDir, dir("empty")), undefined);
 });
 
 test("a working directory is the same whatever its spelling: a link to it, or other letter case on Windows", async () => {

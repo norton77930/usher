@@ -69,12 +69,20 @@ test("usher code without a terminal prints one line to stderr, exits non-zero an
 });
 
 test("usher code with an argument it does not take prints one line naming none of it and exits non-zero", async (t) => {
-  for (const args of [["code", "--continue"], ["code", "sk-typed-in-the-wrong-place"]]) {
+  for (const args of [["code", "sk-typed-in-the-wrong-place"], ["code", "--continue", "sk-typed-in-the-wrong-place"], ["code", "--Continue"], ["code", "-c"]]) {
     const run = await usher(t, args);
     assert.notEqual(run.code, 0, `exit code for ${args.join(" ")}; stderr:\n${run.stderr}`);
     assert.equal(run.stdout, "");
-    assert.equal(run.stderr, "usher: usher code takes no arguments.\n", args.join(" "));
+    assert.equal(run.stderr, "usher: usher code takes no argument other than --continue.\n", args.join(" "));
   }
+});
+
+test("usher code --continue is taken, and without a terminal stops with the same one line and loads no terminal code", async (t) => {
+  const run = await usher(t, ["code", "--continue"]);
+  assert.notEqual(run.code, 0, `exit code; stderr:\n${run.stderr}`);
+  assert.equal(run.stdout, "");
+  assert.equal(run.stderr, "usher: usher code needs a terminal: run it in a terminal, not with its input or output piped or redirected.\n");
+  assert.deepEqual(run.loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
 });
 
 test("usher with no arguments serves ACP without loading the terminal interface's code", async (t) => {
