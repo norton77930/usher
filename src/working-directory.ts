@@ -6,7 +6,8 @@
 // read, resolveReadPathAsync in dist/core/tools/path-utils.js and dist/utils/paths.js), then
 // through links (the real path), and compared with the working directory's real path. A target
 // that does not exist yet is judged by its nearest existing ancestor. Folders the caller names as
-// always outside (Usher's home, the sign-in file's folder) count as outside wherever they are.
+// always outside (Usher's home, the sign-in file's folder) count as outside wherever they are, and
+// so does a search (grep, find) whose root contains one of them.
 import { constants } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -28,12 +29,20 @@ const PATH_FIELD: Readonly<Record<string, string>> = {
   write: "path",
 };
 
+/**
+ * The file tools that read beneath their target: Pi's grep and find search every folder under it,
+ * hidden ones included (`--hidden`). ls lists one level (names only) and read of a folder reads
+ * nothing, so neither reveals what lies beneath a folder it names.
+ */
+const SEARCHES_BENEATH: ReadonlySet<string> = new Set(["grep", "find"]);
+
 const IS_WINDOWS = process.platform === "win32";
 
 /**
  * Whether the call of `toolName` with `input` reads or writes only inside `workingDirectory`, and
  * in none of `alwaysOutside` (absolute paths of folders, such as Usher's home, that count as
- * outside even where the working directory contains them). A tool that is not one of Pi's file
+ * outside even where the working directory contains them). A search (grep, find) whose root
+ * contains one of `alwaysOutside` does not stay inside either. A tool that is not one of Pi's file
  * tools names no path here: true. Never throws.
  */
 export async function staysInWorkingDirectory(
@@ -43,18 +52,28 @@ export async function staysInWorkingDirectory(
   alwaysOutside: readonly string[] = [],
 ): Promise<boolean> {
   if (!Object.hasOwn(PATH_FIELD, toolName)) return true;
-  const target = input[PATH_FIELD[toolName]];
-  // No path: the tool works in the working directory itself.
-  if (target === undefined || target === "") return true;
+  const searchesBeneath = SEARCHES_BENEATH.has(toolName);
+  let target = input[PATH_FIELD[toolName]];
+  if (target === undefined || target === "") {
+    // No path: the tool works in the working directory itself, which a search judges as `.`, as Pi does.
+    if (!searchesBeneath || alwaysOutside.length === 0) return true;
+    target = ".";
+  }
   if (typeof target !== "string" || workingDirectory === undefined) return false;
   try {
-    return await isInside(target, workingDirectory, toolName === "read", alwaysOutside);
+    return await isInside(target, workingDirectory, toolName === "read", searchesBeneath, alwaysOutside);
   } catch {
     return false;
   }
 }
 
-async function isInside(target: string, workingDirectory: string, isRead: boolean, alwaysOutside: readonly string[]): Promise<boolean> {
+async function isInside(
+  target: string,
+  workingDirectory: string,
+  isRead: boolean,
+  searchesBeneath: boolean,
+  alwaysOutside: readonly string[],
+): Promise<boolean> {
   const root = await fsp.realpath(path.resolve(normalizeAsPi(workingDirectory, false)));
   let resolved = resolveAsPi(target, workingDirectory);
   if (isRead) resolved = await readPathAsPi(resolved);
@@ -62,8 +81,22 @@ async function isInside(target: string, workingDirectory: string, isRead: boolea
   if (!within(root, real)) return false;
   for (const folder of alwaysOutside) {
     if (await isIn(folder, resolved, real)) return false;
+    if (searchesBeneath && (await contains(real, folder))) return false;
   }
   return true;
+}
+
+/**
+ * Whether the search root `real` (a real path) is `folder` or one of its ancestors, compared real
+ * path to real path (`folder` that does not exist yet as where it would be, under its nearest
+ * existing ancestor). When `folder` cannot be resolved: true, so the search asks.
+ */
+async function contains(real: string, folder: string): Promise<boolean> {
+  try {
+    return within(real, await realPath(path.resolve(normalizeAsPi(folder, false))));
+  } catch {
+    return true;
+  }
 }
 
 /**
