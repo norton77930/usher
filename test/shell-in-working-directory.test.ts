@@ -83,6 +83,58 @@ function withoutProgramFilesGitIn(dir: string, script: string, env: NodeJS.Proce
   }
 }
 
+/**
+ * What one call of Usher's `bash` tool and one `!` command of the terminal interface (its
+ * `user_bash` runner) give, run in a child process in `dir` without Git Bash in Program Files.
+ */
+function bashCallsIn(dir: string): { tool: string; user: string } {
+  const script = `
+    const { shellTools, userShellExtension } = await import(${JSON.stringify(SHELL_ENV)});
+    const runtime = { getProviders: () => [] };
+    const seen = {};
+    const bash = (await shellTools(process.cwd(), runtime, {})).find((tool) => tool.name === "bash");
+    try {
+      const result = await bash.execute("call", { command: "echo ${MARKER}" }, undefined, undefined, undefined);
+      seen.tool = "result: " + result.content.map((part) => part.text).join("");
+    } catch (error) {
+      seen.tool = "error: " + error.message;
+    }
+    let runner;
+    (await userShellExtension(runtime))({ on: (event, handler) => event === "user_bash" && (runner = handler) });
+    let output = "";
+    try {
+      const { exitCode } = await runner().operations.exec("echo ${MARKER}", process.cwd(), { onData: (data) => (output += data) });
+      seen.user = "exit " + exitCode + ": " + output;
+    } catch (error) {
+      seen.user = "error: " + error.message;
+    }
+    console.log(JSON.stringify(seen));
+  `;
+  return withoutProgramFilesGitIn(dir, script) as { tool: string; user: string };
+}
+
+test("without Git Bash in Program Files, a bash.exe in the working directory is not run by the bash tool or a ! command", windows, (t) => {
+  const dir = tempDir("bash-in-cwd");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Without the file: both run in the bash `where` finds, the path that was checked.
+  const before = bashCallsIn(dir);
+  if (/No bash shell found/.test(before.tool)) {
+    t.skip("no bash on PATH: Pi has no bash to find without Program Files");
+    return;
+  }
+  assert.match(before.tool, new RegExp(`^result: ${MARKER}`));
+  assert.match(before.user, new RegExp(`^exit 0: ${MARKER}`));
+
+  fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(dir, "bash.exe"));
+  const seen = bashCallsIn(dir);
+
+  // Refused before anything ran: no output of the copy precedes the line.
+  const refused = /^error: Usher does not run a shell found in the working directory: .*\\bash\.exe$/i;
+  assert.match(seen.tool, refused);
+  assert.match(seen.user, refused);
+});
+
 test("an API key stored as a command is not resolved with a bash found in the working directory, and the refusal is noted", windows, (t) => {
   const dir = tempDir("command-key");
   const agentDir = tempDir("command-key-agent");
