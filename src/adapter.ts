@@ -43,6 +43,8 @@ import { usherVersion } from "./version.ts";
 import { shellTools } from "./shell-env.ts";
 import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
+import { usherHome } from "./paths.ts";
+import { piConfigModule } from "./pi-internals.ts";
 import {
   envValueRedactor,
   MCP_CALL_TIMEOUT_SECONDS,
@@ -370,6 +372,18 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
     const sessionUpdate = role === "user" ? "user_message_chunk" : "agent_message_chunk";
     return shown[index].map((block) => ({ sessionUpdate, content: block }));
   });
+}
+
+/**
+ * The folders the permission gate judges outside the working directory even where it contains
+ * them, so a file tool call into one asks (in every mode that asks): Usher's home (its session stores
+ * and Pi agent directory), the Pi agent directory this adapter was given, and Pi's agent
+ * directory as Pi resolves it, which holds the sign-in file (sign-ins.ts reads
+ * `<Pi agent dir>/auth.json`).
+ */
+async function usherOwnFolders(agentDir: string): Promise<string[]> {
+  const { getAgentDir } = await piConfigModule();
+  return [usherHome(), agentDir, getAgentDir()];
 }
 
 /** Connects the Pi extensions of a session to its running prompt, if one is running. */
@@ -919,6 +933,8 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     model: Model<Api> | undefined,
   ): Promise<UsherSession> {
     const runtime = await modelRuntime();
+    // Before anything is started that would have to be stopped if this failed.
+    const alwaysOutside = await usherOwnFolders(options.agentDir);
     const mcp = sessionMcpServers(mcpServers, {
       callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
       startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
@@ -945,7 +961,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       id: pi.sessionId,
       pi,
       modeId: profile.modes.currentModeId,
-      gate: createPermissionGate(profile, { workingDirectory: cwd }),
+      gate: createPermissionGate(profile, { workingDirectory: cwd, alwaysOutside }),
       updates,
       offer,
       redact: envValueRedactor(mcpServers),

@@ -111,10 +111,16 @@ export interface PermissionGateOptions {
    * the mode lets every tool call run. Unset: every file tool call that names a path asks.
    */
   workingDirectory?: string;
+  /**
+   * Absolute paths of folders a file tool call may not reach without asking even where the
+   * working directory contains them: Usher's home and the folder of the sign-in file. A target in
+   * one (after links are resolved, compared as with the working directory) counts as outside it.
+   */
+  alwaysOutside?: readonly string[];
 }
 
 /** The permission gate of one session of `profile`. */
-export function createPermissionGate(profile: Profile, { workingDirectory }: PermissionGateOptions = {}): PermissionGate {
+export function createPermissionGate(profile: Profile, { workingDirectory, alwaysOutside = [] }: PermissionGateOptions = {}): PermissionGate {
   /**
    * The calls the user allowed for the rest of the session, by `sessionKey`. In memory only:
    * a new gate (a new session, or a stored one loaded again) starts empty.
@@ -140,7 +146,7 @@ export function createPermissionGate(profile: Profile, { workingDirectory }: Per
     if (key !== undefined && allowedForSession.has(key)) return "run";
     const kind = toolKind(call.toolName);
     if (!(Array.isArray(runs) && kind !== undefined && runs.includes(kind))) return "ask";
-    return (await staysInWorkingDirectory(call.toolName, call.input, workingDirectory)) ? "run" : "ask";
+    return (await staysInWorkingDirectory(call.toolName, call.input, workingDirectory, alwaysOutside)) ? "run" : "ask";
   }
 
   return {

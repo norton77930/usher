@@ -5,7 +5,8 @@
 // A call's target is resolved the way Pi 1.5.2's file tools resolve it (resolveToCwd and, for
 // read, resolveReadPathAsync in dist/core/tools/path-utils.js and dist/utils/paths.js), then
 // through links (the real path), and compared with the working directory's real path. A target
-// that does not exist yet is judged by its nearest existing ancestor.
+// that does not exist yet is judged by its nearest existing ancestor. Folders the caller names as
+// always outside (Usher's home, the sign-in file's folder) count as outside wherever they are.
 import { constants } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -30,27 +31,54 @@ const PATH_FIELD: Readonly<Record<string, string>> = {
 const IS_WINDOWS = process.platform === "win32";
 
 /**
- * Whether the call of `toolName` with `input` reads or writes only inside `workingDirectory`.
- * A tool that is not one of Pi's file tools names no path here: true. Never throws.
+ * Whether the call of `toolName` with `input` reads or writes only inside `workingDirectory`, and
+ * in none of `alwaysOutside` (absolute paths of folders, such as Usher's home, that count as
+ * outside even where the working directory contains them). A tool that is not one of Pi's file
+ * tools names no path here: true. Never throws.
  */
-export async function staysInWorkingDirectory(toolName: string, input: Record<string, unknown>, workingDirectory: string | undefined): Promise<boolean> {
+export async function staysInWorkingDirectory(
+  toolName: string,
+  input: Record<string, unknown>,
+  workingDirectory: string | undefined,
+  alwaysOutside: readonly string[] = [],
+): Promise<boolean> {
   if (!Object.hasOwn(PATH_FIELD, toolName)) return true;
   const target = input[PATH_FIELD[toolName]];
   // No path: the tool works in the working directory itself.
   if (target === undefined || target === "") return true;
   if (typeof target !== "string" || workingDirectory === undefined) return false;
   try {
-    return await isInside(target, workingDirectory, toolName === "read");
+    return await isInside(target, workingDirectory, toolName === "read", alwaysOutside);
   } catch {
     return false;
   }
 }
 
-async function isInside(target: string, workingDirectory: string, isRead: boolean): Promise<boolean> {
+async function isInside(target: string, workingDirectory: string, isRead: boolean, alwaysOutside: readonly string[]): Promise<boolean> {
   const root = await fsp.realpath(path.resolve(normalizeAsPi(workingDirectory, false)));
   let resolved = resolveAsPi(target, workingDirectory);
   if (isRead) resolved = await readPathAsPi(resolved);
-  return within(root, await realPath(resolved));
+  const real = await realPath(resolved);
+  if (!within(root, real)) return false;
+  for (const folder of alwaysOutside) {
+    if (await isIn(folder, resolved, real)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a target (`resolved` as the tool resolves it, `real` its real path) lies in `folder`:
+ * compared real path to real path (`folder` resolved as a target is, so one that does not exist
+ * yet is judged by its nearest existing ancestor). When `folder` cannot be resolved, by the paths
+ * as written: a target under it counts as in it.
+ */
+async function isIn(folder: string, resolved: string, real: string): Promise<boolean> {
+  const lexical = path.resolve(normalizeAsPi(folder, false));
+  try {
+    return within(await realPath(lexical), real);
+  } catch {
+    return within(lexical, resolved) || within(lexical, real);
+  }
 }
 
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
@@ -157,7 +185,7 @@ function checkWindowsPath(target: string): void {
   }
 }
 
-/** Whether the real path `target` is the real path `root` or inside it; case-insensitive on Windows. */
+/** Whether the path `target` is the path `root` or inside it; case-insensitive on Windows. */
 function within(root: string, target: string): boolean {
   const key = (p: string) => (IS_WINDOWS ? p.toLowerCase() : p);
   const rootKey = key(root);
