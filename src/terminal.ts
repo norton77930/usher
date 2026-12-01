@@ -21,7 +21,7 @@
 // - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside), as
 //   Usher (sign-ins.ts USHER_SIGN_IN_IDENTITY).
 // - Nothing names Pi's own program: on leaving, the command shown is Usher's, and only when it
-//   reopens the session left (leaveAsUsher).
+//   reopens the session left; Pi's crash messages name Usher's too (leaveAsUsher).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -137,24 +137,35 @@ export const RESUME_HINT = "To resume this session: usher code --continue";
 export const INSTALL_CHANGED_WARNING =
   "Usher's installation changed while this session was running. Features that load code on demand can fail until you leave and start usher code again.";
 
+/** Usher's wording in place of Pi's resume advice in a crash report: `usher code --continue` opens only the latest session. */
+export const CRASH_RESUME_SAVED = "start usher code again (/resume lists this directory's sessions)";
+export const CRASH_RESUME_UNSAVED = "start usher code";
+
 /** The members of Pi 1.5.2's InteractiveMode (private there) that leaveAsUsher replaces. */
 interface PiLeaving {
   shutdown(options?: { fromSignal?: boolean }): Promise<void>;
   maybeShowInstallChangeWarning(): boolean;
   showWarning(message: string): void;
+  getCrashExtensionHint(error: unknown): string | undefined;
+  crashReportInstructions(): string;
 }
 
 /**
  * Pi names its own program (`pi --session-dir … --session …`) when the user leaves (Ctrl+D, Ctrl+C
- * twice, /quit) and in its warning that the installation changed while it ran; that command does
- * not exist without Pi and would open the session without Usher's rules. Here:
+ * twice, /quit), in its warning that the installation changed while it ran, and in its crash
+ * messages (`pi config`, `pi -ne`, `pi -r`); those commands do not exist without Pi and `pi
+ * --session` would open the session without Usher's rules. Here:
  * - on leaving, Usher prints RESUME_HINT when, and only when, `usher code --continue` opens the
  *   session left: it is saved and is the latest of the working directory (not after /resume of an
  *   older one). Pi's line is then not printed: once the session is disposed, its manager reports
  *   itself unsaved, which is all Pi checks before naming it. Left by a signal, nothing is printed,
- *   as Pi prints nothing then;
+ *   as Pi prints nothing then. Looking the session up never fails the leaving: when the
+ *   sessions cannot be listed, no hint is printed;
  * - the warning is INSTALL_CHANGED_WARNING, shown once, when Pi's own check (`detectInstallChange`)
- *   finds a change.
+ *   finds a change;
+ * - the crash messages keep Pi's account of what failed, without the sentence naming Pi's
+ *   commands (nothing is loaded from disk, so there is nothing for the user to disable), and
+ *   advise starting usher code again.
  */
 export function leaveAsUsher(
   mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>,
@@ -162,24 +173,35 @@ export function leaveAsUsher(
   { agentDir, cwd, detectInstallChange }: { agentDir: string; cwd: string; detectInstallChange: () => unknown },
 ): void {
   const pi = mode as unknown as PiLeaving;
-  for (const name of ["shutdown", "maybeShowInstallChangeWarning", "showWarning"] as const) {
+  for (const name of ["shutdown", "maybeShowInstallChangeWarning", "showWarning", "getCrashExtensionHint", "crashReportInstructions"] as const) {
     if (typeof pi[name] !== "function") throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
   }
 
+  // Pi ignores every shutdown after the first, so only the first says whether this is a quit.
+  let firstShutdown = true;
   let quitting = false;
   const shutdown = pi.shutdown.bind(mode);
   pi.shutdown = (options) => {
-    if (!options?.fromSignal) quitting = true;
+    if (firstShutdown) quitting = !options?.fromSignal;
+    firstShutdown = false;
     return shutdown(options);
   };
   const dispose = host.dispose.bind(host);
   host.dispose = async () => {
     await dispose();
     const manager = host.session.sessionManager;
-    // Pi's quit has stopped the interface before it disposes the session: the line is written below it.
-    const reopened = manager.getSessionFile() !== undefined && latestStoredCodingSession(agentDir, cwd)?.id === manager.getSessionId();
-    if (quitting && process.stdout.isTTY && reopened) process.stdout.write(`${RESUME_HINT}\n`);
-    manager.isPersisted = () => false;
+    try {
+      // Pi's quit has stopped the interface before it disposes the session: the line is written below it.
+      if (quitting && process.stdout.isTTY) {
+        const reopened = manager.getSessionFile() !== undefined && latestStoredCodingSession(agentDir, cwd)?.id === manager.getSessionId();
+        if (reopened) process.stdout.write(`${RESUME_HINT}
+`);
+      }
+    } catch {
+      // A hint is a courtesy: leaving goes on without it.
+    } finally {
+      manager.isPersisted = () => false;
+    }
   };
 
   let warned = false;
@@ -190,6 +212,17 @@ export function leaveAsUsher(
     pi.showWarning(INSTALL_CHANGED_WARNING);
     return true;
   };
+
+  const extensionHint = pi.getCrashExtensionHint.bind(mode);
+  pi.getCrashExtensionHint = (error) => {
+    const hint = extensionHint(error);
+    if (hint === undefined) return undefined;
+    // Pi's hint ends with its advice to disable the extension with its own commands.
+    const account = hint.slice(0, Math.max(0, hint.indexOf(" Try disabling")) || hint.length);
+    return /pi/i.test(account) ? "A loaded extension may be involved." : account;
+  };
+  pi.crashReportInstructions = () =>
+    `To report this crash: ${host.session.sessionFile ? `${CRASH_RESUME_SAVED}, then` : `${CRASH_RESUME_UNSAVED} and`} run /bug. The crash details are attached automatically.`;
 }
 
 /**

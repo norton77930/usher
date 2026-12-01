@@ -6,7 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { workingDirectoryKey } from "../src/session-store.ts";
+import { codingProfile } from "../src/profile.ts";
+import { newSessionDir, workingDirectoryKey } from "../src/session-store.ts";
 import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher } from "../src/terminal.ts";
 import { tempDir } from "./harness.ts";
 
@@ -113,7 +114,8 @@ test("leaving the terminal interface names no Pi command: the latest session get
 test("Pi's warning that the installation changed names Usher, not a Pi command, and is shown once", () => {
   const shown: string[] = [];
   let changed: object | undefined;
-  const mode = { shutdown: async () => {}, maybeShowInstallChangeWarning: () => false, showWarning: (message: string) => shown.push(message) };
+  const mode = leavingFakes(undefined, "id").mode;
+  mode.showWarning = (message: string) => void shown.push(message);
   const host = { dispose: async () => {}, session: {} };
   leaveAsUsher(mode as never, host as never, { agentDir: "unused", cwd: "unused", detectInstallChange: () => changed });
 
@@ -124,7 +126,113 @@ test("Pi's warning that the installation changed names Usher, not a Pi command, 
   assert.deepEqual(shown, [INSTALL_CHANGED_WARNING]);
 });
 
-const CONTINUE_FIXTURE = fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));
+/** A stand-in for Pi's interactive mode and runtime host, as far as leaveAsUsher reaches them; Pi ignores a second shutdown. */
+function leavingFakes(sessionFile: string | undefined, id: string) {
+  let shuttingDown = false;
+  let persisted = true;
+  const mode = {
+    async shutdown(_options?: { fromSignal?: boolean }) {
+      if (shuttingDown) return;
+      shuttingDown = true;
+    },
+    maybeShowInstallChangeWarning: () => false,
+    showWarning: (_message: string) => {},
+    getCrashExtensionHint: (_error: unknown): string | undefined => undefined,
+    crashReportInstructions: () => "",
+  };
+  const sessionManager = { getSessionFile: () => sessionFile, getSessionId: () => id, isPersisted: () => persisted };
+  const host = { dispose: async () => {}, session: { sessionManager, sessionFile } };
+  return { mode, host, sessionManager, persisted: () => persisted, setPersisted: (value: boolean) => (persisted = value) };
+}
+
+/** Runs `body` with stdout reporting itself as a terminal, and returns what it wrote of Usher's resume hint. */
+async function resumeHintsWritten(body: () => Promise<void>): Promise<string[]> {
+  const written: string[] = [];
+  const write = process.stdout.write;
+  const isTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+    if (typeof chunk === "string" && chunk.startsWith("To resume")) {
+      written.push(chunk);
+      return true;
+    }
+    return (write as (...args: unknown[]) => boolean).call(process.stdout, chunk, ...rest);
+  }) as typeof process.stdout.write;
+  Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+  try {
+    await body();
+  } finally {
+    process.stdout.write = write;
+    if (isTTY) Object.defineProperty(process.stdout, "isTTY", isTTY);
+    else delete (process.stdout as { isTTY?: boolean }).isTTY;
+  }
+  return written;
+}
+
+test("leaving never fails because the sessions cannot be listed: dispose resolves, no hint is printed, the session reports itself unsaved", async (t) => {
+  const base = tempDir("terminal-leave");
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const agentDir = path.join(base, "agent");
+  const cwd = path.join(base, "work");
+  // A plain file where the working directory's folder of sessions should be: listing it fails with ENOTDIR.
+  const group = newSessionDir(agentDir, codingProfile.sessionStore, cwd);
+  fs.mkdirSync(path.dirname(group), { recursive: true });
+  fs.writeFileSync(group, "not a folder");
+
+  const fakes = leavingFakes("file.jsonl", "id");
+  leaveAsUsher(fakes.mode as never, fakes.host as never, { agentDir, cwd, detectInstallChange: () => undefined });
+  const hints = await resumeHintsWritten(async () => {
+    await fakes.mode.shutdown();
+    await fakes.host.dispose();
+  });
+  assert.deepEqual(hints, []);
+  assert.equal(fakes.sessionManager.isPersisted(), false);
+});
+
+test("leaving by a signal prints nothing and does not look at the sessions, even when a second, ignored, quit follows", async (t) => {
+  const base = tempDir("terminal-signal");
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const agentDir = path.join(base, "agent");
+  const cwd = path.join(base, "work");
+  const id = "01900000-0000-7000-8000-000000000001";
+  const group = newSessionDir(agentDir, codingProfile.sessionStore, cwd);
+  fs.mkdirSync(group, { recursive: true });
+  const file = path.join(group, `${id}.jsonl`);
+  fs.writeFileSync(file, "");
+
+  const left = async (...shutdowns: Array<{ fromSignal?: boolean } | undefined>) => {
+    const fakes = leavingFakes(file, id);
+    leaveAsUsher(fakes.mode as never, fakes.host as never, { agentDir, cwd, detectInstallChange: () => undefined });
+    const hints = await resumeHintsWritten(async () => {
+      for (const options of shutdowns) await fakes.mode.shutdown(options);
+      await fakes.host.dispose();
+    });
+    assert.equal(fakes.sessionManager.isPersisted(), false);
+    return hints;
+  };
+  assert.deepEqual(await left(undefined), ["To resume this session: usher code --continue\n"], "a quit of the latest session prints the hint");
+  assert.deepEqual(await left({ fromSignal: true }), [], "a signal prints nothing");
+  assert.deepEqual(await left({ fromSignal: true }, undefined), [], "a quit after a signal is ignored by Pi, so it prints nothing");
+});
+
+test("Pi's crash messages shown inside Usher name no Pi command", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  // Pi's own wording, as Pi 1.5.2 writes it.
+  fakes.mode.getCrashExtensionHint = () => "A stack frame came from loaded extension `x`, which may be involved. Try disabling it with `pi config`, or run `pi -ne` to confirm.";
+  fakes.mode.crashReportInstructions = () => "To report this crash: run `pi -r` to resume the session, then run /bug.";
+  leaveAsUsher(fakes.mode as never, fakes.host as never, { agentDir: "unused", cwd: "unused", detectInstallChange: () => undefined });
+
+  const shown = [fakes.mode.getCrashExtensionHint(new Error("x")), fakes.mode.crashReportInstructions()];
+  assert.match(shown[0] ?? "", /loaded extension `x`/, "the extension named is kept");
+  assert.match(shown[1] ?? "", /usher code/);
+  for (const text of shown) assert.doesNotMatch(text ?? "", /\bpi\b/i, text);
+  // Pi has no hint to give, and the session was never saved: no hint, and no resume advice.
+  const none = leavingFakes(undefined, "id");
+  leaveAsUsher(none.mode as never, none.host as never, { agentDir: "unused", cwd: "unused", detectInstallChange: () => undefined });
+  assert.equal(none.mode.getCrashExtensionHint(new Error("x")), undefined);
+  assert.doesNotMatch(none.mode.crashReportInstructions(), /\bpi\b/i);
+});
+
+const CONTINUE_FIXTURE =fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));
 
 test("usher code --continue shows the latest conversation and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
   const base = tempDir("terminal-continue");
