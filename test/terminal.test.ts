@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { workingDirectoryKey } from "../src/session-store.ts";
-import { inWorkingDirectory } from "../src/terminal.ts";
+import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher } from "../src/terminal.ts";
 import { tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
@@ -75,6 +75,53 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   // The session is named as Pi names those it starts (<timestamp>_<id>.jsonl), in the working directory's folder.
   assert.ok(seen.usherPiDirFiles.some((file: string) => /^coding-sessions\/work-[0-9a-f]+\/[\dT-]+Z_[0-9a-f-]+\.jsonl$/.test(file)), seen.usherPiDirFiles.join(", "));
   assert.ok(!fs.existsSync(path.join(home, ".pi")), "nothing under ~/.pi");
+});
+
+const QUIT_FIXTURE = fileURLToPath(new URL("./terminal-quit-fixture.ts", import.meta.url));
+
+test("leaving the terminal interface names no Pi command: the latest session gets usher code --continue, another session nothing", { timeout: 180_000 }, async (t) => {
+  const base = tempDir("terminal-quit");
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const leave = async (run: "latest" | "older") => {
+    const home = path.join(base, run, "home");
+    const cwd = path.join(base, run, "work");
+    for (const dir of [home, cwd]) fs.mkdirSync(dir, { recursive: true });
+    const child = spawn(process.execPath, [QUIT_FIXTURE, run], {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    t.after(() => child.kill("SIGKILL"));
+    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    assert.equal(code, 0, `${run}: exit ${code}; stderr:\n${stderr}`);
+    return stdout.replace(/\x1b\[[0-9;]*m/g, "");
+  };
+
+  const latest = await leave("latest");
+  assert.doesNotMatch(latest, /\bpi\b.*--session/, "no Pi command");
+  assert.equal(latest.trim(), "To resume this session: usher code --continue");
+
+  const older = await leave("older");
+  assert.doesNotMatch(older, /\bpi\b.*--session/, "no Pi command");
+  assert.equal(older.trim(), "", "nothing claims to resume a session --continue would not open");
+});
+
+test("Pi's warning that the installation changed names Usher, not a Pi command, and is shown once", () => {
+  const shown: string[] = [];
+  let changed: object | undefined;
+  const mode = { shutdown: async () => {}, maybeShowInstallChangeWarning: () => false, showWarning: (message: string) => shown.push(message) };
+  const host = { dispose: async () => {}, session: {} };
+  leaveAsUsher(mode as never, host as never, { agentDir: "unused", cwd: "unused", detectInstallChange: () => changed });
+
+  assert.equal(mode.maybeShowInstallChangeWarning(), false, "no change: nothing shown");
+  changed = { kind: "removed" };
+  assert.equal(mode.maybeShowInstallChangeWarning(), true);
+  assert.equal(mode.maybeShowInstallChangeWarning(), true);
+  assert.deepEqual(shown, [INSTALL_CHANGED_WARNING]);
 });
 
 const CONTINUE_FIXTURE = fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));

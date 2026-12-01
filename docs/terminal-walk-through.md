@@ -67,7 +67,7 @@ The `Get-Item` line makes `$walk` the long path: in Windows PowerShell 5.1 a `TE
 11. **`!command` runs without provider keys.** Type `!echo "[$GEMINI_API_KEY] [$USHER_WALK_VISIBLE] [$PI_PACKAGE_DIR]"`.
     Expect `[] [yes] []`: the key variable and `PI_PACKAGE_DIR` are gone, the other variable reached the command.
 
-12. **`--continue` shows the earlier conversation.** Leave with Ctrl+D on an empty input line. Run `usher code --continue`. Expect the conversation of steps 3 to 11 on screen, `mode: ask` in the footer (also if you left in another mode), and step 6's command asking again: type `Run the shell command: echo usher-walk-two` and expect a menu. Choose `Reject` and leave.
+12. **`--continue` shows the earlier conversation.** Leave with Ctrl+D on an empty input line. Expect the line `To resume this session: usher code --continue` and no command naming `pi`. Run `usher code --continue`. Expect the conversation of steps 3 to 11 on screen, `mode: ask` in the footer (also if you left in another mode), and step 6's command asking again: type `Run the shell command: echo usher-walk-two` and expect a menu. Choose `Reject` and leave.
 
 13. **A session imported from another directory runs here.** Make a coding session in another directory:
 

@@ -20,6 +20,8 @@
 //   directory its file names (inWorkingDirectory).
 // - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside), as
 //   Usher (sign-ins.ts USHER_SIGN_IN_IDENTITY).
+// - Nothing names Pi's own program: on leaving, the command shown is Usher's, and only when it
+//   reopens the session left (leaveAsUsher).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +37,7 @@ import type {
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
 import { defaultModel } from "./model-options.ts";
 import { usherHome } from "./paths.ts";
+import { piConfigModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
 import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
@@ -121,7 +124,72 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   const first = await build({ cwd, agentDir, sessionManager: firstSession(pi.SessionManager, agentDir, cwd, continueLatest) });
   const host = new pi.AgentSessionRuntime(first.session, first.services, build);
   refuseBrowserImports(host, path.join(agentDir, browserProfile.sessionStore.dir));
-  await new pi.InteractiveMode(host, { terminal }).run();
+  const mode = new pi.InteractiveMode(host, { terminal });
+  const { detectInstallChange } = await piConfigModule("detectInstallChange");
+  leaveAsUsher(mode, host, { agentDir, cwd, detectInstallChange });
+  await mode.run();
+}
+
+/** What Usher prints when the user leaves the latest session of the working directory. */
+export const RESUME_HINT = "To resume this session: usher code --continue";
+
+/** Usher's warning in place of Pi's when the installation it runs from changed while it ran. */
+export const INSTALL_CHANGED_WARNING =
+  "Usher's installation changed while this session was running. Features that load code on demand can fail until you leave and start usher code again.";
+
+/** The members of Pi 1.5.2's InteractiveMode (private there) that leaveAsUsher replaces. */
+interface PiLeaving {
+  shutdown(options?: { fromSignal?: boolean }): Promise<void>;
+  maybeShowInstallChangeWarning(): boolean;
+  showWarning(message: string): void;
+}
+
+/**
+ * Pi names its own program (`pi --session-dir … --session …`) when the user leaves (Ctrl+D, Ctrl+C
+ * twice, /quit) and in its warning that the installation changed while it ran; that command does
+ * not exist without Pi and would open the session without Usher's rules. Here:
+ * - on leaving, Usher prints RESUME_HINT when, and only when, `usher code --continue` opens the
+ *   session left: it is saved and is the latest of the working directory (not after /resume of an
+ *   older one). Pi's line is then not printed: once the session is disposed, its manager reports
+ *   itself unsaved, which is all Pi checks before naming it. Left by a signal, nothing is printed,
+ *   as Pi prints nothing then;
+ * - the warning is INSTALL_CHANGED_WARNING, shown once, when Pi's own check (`detectInstallChange`)
+ *   finds a change.
+ */
+export function leaveAsUsher(
+  mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>,
+  host: Pick<AgentSessionRuntime, "dispose" | "session">,
+  { agentDir, cwd, detectInstallChange }: { agentDir: string; cwd: string; detectInstallChange: () => unknown },
+): void {
+  const pi = mode as unknown as PiLeaving;
+  for (const name of ["shutdown", "maybeShowInstallChangeWarning", "showWarning"] as const) {
+    if (typeof pi[name] !== "function") throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
+  }
+
+  let quitting = false;
+  const shutdown = pi.shutdown.bind(mode);
+  pi.shutdown = (options) => {
+    if (!options?.fromSignal) quitting = true;
+    return shutdown(options);
+  };
+  const dispose = host.dispose.bind(host);
+  host.dispose = async () => {
+    await dispose();
+    const manager = host.session.sessionManager;
+    // Pi's quit has stopped the interface before it disposes the session: the line is written below it.
+    const reopened = manager.getSessionFile() !== undefined && latestStoredCodingSession(agentDir, cwd)?.id === manager.getSessionId();
+    if (quitting && process.stdout.isTTY && reopened) process.stdout.write(`${RESUME_HINT}\n`);
+    manager.isPersisted = () => false;
+  };
+
+  let warned = false;
+  pi.maybeShowInstallChangeWarning = () => {
+    if (warned) return true;
+    if (!detectInstallChange()) return false;
+    warned = true;
+    pi.showWarning(INSTALL_CHANGED_WARNING);
+    return true;
+  };
 }
 
 /**

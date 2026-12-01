@@ -26,9 +26,9 @@ export async function piAuthStorageModule(name: "AuthStorage" | "ReadOnlyAuthSto
   return checked(await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js"), "./core/auth-storage.js", name);
 }
 
-/** Pi's `config.js`, checked to export `getAgentDir`. */
-export async function piConfigModule(): Promise<ConfigModule> {
-  return checked(await import("../node_modules/@earendil-works/pi-coding-agent/dist/config.js"), "./config.js", "getAgentDir");
+/** Pi's `config.js`, checked to export `name` (`getAgentDir` unless named). */
+export async function piConfigModule(name: "getAgentDir" | "detectInstallChange" = "getAgentDir"): Promise<ConfigModule> {
+  return checked(await import("../node_modules/@earendil-works/pi-coding-agent/dist/config.js"), "./config.js", name);
 }
 
 /** Pi's `core/resolve-config-value.js`, checked to export `resolveConfigValue` and `isCommandConfigValue`. */

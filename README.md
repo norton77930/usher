@@ -107,7 +107,7 @@ It needs a terminal on both its input and its output. Piped or redirected, it pr
 usher: usher code needs a terminal: run it in a terminal, not with its input or output piped or redirected.
 ```
 
-It takes no argument other than `--continue` (anything else exits 2). Leave it with Ctrl+D on an empty input line, or `/quit`.
+It takes no argument other than `--continue` (anything else exits 2). Leave it with Ctrl+D on an empty input line, or `/quit`. When the session you leave is the latest of the directory, Usher prints `To resume this session: usher code --continue`; after `/resume` of an older one it prints nothing, as `--continue` would open another session (reopen the older one with `/resume`).
 
 ### Modes and permission requests
 
