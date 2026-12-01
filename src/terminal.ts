@@ -37,7 +37,7 @@ import type {
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
 import { defaultModel } from "./model-options.ts";
 import { usherHome } from "./paths.ts";
-import { piConfigModule } from "./pi-internals.ts";
+import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
 import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
@@ -124,6 +124,8 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   const first = await build({ cwd, agentDir, sessionManager: firstSession(pi.SessionManager, agentDir, cwd, continueLatest) });
   const host = new pi.AgentSessionRuntime(first.session, first.services, build);
   refuseBrowserImports(host, path.join(agentDir, browserProfile.sessionStore.dir));
+  // Pi's built-in command list is read when the interface is created.
+  quitAsUsher((await piSlashCommandsModule()).BUILTIN_SLASH_COMMANDS as unknown as Parameters<typeof quitAsUsher>[0]);
   const mode = new pi.InteractiveMode(host, { terminal });
   const { detectInstallChange } = await piConfigModule("detectInstallChange");
   leaveAsUsher(mode, host, { agentDir, cwd, detectInstallChange });
@@ -148,6 +150,28 @@ interface PiLeaving {
   showWarning(message: string): void;
   getCrashExtensionHint(error: unknown): string | undefined;
   crashReportInstructions(): string;
+  updateTerminalTitle(): void;
+  uncaughtCrash(error: unknown): void;
+  showStatus(message: string): void;
+  renderProjectTrustWarningIfNeeded(): void;
+  sessionManager: { getCwd(): string; getSessionName(): string | undefined };
+  ui: { terminal: { setTitle(title: string): void } };
+  chatContainer: { children: object[] };
+}
+
+/** The program the user is in, in the places Pi names its own. */
+const PROGRAM_NAME = "usher code";
+const ISSUES_URL = "https://github.com/norton77930/usher/issues";
+
+/**
+ * Pi's description of its `/quit` command names Pi (`Quit pi`). `commands` is Pi's list of built-in
+ * slash commands, which the interface reads when it starts: call this before it is created. Throws
+ * when the list has no `/quit`.
+ */
+export function quitAsUsher(commands: ReadonlyArray<{ name: string; description: string }>): void {
+  const quit = commands.find((command) => command.name === "quit");
+  if (!quit) throw new Error("Pi's /quit command was not found where Usher expects it.");
+  quit.description = `Quit ${PROGRAM_NAME}`;
 }
 
 /**
@@ -165,7 +189,10 @@ interface PiLeaving {
  *   finds a change;
  * - the crash messages keep Pi's account of what failed, without the sentence naming Pi's
  *   commands (nothing is loaded from disk, so there is nothing for the user to disable), and
- *   advise starting usher code again.
+ *   advise starting usher code again and reporting at Usher's issue tracker, not Pi's /bug; the
+ *   hint falls back to a plain sentence when it names the word pi;
+ * - the tab title, the first line of a crash report, the crash noted at the next start and the
+ *   /trust texts name usher code where Pi names its own program (quitAsUsher does the same for /quit).
  */
 export function leaveAsUsher(
   mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>,
@@ -173,7 +200,18 @@ export function leaveAsUsher(
   { agentDir, cwd, detectInstallChange }: { agentDir: string; cwd: string; detectInstallChange: () => unknown },
 ): void {
   const pi = mode as unknown as PiLeaving;
-  for (const name of ["shutdown", "maybeShowInstallChangeWarning", "showWarning", "getCrashExtensionHint", "crashReportInstructions"] as const) {
+  const members = [
+    "shutdown",
+    "maybeShowInstallChangeWarning",
+    "showWarning",
+    "getCrashExtensionHint",
+    "crashReportInstructions",
+    "updateTerminalTitle",
+    "uncaughtCrash",
+    "showStatus",
+    "renderProjectTrustWarningIfNeeded",
+  ] as const;
+  for (const name of members) {
     if (typeof pi[name] !== "function") throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
   }
 
@@ -219,10 +257,54 @@ export function leaveAsUsher(
     if (hint === undefined) return undefined;
     // Pi's hint ends with its advice to disable the extension with its own commands.
     const account = hint.slice(0, Math.max(0, hint.indexOf(" Try disabling")) || hint.length);
-    return /pi/i.test(account) ? "A loaded extension may be involved." : account;
+    return /\bpi\b/i.test(account) ? "A loaded extension may be involved." : account;
   };
   pi.crashReportInstructions = () =>
-    `To report this crash: ${host.session.sessionFile ? `${CRASH_RESUME_SAVED}, then` : `${CRASH_RESUME_UNSAVED} and`} run /bug. The crash details are attached automatically.`;
+    `To report this crash: ${host.session.sessionFile ? `${CRASH_RESUME_SAVED}, then` : `${CRASH_RESUME_UNSAVED} and`} report it at ${ISSUES_URL}. The crash details are attached automatically.`;
+
+  // The tab title, as Pi sets it (its own symbol in place of the program's name).
+  pi.updateTerminalTitle = () => {
+    const folder = path.basename(pi.sessionManager.getCwd());
+    const name = pi.sessionManager.getSessionName();
+    pi.ui.terminal.setTitle(name ? `${PROGRAM_NAME} - ${name} - ${folder}` : `${PROGRAM_NAME} - ${folder}`);
+  };
+
+  // The header of a crash report goes to console.error just before Pi ends the process.
+  const uncaughtCrash = pi.uncaughtCrash.bind(mode);
+  pi.uncaughtCrash = (error) => {
+    const write = console.error;
+    console.error = (...args: unknown[]) => {
+      const [first, ...rest] = args;
+      write.call(console, typeof first === "string" ? first.replace(/^pi exiting due to uncaughtException:/, `${PROGRAM_NAME} exiting due to uncaughtException:`) : first, ...rest);
+    };
+    try {
+      return uncaughtCrash(error);
+    } finally {
+      console.error = write;
+    }
+  };
+
+  // Pi's own words, which name Pi (as the program) and its /bug.
+  const showWarning = pi.showWarning.bind(mode);
+  pi.showWarning = (message) =>
+    showWarning(message.replace(/^pi crashed on /, `${PROGRAM_NAME} crashed on `).replace(/ Run \/bug to report it;/, ` Report it at ${ISSUES_URL};`));
+  const showStatus = pi.showStatus.bind(mode);
+  pi.showStatus = (message) => showStatus(message.startsWith("Saved trust decision:") ? restartUsher(message) : message);
+  const renderTrustWarning = pi.renderProjectTrustWarningIfNeeded.bind(mode);
+  pi.renderProjectTrustWarningIfNeeded = () => {
+    const before = pi.chatContainer.children.length;
+    renderTrustWarning();
+    // Pi builds the warning's text again at each theme change, so the text is changed where it is built.
+    for (const child of pi.chatContainer.children.slice(before)) {
+      const build = (child as { build?: () => string }).build;
+      if (typeof build === "function") (child as { build: () => string }).build = () => restartUsher(build());
+    }
+  };
+}
+
+/** Pi's /trust texts end by telling the user to restart its program, `pi`. */
+function restartUsher(text: string): string {
+  return text.replace(/\b(restart )pi\b/i, `$1${PROGRAM_NAME}`);
 }
 
 /**

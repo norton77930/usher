@@ -11,6 +11,7 @@
 
 type AuthStorageModule = typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/auth-storage.js");
 type ConfigModule = typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/config.js");
+type SlashCommandsModule = typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js");
 type ModelRuntimeModule = typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js");
 type ConfigValueModule = typeof import("../node_modules/@earendil-works/pi-coding-agent/dist/core/resolve-config-value.js");
 
@@ -35,6 +36,11 @@ export async function piConfigModule(name: "getAgentDir" | "detectInstallChange"
 export async function piConfigValueModule(): Promise<ConfigValueModule> {
   const module = await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/resolve-config-value.js");
   return checked(checked(module, "./core/resolve-config-value.js", "resolveConfigValue"), "./core/resolve-config-value.js", "isCommandConfigValue");
+}
+
+/** Pi's `core/slash-commands.js`, checked to export `BUILTIN_SLASH_COMMANDS`. */
+export async function piSlashCommandsModule(): Promise<SlashCommandsModule> {
+  return checked(await import("../node_modules/@earendil-works/pi-coding-agent/dist/core/slash-commands.js"), "./core/slash-commands.js", "BUILTIN_SLASH_COMMANDS");
 }
 
 /** Pi's `core/model-runtime.js`, checked to export `ModelRuntime`. */
