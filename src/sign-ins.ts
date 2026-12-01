@@ -23,6 +23,7 @@ import type {
   ApiKeyAuth,
   ApiKeyCredential,
   AuthContext,
+  AuthInteraction,
   AuthOperationOptions,
   AuthResult,
   Credential,
@@ -121,9 +122,26 @@ export function signInRefusal(providerId: string, type: string): string | undefi
   return `a kind of ${providerId} credential Usher does not know`;
 }
 
+/** Why Usher does not use an API key stored as a command (`!…`), and leaves it unresolved. */
+const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not run";
+
 /**
- * Why Usher does not use this stored `credential` for `providerId` (its kind, or an API key that is
- * a Claude Pro/Max token), or undefined when it does. Names the provider and kind only.
+ * Whether `value` is an API key Pi would take as a command and run to get the key: a value starting
+ * with `!` (Pi's isCommandConfigValue).
+ */
+function isCommandKey(value: unknown): boolean {
+  return typeof value === "string" && value.startsWith("!");
+}
+
+/** What a sign-in that would store an API key as a command for `providerId` is refused with. Quotes no value. */
+function commandKeyRefusalMessage(providerId: string): string {
+  return `Usher does not store a value starting with "!": that is ${COMMAND_KEY_REASON}. Store the key itself, or set ${providerId}'s API key environment variable instead.`;
+}
+
+/**
+ * Why Usher does not use this stored `credential` for `providerId` (its kind, an API key that is a
+ * Claude Pro/Max token, or one stored as a command), or undefined when it does. Names the provider
+ * and kind only.
  */
 export function credentialRefusal(providerId: string, credential: Pick<Credential, "type"> & { key?: unknown }): string | undefined {
   const refusal = signInRefusal(providerId, credential.type);
@@ -131,6 +149,7 @@ export function credentialRefusal(providerId: string, credential: Pick<Credentia
   if (credential.type === "api_key" && typeof credential.key === "string" && isClaudeSubscriptionToken(credential.key)) {
     return `a Claude Pro/Max token stored as an API key, ${CLAUDE_TOKEN_REASON}`;
   }
+  if (credential.type === "api_key" && isCommandKey(credential.key)) return COMMAND_KEY_REASON;
   return undefined;
 }
 
@@ -161,11 +180,16 @@ export class UsherCredentialStore implements CredentialStore {
     return credential && credentialRefusal(providerId, credential) === undefined ? credential : undefined;
   }
 
-  /** Why the stored `entry` is not used, or undefined; an API key is read to look for the token mark. */
+  /**
+   * Why the stored `entry` is not used, or undefined; an API key is read to look for the token mark
+   * and for a command. Pi's writable store leaves a command key without a value and notes it
+   * (withoutCommandKeys), so that read's note tells it; a read-only store hands it back as stored.
+   */
   private async refusal(entry: CredentialInfo, options?: AuthOperationOptions): Promise<string | undefined> {
     const byType = signInRefusal(entry.providerId, entry.type);
     if (byType || entry.type !== "api_key") return byType;
     const credential = await this.inner.read(entry.providerId, options);
+    if (this.refusedElsewhere.has(refusalKey({ providerId: entry.providerId, reason: COMMAND_KEY_REASON }))) return COMMAND_KEY_REASON;
     return credential ? credentialRefusal(entry.providerId, credential) : undefined;
   }
 
@@ -207,6 +231,7 @@ export class UsherCredentialStore implements CredentialStore {
       providerId,
       async (current) => {
         const next = await fn(this.visible(providerId, current));
+        if (next?.type === "api_key" && isCommandKey(next.key)) throw new Error(commandKeyRefusalMessage(providerId));
         const refusal = next && credentialRefusal(providerId, next);
         if (refusal) throw new Error(`Usher does not store ${refusal}.`);
         const held = next && current && !this.replaceable.has(providerId) ? credentialRefusal(providerId, current) : undefined;
@@ -224,12 +249,12 @@ export class UsherCredentialStore implements CredentialStore {
 
   /** Record a credential refused outside the store (see `guardedApiKey`), for `refusedSignIns`. */
   noteRefused(refused: RefusedSignIn): void {
-    this.refusedElsewhere.set(`${refused.providerId}\n${refused.reason}`, refused);
+    this.refusedElsewhere.set(refusalKey(refused), refused);
   }
 
   /** Drop a refusal noted earlier, now that the credential it was about is gone. */
   clearRefused(refused: RefusedSignIn): void {
-    this.refusedElsewhere.delete(`${refused.providerId}\n${refused.reason}`);
+    this.refusedElsewhere.delete(refusalKey(refused));
   }
 
   /**
@@ -248,8 +273,14 @@ export class UsherCredentialStore implements CredentialStore {
       const reason = reasons[index];
       return reason ? [{ providerId: entry.providerId, reason }] : [];
     });
-    return [...stored, ...this.refusedElsewhere.values()];
+    // A stored key noted by a read (a command) is listed once, as stored.
+    const listed = new Set(stored.map(refusalKey));
+    return [...stored, ...[...this.refusedElsewhere.values()].filter((refused) => !listed.has(refusalKey(refused)))];
   }
+}
+
+function refusalKey(refused: RefusedSignIn): string {
+  return `${refused.providerId}\n${refused.reason}`;
 }
 
 /** Pi's auth file cannot be read (damaged, or a malformed entry). Carries no part of the file. */
@@ -303,9 +334,6 @@ async function piAuthStorage(authPath: string, readOnly: boolean, notes: Refusal
   const stored = authFileReader(new FileAuthStorageBackend(authPath), authPath);
   return withoutFileText(withoutCommandKeys(AuthStorage.create(authPath), stored, await piConfigValueModule(), notes));
 }
-
-/** Why Usher leaves an API key stored as a command (`!…`) unresolved. */
-const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not run";
 
 /** Where a read records a refused stored key (`note`), and drops that note once the key is gone (`clear`). */
 interface RefusalNotes {
@@ -570,6 +598,41 @@ function offerOnlySignInsUsherUses(runtime: ModelRuntime): void {
   };
 }
 
+/**
+ * In every API-key sign-in through `runtime` (`usher login <provider>`, and /login inside `usher
+ * code`), refuse a key entered as a command (`!…`) as soon as it is entered: before Pi takes the
+ * auth file's lock, creates the file or stores anything, so the file stays byte for byte as it was,
+ * and nothing runs the command. The answer is not quoted. (UsherCredentialStore.modify refuses to
+ * store such a key as well, for a sign-in that asks for its key another way.)
+ */
+function refuseCommandKeySignIns(runtime: ModelRuntime): void {
+  const login = runtime.login.bind(runtime);
+  runtime.login = (providerId, type, interaction, options) => {
+    if (type !== "api_key") return login(providerId, type, interaction, options);
+    const guarded: AuthInteraction = {
+      signal: interaction.signal,
+      notify: (event) => interaction.notify(event),
+      prompt: async (prompt) => {
+        const answer = await interaction.prompt(prompt);
+        if (prompt.type === "secret" && isCommandKey(answer)) throw new Error(commandKeyRefusalMessage(providerId));
+        return answer;
+      },
+    };
+    return login(providerId, type, guarded, options);
+  };
+}
+
+/**
+ * The providers whose API key Pi's auth file holds as a command, with the reason, for `usher
+ * status`: read as status reads the file (read-only: no lock, no file created, nothing run).
+ */
+export async function storedCommandKeys(): Promise<RefusedSignIn[]> {
+  const { getAgentDir } = await piConfigModule();
+  const ignore: RefusalNotes = { note: () => undefined, clear: () => undefined };
+  const store = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), true, ignore));
+  return (await store.refusedSignIns()).filter((refused) => refused.reason === COMMAND_KEY_REASON);
+}
+
 export interface UsherModels {
   runtime: ModelRuntime;
   credentials: UsherCredentialStore;
@@ -580,8 +643,9 @@ export interface UsherModels {
  * PI_CODING_AGENT_DIR or ~/.pi/agent), with the sign-in rule applied. The start-up availability
  * pass runs offline and after the refused providers are blocked; `refreshOnCreate: false` skips it
  * (availability is then checked on first use). `readOnly` (for `usher status`) reads the auth file
- * without writing, locking or running anything (see `piAuthStorage`): a command key then counts as
- * configured by its presence, since what it would print is not known; a sign-in is never refreshed.
+ * without writing, locking or running anything (see `piAuthStorage`): a command key is then hidden
+ * like any refused credential (credentialRefusal); a sign-in is never refreshed. Every other runtime
+ * refuses an API-key sign-in that enters a command (refuseCommandKeySignIns).
  * `signInsFromInside` (for the terminal interface, whose /login signs in through this runtime)
  * offers and starts only the sign-ins Usher uses (see `offerOnlySignInsUsherUses`).
  */
@@ -609,6 +673,7 @@ export async function openUsherModels(
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   blockRefusedProviders(runtime);
   guardClaudeTokens(runtime, credentials);
+  if (!options.readOnly) refuseCommandKeySignIns(runtime);
   if (options.signInsFromInside) offerOnlySignInsUsherUses(runtime);
   if (options.refreshOnCreate !== false) {
     await runtime.refresh({ allowNetwork: false });

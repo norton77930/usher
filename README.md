@@ -41,7 +41,7 @@ Other subscription sign-ins found in Pi's auth file are left alone and not used:
 
 A Claude Pro/Max token is never used, however it is supplied, because Pi would send it with Claude Code's identity. `ANTHROPIC_OAUTH_TOKEN` is ignored. A key containing `sk-ant-oat` is ignored too, whether it is stored as an API key or set in `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or another variable a provider on Anthropic's API reads. Pi then moves on to its next source, as if the variable were unset. `usher login` refuses to store such a token and does not echo it.
 
-An API key stored in Pi's auth file as a command (a value starting with `!`, which the Pi CLI runs to get the key) is not supported: Usher never runs it, on any platform, and uses the provider's API key environment variable instead, as when such a command fails.
+An API key stored in Pi's auth file as a command (a value starting with `!`, which the Pi CLI runs to get the key) is not supported: Usher never runs it, on any platform, and uses the provider's API key environment variable instead, as when such a command fails. Such a key is not usable, and `status --json` says why (see below). `usher login` and `/login` inside `usher code` refuse to store a value starting with `!`: they say it is an API key stored as a command, which Usher does not run, and write nothing. Store the key itself, or set the provider's API key environment variable. A key already stored as a command belongs to the Pi CLI: Usher never deletes or rewrites it, and `usher login` replaces it only with `--replace`.
 
 ```sh
 node dist/bin.js login anthropic        # asks for the API key without echoing it
@@ -61,7 +61,7 @@ node dist/bin.js status --json
 # {"version":1,"providers":[{"id":"anthropic","usable":true},{"id":"openai","usable":false},...]}
 ```
 
-`status --json` prints exactly one JSON object on stdout and exits 0. It lists every provider that has models. `usable` is true only when Usher would use a credential for that provider, after the rule above. The output holds provider ids only, never a credential. It makes no network call and does not refresh a sign-in. It only reads Pi's auth file: it takes no lock, creates no file, and does not run a key stored as a command (`!…`). Such a key counts as usable because it is there. When the auth file is damaged, `status` prints nothing on stdout, writes one line on stderr that quotes nothing from the file, and exits 1.
+`status --json` prints exactly one JSON object on stdout and exits 0. It lists every provider that has models. `usable` is true only when Usher would use a credential for that provider, after the rule above. The output holds provider ids only, never a credential. It makes no network call and does not refresh a sign-in. It only reads Pi's auth file: it takes no lock, creates no file, and does not run a key stored as a command (`!…`). Such a key is not usable (`"usable": false`, unless the provider's API key environment variable is set), and one line on stderr per such key names the provider and the reason: "Usher does not use the sign-in stored for <provider>: an API key stored as a command, which Usher does not run." When the auth file is damaged, `status` prints nothing on stdout, writes one line on stderr that quotes nothing from the file, and exits 1.
 
 The key is never taken from the command line. `login` stores it in Pi's auth file and prints only the outcome, on stderr. A provider or sign-in Usher does not use is refused with the reason, and the exit code is 1. Unknown arguments print the usage, with exit code 2.
 

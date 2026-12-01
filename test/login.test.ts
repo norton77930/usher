@@ -97,6 +97,45 @@ test("usher login refuses a pasted Claude Pro/Max token, says why, and neither s
   if (fs.existsSync(file)) assert.ok(!fs.readFileSync(file, "utf8").includes(token), "nothing stored");
 });
 
+/** A command whose run leaves a file behind (`ran()`), as a key stored as a command would be run. */
+function probeCommand(t: { after: (fn: () => void) => void }) {
+  const dir = tempDir("login-probe");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const marker = path.join(dir, "ran");
+  const script = path.join(dir, "probe.cjs");
+  fs.writeFileSync(script, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""); process.stdout.write("probe-ran");\n`);
+  return { command: `!node "${script.replaceAll("\\", "/")}"`, ran: () => fs.existsSync(marker) };
+}
+
+test("usher login refuses an API key given as a command (a value starting with !), says why, and writes and runs nothing", async (t) => {
+  const probe = probeCommand(t);
+  const auth = JSON.stringify({ openai: { type: "api_key", key: "fake-openai-key-keep-5c2a" } });
+  const run = await usher(t, ["login", "anthropic"], `${probe.command}\n`, undefined, auth);
+  assert.equal(run.code, 1, run.output);
+  assert.match(run.output, /an API key stored as a command, which Usher does not run/);
+  assert.match(run.output, /Store the key itself, or set anthropic's API key environment variable/);
+  assert.ok(!run.output.includes(probe.command.slice(1)), "the value is not echoed");
+  assert.ok(fs.readFileSync(path.join(run.piDir, "auth.json")).equals(Buffer.from(auth)), "the auth file is read back byte for byte unchanged");
+  assert.equal(probe.ran(), false, "the command never ran");
+});
+
+test("usher login leaves an API key stored as a command in place unless --replace is given", async (t) => {
+  const probe = probeCommand(t);
+  const auth = JSON.stringify({ openai: { type: "api_key", key: probe.command } });
+  const kept = await usher(t, ["login", "openai"], `${KEY}\n`, undefined, auth);
+  assert.equal(kept.code, 1, kept.output);
+  assert.match(kept.output, /an API key stored as a command, which Usher does not run/);
+  assert.match(kept.output, /belongs to another tool/);
+  assert.match(kept.output, /usher login openai --replace/);
+  assert.ok(fs.readFileSync(path.join(kept.piDir, "auth.json")).equals(Buffer.from(auth)), "the auth file is read back byte for byte unchanged");
+  assert.ok(!kept.output.includes(KEY), "no credential printed");
+
+  const replaced = await usher(t, ["login", "openai", "--replace"], `${KEY}\n`, undefined, auth);
+  assert.equal(replaced.code, 0, replaced.output);
+  assert.deepEqual(storedAuth(replaced.piDir).openai, { type: "api_key", key: KEY });
+  assert.equal(probe.ran(), false, "the command never ran");
+});
+
 test("with a damaged auth file, usher login fails saying so and quotes nothing from the file", async (t) => {
   const fake = "w3Nf8Qd1Xs6Gh0Pk4Ty9Mb2Rv7";
   const run = await usher(t, ["login", "anthropic"], `${KEY}\n`, undefined, `{"anthropic":{"type":"api_key","key":${fake}}}`);

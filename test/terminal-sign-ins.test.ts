@@ -124,6 +124,36 @@ test("a sign-in to a refused provider through the interface's runtime is refused
   assert.deepEqual(stored(), ["anthropic", "openai"]);
 });
 
+test("an API key given as a command (a value starting with !) is refused at /login with the reason; nothing is written or run", async () => {
+  const ran = path.join(piDir, "ran");
+  const probe = path.join(piDir, "probe.cjs");
+  fs.writeFileSync(probe, `require("node:fs").writeFileSync(${JSON.stringify(ran)}, ""); process.stdout.write("probe-ran");\n`);
+  const command = `!node "${probe.replaceAll("\\", "/")}"`;
+  const authFile = path.join(piDir, "auth.json");
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  const refused = (error: Error) => {
+    assert.match(error.message, /an API key stored as a command, which Usher does not run/);
+    assert.match(error.message, /Store the key itself, or set anthropic's API key environment variable/);
+    assert.ok(!error.message.includes(probe.replaceAll("\\", "/")), "the value is not echoed");
+    return true;
+  };
+
+  // The file as opening Pi's store left it (it may create an empty one): the sign-in adds nothing.
+  const snapshot = () => (fs.existsSync(authFile) ? fs.readFileSync(authFile) : undefined);
+  const opened = snapshot();
+  await assert.rejects(runtime.login("anthropic", "api_key", interaction(command)), refused);
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(snapshot(), opened, "nothing was written");
+
+  // An auth file holding another provider's key: read back byte for byte unchanged.
+  fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "fake-openai-key-1234" } }, null, 2));
+  const before = fs.readFileSync(authFile);
+  await assert.rejects(runtime.login("anthropic", "api_key", interaction(command)), refused);
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(fs.readFileSync(authFile), before, "the auth file is unchanged");
+  assert.equal(fs.existsSync(ran), false, "the command never ran");
+});
+
 test("Sign in with ChatGPT from inside the interface presents what usher login presents: Usher's name and Usher's device id", async () => {
   // Usher's device id file, as `usher login openai-chatgpt` left it.
   const usherId = "0f8e5d2c-4b7a-4c1e-9d3f-2a6b8c0e1f47";

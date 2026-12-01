@@ -96,7 +96,7 @@ test("a Claude Pro/Max token is never usable, from the environment or stored as 
   assert.deepEqual(usable(JSON.parse(both.stdout)), ["anthropic"]);
 });
 
-test("status runs no command stored as a key, and counts it as configured", async (t) => {
+test("status runs no command stored as a key, shows it as not usable, and says why on stderr", async (t) => {
   // Pi resolves a key starting with "!" by running it (up to 10 s each); status reads the file
   // without resolving it. The marker shows whether the command ran; no time bound is asserted,
   // since the bin's own start-up time varies with the machine's load.
@@ -108,7 +108,12 @@ test("status runs no command stored as a key, and counts it as configured", asyn
   const run = await usher(t, ["status", "--json"], { openai: { type: "api_key", key: `!node "${script.replaceAll("\\", "/")}"` } });
   assert.equal(run.code, 0, run.stderr);
   assert.equal(fs.existsSync(marker), false, "the command did not run");
-  assert.deepEqual(usable(JSON.parse(run.stdout)), ["openai"], "a command key counts by its presence");
+  const status = JSON.parse(run.stdout) as Status;
+  assert.deepEqual(usable(status), [], "a key stored as a command is not usable");
+  assert.equal(status.providers.find((p) => p.id === "openai")?.usable, false);
+  for (const provider of status.providers) assert.deepEqual(Object.keys(provider), ["id", "usable"], "the JSON shape is unchanged");
+  assert.match(run.stderr, /Usher does not use the sign-in stored for openai: an API key stored as a command, which Usher does not run\./);
+  assert.ok(!run.stderr.includes(script.replaceAll("\\", "/")), "the value is not printed");
 });
 
 test("status with no auth file creates none", async (t) => {
