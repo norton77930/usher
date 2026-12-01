@@ -28,6 +28,8 @@ node dist/bin.js   # serve ACP on stdin/stdout
 
 Usher keeps its Pi state under `USHER_HOME` (default `~/.usher`).
 
+Usher sends no Pi attribution headers (`HTTP-Referer` and `X-OpenRouter-*` to OpenRouter, `X-BILLING-INVOKE-ORIGIN` to NVIDIA NIM, `x-opencode-client` to OpenCode), in `usher code` as on the ACP path. The `User-Agent`, which names Pi's HTTP client, is still sent. Setting the `PI_TELEMETRY` environment variable restores Pi's behaviour for its value: `1`, `true` or `yes` brings the headers back, and any other value keeps them off.
+
 ## Credentials
 
 Credentials come from Pi's own handling: Pi's auth file (`auth.json` in Pi's agent directory, `PI_CODING_AGENT_DIR` or `~/.pi/agent`) and each provider's API key environment variable. Usher never prints a credential.

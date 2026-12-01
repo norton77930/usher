@@ -177,6 +177,10 @@ export async function createPiSession(
   const { profile } = options;
   const { createAgentSession, DefaultResourceLoader, SettingsManager } = await loadPi();
   const settingsManager = SettingsManager.inMemory({
+    // Pi adds attribution headers (OpenRouter, NVIDIA NIM, OpenCode) while install telemetry is on;
+    // Usher sends none. Pi reads PI_TELEMETRY before this setting, so a user who sets it keeps Pi's
+    // behaviour. The User-Agent does not depend on it.
+    enableInstallTelemetry: false,
     compaction: { enabled: true, ...COMPACTION, ...options.compaction },
     retry: { enabled: true, ...RETRY, ...options.retry },
   });
