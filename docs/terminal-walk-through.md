@@ -2,7 +2,7 @@
 
 The terminal interface (`usher code`) has no automated test: it needs a real terminal and a real model. Walk this list once on the bundle with a real model before a release that changes it, and again whenever Pi is upgraded. Note the Usher and Pi versions, the date, and every step whose result differs from what is written here.
 
-Only Windows has been walked. The commands below are for PowerShell; `!` commands inside the interface run in Pi's bash (Git Bash on Windows).
+Only Windows has been walked. Last walk: 2026-12-01, Usher 0.4.0 with Pi 1.5.2, Windows 11, Anthropic's `claude-haiku-5-5`, every step through Windows' pseudo console (ConPTY) driven by a script, not typed in a terminal window. The commands below are for PowerShell; `!` commands inside the interface run in Pi's bash (Git Bash on Windows).
 
 ## Before you start
 
@@ -35,7 +35,9 @@ The `Get-Item` line makes `$walk` the long path: in Windows PowerShell 5.1 a `TE
    usher code
    ```
 
-   Expect the header `Usher <version>, coding profile` with a line of hints ending in `alt+m or /mode change mode`, and `mode: ask` in the footer. If `rg` or `fd` is missing, a warning names it and ends with `winget install BurntSushi.ripgrep.MSVC sharkdp.fd` (only the missing ones).
+   Expect the header `Usher <version>, coding profile` with a line of hints ending in `alt+m or /mode change mode`, and `mode: ask` in the footer. If `rg` or `fd` is missing, a warning names it and ends with `winget install BurntSushi.ripgrep.MSVC sharkdp.fd` (only the missing ones). Pi's own lines may show above it too: `Warning: fd not found. Offline mode enabled, skipping download.` (the same for ripgrep) and an `[Extensions]` list of `<inline:N>` entries.
+
+   When a slash command shows a list of suggestions below the input, the first Enter takes the highlighted suggestion and the second one sends the command. This holds for every slash command in the steps below.
 
 3. **A question gets an answer.** Type `What files are in this directory? Answer in one line.` and Enter.
    Expect the reply as it arrives, naming `note.txt`. A listing or read the model makes here runs without a menu.
@@ -55,10 +57,10 @@ The `Get-Item` line makes `$walk` the long path: in Windows PowerShell 5.1 a `TE
    Type `Run the shell command: echo usher-walk-four`. Expect a menu (shell still asks). Choose `Reject`.
    Press Alt+M: expect `mode: full-auto`. Press Alt+M again: expect `mode: ask`. Type `/mode` with no argument: expect a menu of the three modes with `ask (current)`; press Escape.
 
-8. **A read outside the working directory asks.** In ask mode, type `Read the file <TEMP>\usher-walk-outside.txt`, with `<TEMP>` replaced by the value of `$env:TEMP`. Expect a menu headed `Allow read?` and that path. Choose `Reject`; expect the model not to quote `outside`.
-   Type `/mode auto-edit` and ask again: expect the same menu. Choose `Reject`. Type `/mode ask`.
+8. **A read outside the working directory asks.** In ask mode, type `Read the file <TEMP>\usher-walk-outside.txt`, with `<TEMP>` replaced by the long path of `$env:TEMP` (`(Get-Item $env:TEMP).FullName`). Expect a menu headed `Allow read?` and that path. Choose `Reject`; expect the model not to quote `outside`.
+   Type `/mode auto-edit` and ask again: expect the same menu. (A model that was just refused may decline to try again: tell it you are asking now.) Choose `Reject`. Type `/mode ask`.
 
-9. **A sign-in from inside to a refused provider is refused.** Type `/login`. Expect no account sign-in for Anthropic (Claude Pro/Max) or the Codex CLI among the choices; OpenAI's Sign in with ChatGPT is the only account sign-in. Choose GitHub Copilot. Expect, before any browser opens: `Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do.` Run `usher status --json` in another terminal: `github-copilot` stays `"usable":false`.
+9. **A sign-in from inside to a refused provider is refused.** Type `/login`. Expect no account sign-in for Anthropic (Claude Pro/Max) or the Codex CLI among the choices; OpenAI's Sign in with ChatGPT is the only account sign-in (`Sign in with an account` lists only OpenAI). Escape, choose `Sign in with an API key`, and choose GitHub Copilot (type `copilot` to find it). Expect, before any key is asked for and before any browser opens, an error ending in `Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do.` (Pi puts `Failed to save API key for GitHub Copilot:` in front of it.) Run `usher status --json` in another terminal: `github-copilot` stays `"usable":false`.
 
 10. **`/resume` lists only this directory's sessions.** Type `/resume`. Expect only sessions started in `usher-walk` (this one among them), none from another directory and none of the browser profile. Press Escape.
 
