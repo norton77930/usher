@@ -3,8 +3,11 @@
 //
 // Where later work plugs in:
 // - createPiSession(): how a Pi session is built (extensions such as the permission hook).
+//   Whether a tool call runs or asks is decided in permission-gate.ts; acpPermissionRequest()
+//   is how the gate asks an ACP client.
 //   startSession() runs it for both `session/new` and `session/load`. The session's MCP
-//   servers come from mcp-servers.ts; its storage from newSessionStore() / openSessionStore().
+//   servers come from mcp-servers.ts; its shell tools' environment from shell-env.ts; its
+//   storage from newSessionStore() / openSessionStore().
 // - toSessionUpdate(): how Pi session events become ACP `session/update` notifications.
 // - AdapterOptions.modelRuntime / model: which models a session can use. model-options.ts
 //   turns them into the ACP model option and the missing-credential error.
@@ -22,13 +25,26 @@ import type {
   ExtensionFactory,
   ModelRuntime,
   SessionManager,
-  ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
 import type { RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
+import {
+  createPermissionGate,
+  permissionExtension,
+  type AskUser,
+  type GatedToolCall,
+  type PermissionChoice,
+  type PermissionGate,
+  type ToolDecision,
+} from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
+import { shellTools } from "./shell-env.ts";
+import { projectInstructionFiles } from "./instruction-files.ts";
+import { newSessionDir, storedSessionFile } from "./session-store.ts";
+import { usherHome } from "./paths.ts";
+import { piConfigModule } from "./pi-internals.ts";
 import {
   envValueRedactor,
   MCP_CALL_TIMEOUT_SECONDS,
@@ -101,6 +117,8 @@ interface UsherSession {
   id: string;
   pi: AgentSession;
   modeId: string;
+  /** Decides whether each tool call runs or asks; one per session, for what the session allowed. */
+  gate: PermissionGate;
   /** Where Pi extensions of this session send updates during a prompt. */
   updates: UpdateSink;
   /** The model offer the client last saw: sent in a response or in `config_option_update`. */
@@ -117,6 +135,20 @@ const NO_REDACTION: Redact = (text) => text;
 /** Pi 1.5.2's built-in tools. The ones a profile does not keep are removed from the registry. */
 const PI_BUILTIN_TOOLS = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
 
+/** Pi's built-in tools that run shell commands: Usher creates them itself (shell-env.ts). */
+const SHELL_TOOLS = ["bash", "powershell"];
+
+/**
+ * Pi's generated prompt names Pi's README, docs and examples by absolute path, and Usher's package
+ * ships none of them: the section is replaced before each run (it can be replaced, not removed).
+ */
+const NO_PI_DOCS = "Pi's own documentation is not installed with Usher. Do not look for it on disk.";
+const withoutPiDocs: ExtensionFactory = (pi) => {
+  pi.on("before_agent_start", (event) => {
+    event.systemPromptOptions.sections.docs = NO_PI_DOCS;
+  });
+};
+
 const USHER_VERSION = usherVersion();
 
 /** Pi's package, loaded on first use (Node loads it once). */
@@ -124,16 +156,23 @@ function loadPi() {
   return import("@earendil-works/pi-coding-agent");
 }
 
+/** What building a Pi session takes from the adapter's options. */
+export type PiSessionOptions = Pick<AdapterOptions, "profile" | "agentDir" | "compaction" | "retry">;
+
 /**
  * Build a Pi session for `profile` that loads nothing implicitly from disk: no extensions,
- * skills, prompt templates, themes, context files, settings or system prompt files.
+ * skills, prompt templates, themes, settings or system prompt files, and of the context files
+ * only the project's instruction files when the profile asks for them. The session's extensions
+ * are started here (bound) unless `bind` is false: the terminal interface binds them itself, and
+ * a second bind would start every extension (and MCP server) twice.
  */
-async function createPiSession(
-  options: AdapterOptions,
+export async function createPiSession(
+  options: PiSessionOptions,
   modelRuntime: ModelRuntime,
   cwd: string,
   extensionFactories: ExtensionFactory[],
   store: { sessionManager: SessionManager; model: Model<Api> | undefined },
+  { bind = true }: { bind?: boolean } = {},
 ): Promise<AgentSession> {
   const { profile } = options;
   const { createAgentSession, DefaultResourceLoader, SettingsManager } = await loadPi();
@@ -141,6 +180,12 @@ async function createPiSession(
     compaction: { enabled: true, ...COMPACTION, ...options.compaction },
     retry: { enabled: true, ...RETRY, ...options.retry },
   });
+  // Pi's generated prompt is used when the loader gives no prompt of its own. An empty string, not
+  // undefined, keeps the loader from looking for a prompt file on disk.
+  const prompt = profile.systemPrompt;
+  const ownPrompt = prompt.kind === "own" ? prompt.text : "";
+  const addenda = prompt.kind === "pi-default" ? [prompt.addendum] : [];
+  if (prompt.kind === "pi-default") extensionFactories = [withoutPiDocs, ...extensionFactories];
   const resourceLoader = new DefaultResourceLoader({
     cwd,
     agentDir: options.agentDir,
@@ -149,14 +194,25 @@ async function createPiSession(
     noSkills: true,
     noPromptTemplates: true,
     noThemes: true,
-    noContextFiles: true,
-    systemPrompt: profile.systemPrompt,
+    // Pi finds the context files of the working directory, its ancestors and its agent directory:
+    // only the first two are kept.
+    noContextFiles: profile.instructionFiles === "none",
+    agentsFilesOverride: ({ agentsFiles }) => ({
+      agentsFiles: profile.instructionFiles === "none" ? [] : projectInstructionFiles(agentsFiles, cwd, options.agentDir),
+    }),
+    systemPrompt: ownPrompt,
     appendSystemPrompt: [],
-    systemPromptOverride: () => profile.systemPrompt,
-    appendSystemPromptOverride: () => [],
+    systemPromptOverride: () => ownPrompt || undefined,
+    appendSystemPromptOverride: () => addenda,
     extensionFactories,
   });
   await resourceLoader.reload();
+  // The profile's shell tools, created to run each command without the credential variables.
+  const shellToolsKept = profile.builtinTools.some((name) => SHELL_TOOLS.includes(name))
+    ? (
+        await shellTools(cwd, modelRuntime, { commandPrefix: settingsManager.getShellCommandPrefix(), shellPath: settingsManager.getShellPath() })
+      ).filter((tool) => profile.builtinTools.includes(tool.name))
+    : undefined;
   const { session } = await createAgentSession({
     cwd,
     agentDir: options.agentDir,
@@ -165,11 +221,14 @@ async function createPiSession(
     resourceLoader,
     settingsManager,
     sessionManager: store.sessionManager,
-    noTools: profile.builtinTools.length === 0 ? "builtin" : undefined,
+    // Pi turns on only some built-in tools by default: `+name` adds each one the profile keeps.
+    ...(profile.builtinTools.length === 0 ? { noTools: "builtin" as const } : { tools: profile.builtinTools.map((name) => `+${name}`) }),
     excludeTools: PI_BUILTIN_TOOLS.filter((name) => !profile.builtinTools.includes(name)),
+    // They take the place of Pi's built-in tools of the same name.
+    customTools: shellToolsKept,
   });
   // Starts the extensions (session_start), which connects the MCP servers.
-  await session.bindExtensions({});
+  if (bind) await session.bindExtensions({});
   return session;
 }
 
@@ -183,9 +242,12 @@ async function closePiSession(pi: AgentSession): Promise<void> {
   }
 }
 
-// Session storage: one Pi session file per session, `<agentDir>/sessions/<session id>.jsonl`,
-// whatever the session's cwd. Pi appends every entry (each user message, assistant message
-// and tool result) to the file synchronously as it is produced.
+// Session storage: one Pi session file per session, in the profile's own store (session-store.ts):
+// for the browser profile `<agentDir>/sessions/<session id>.jsonl` whatever the session's cwd, for
+// the coding profile `<agentDir>/coding-sessions/<working directory key>/<session id>.jsonl`. A
+// profile looks only in its own store, so an id of another store is an unknown session. Pi
+// appends every entry (each user message, assistant message and tool result) to the file
+// synchronously as it is produced.
 
 /** The ids Usher hands out (Pi's UUIDv7, lowercase). Any other id names no session file. */
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -194,17 +256,13 @@ function sessionNotFound(sessionId: string): acp.RequestError {
   return new acp.RequestError(-32002, `Session not found: ${sessionId}`);
 }
 
-function sessionsDir(options: AdapterOptions): string {
-  return path.join(options.agentDir, "sessions");
-}
-
 /**
  * A new persistent session. Pi writes a session file only once it holds a message, so the
  * header is written here: a session that was opened but never prompted can still be loaded.
  */
-async function newSessionStore(options: AdapterOptions, cwd: string): Promise<SessionManager> {
+export async function newSessionStore(options: Pick<AdapterOptions, "profile" | "agentDir">, cwd: string): Promise<SessionManager> {
   const { SessionManager } = await loadPi();
-  const dir = sessionsDir(options);
+  const dir = newSessionDir(options.agentDir, options.profile.sessionStore, cwd);
   fs.mkdirSync(dir, { recursive: true });
   const header = SessionManager.inMemory(cwd).getHeader();
   if (!header) throw internalError("Pi created a session without a header.");
@@ -221,8 +279,9 @@ async function newSessionStore(options: AdapterOptions, cwd: string): Promise<Se
 async function openSessionStore(options: AdapterOptions, sessionId: string, cwd: string): Promise<SessionManager> {
   if (!SESSION_ID.test(sessionId)) throw sessionNotFound(sessionId);
   const { SessionManager } = await loadPi();
-  const dir = sessionsDir(options);
-  const file = path.join(dir, `${sessionId}.jsonl`);
+  const file = storedSessionFile(options.agentDir, options.profile.sessionStore, sessionId);
+  if (!file) throw sessionNotFound(sessionId);
+  const dir = path.dirname(file);
   let text: string;
   try {
     text = fs.readFileSync(file, "utf8");
@@ -235,8 +294,11 @@ async function openSessionStore(options: AdapterOptions, sessionId: string, cwd:
   return SessionManager.open(file, dir, cwd);
 }
 
-/** Why `text` is not a complete Pi session file for `sessionId`, or undefined when it is. */
-function sessionFileProblem(text: string, sessionId: string): string | undefined {
+/**
+ * Why `text` is not a complete Pi session file for `sessionId`, or undefined when it is. Names
+ * no part of the text. Also checks the session the terminal interface continues (terminal.ts).
+ */
+export function sessionFileProblem(text: string, sessionId: string): string | undefined {
   if (text.length === 0) return "it is empty";
   if (!text.endsWith("\n")) return "its last entry is cut off";
   const lines = text.slice(0, -1).split("\n");
@@ -321,58 +383,36 @@ function replayUpdates(store: SessionManager): acp.SessionUpdate[] {
   });
 }
 
+/**
+ * The folders the permission gate judges outside the working directory even where it contains
+ * them, so a file tool call into one asks (in every mode that asks): Usher's home (its session stores
+ * and Pi agent directory), the Pi agent directory this adapter was given, and Pi's agent
+ * directory as Pi resolves it, which holds the sign-in file (sign-ins.ts reads
+ * `<Pi agent dir>/auth.json`). The terminal interface (terminal.ts) calls it before it moves
+ * PI_CODING_AGENT_DIR, so the last one is still the sign-in file's.
+ */
+export async function usherOwnFolders(agentDir: string): Promise<string[]> {
+  const { getAgentDir } = await piConfigModule();
+  return [usherHome(), agentDir, getAgentDir()];
+}
+
 /** Connects the Pi extensions of a session to its running prompt, if one is running. */
 interface UpdateSink {
   send?: (update: acp.SessionUpdate) => void;
   /** Decides whether a tool call of the running prompt may run. Unset: no tool call runs. */
-  decide?: (toolCallId: string) => Promise<ToolDecision>;
+  decide?: (call: GatedToolCall) => Promise<ToolDecision>;
 }
 
 /**
- * What became of a tool call's permission. Only `run` lets the call run. `refused`: the user
- * rejected it. `cancelled`: the user cancelled the prompt; the turn ends. `unanswered`: no
- * usable answer (the request failed, the connection closed, an unknown option was selected).
+ * The ACP option of each permission choice. Hallpass picks by kind; the ids are Usher's own.
+ * `allow-for-session` is offered only for the calls the gate says (a shell command of the coding
+ * profile); ACP's `allow_always` is the nearest kind, and its name says how far it reaches.
  */
-type ToolDecision = "run" | "refused" | "cancelled" | "unanswered";
-
-/** The two options of a permission prompt. Hallpass picks by kind; the ids are Usher's own. */
-const ALLOW_OPTION: acp.PermissionOption = { optionId: "allow", name: "Allow", kind: "allow_once" };
-const REJECT_OPTION: acp.PermissionOption = { optionId: "reject", name: "Reject", kind: "reject_once" };
-
-/** The tool result the model receives for a call that did not run. */
-const NOT_RUN_REASON: Record<Exclude<ToolDecision, "run">, string> = {
-  refused: "The user refused this tool call, so it did not run.",
-  cancelled: "The user cancelled the turn, so this tool call did not run.",
-  unanswered: "Permission for this tool call could not be obtained, so it did not run.",
+const PERMISSION_OPTIONS: Record<PermissionChoice, acp.PermissionOption> = {
+  "allow-once": { optionId: "allow", name: "Allow", kind: "allow_once" },
+  "allow-for-session": { optionId: "allow-session", name: "Allow this exact command for the rest of this session", kind: "allow_always" },
+  reject: { optionId: "reject", name: "Reject", kind: "reject_once" },
 };
-
-/**
- * The permission gate: every tool call waits here for the running prompt's decision and runs
- * only on `run`. Any other decision, no running prompt, or an error blocks the call; Pi then
- * reports it failed with the reason as its result. `cancelled` also aborts the run, which ends
- * the turn. Belongs before toolProgressExtension, so a blocked call is never reported running.
- */
-function permissionExtension(sink: UpdateSink): ExtensionFactory {
-  return (pi) => {
-    pi.on("tool_call", async (event, ctx): Promise<ToolCallEventResult | undefined> => {
-      let decision: ToolDecision = "unanswered";
-      try {
-        if (sink.decide) decision = await sink.decide(event.toolCallId);
-      } catch {
-        decision = "unanswered";
-      }
-      if (decision === "run") return undefined;
-      if (decision === "cancelled") {
-        try {
-          ctx.abort();
-        } catch {
-          // The call is blocked below whether or not the abort took.
-        }
-      }
-      return { block: true, reason: NOT_RUN_REASON[decision] ?? NOT_RUN_REASON.unanswered };
-    });
-  };
-}
 
 /**
  * Reports a tool call as `in_progress` when it is about to run. Pi announces the call
@@ -512,30 +552,6 @@ function promptContent(prompt: acp.ContentBlock[]): { text: string; images: Imag
   return { text, images };
 }
 
-/**
- * `promise`'s value, or `undefined` as soon as `signal` aborts. The promise is left to settle on
- * its own; once aborted, its value or error is ignored.
- */
-function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-  if (signal.aborted) {
-    promise.catch(() => undefined);
-    return Promise.resolve(undefined);
-  }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => resolve(undefined);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
 
 /** A JSON-RPC internal error whose human-readable reason is also in `data.message`. */
 function internalError(message: string): acp.RequestError {
@@ -811,8 +827,10 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // Each tool call as its `tool_call` update announced it (redacted); its permission request repeats these.
     const announced = new Map<string, acp.ToolCallUpdate>();
     let permissionCancelled = false;
-    session.updates.decide = async (toolCallId) => {
-      const decision = await decideToolCall(session, announced.get(toolCallId), client, () => sent, cancelled);
+    const ask = acpPermissionRequest(session, announced, client, () => sent);
+    session.updates.decide = async (call) => {
+      // The mode at this moment: `session/set_mode` may change it during the turn.
+      const decision = await session.gate.decide(call, { modeId: session.modeId, ask, cancelled });
       if (decision === "cancelled") permissionCancelled = true;
       return decision;
     };
@@ -925,6 +943,8 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     model: Model<Api> | undefined,
   ): Promise<UsherSession> {
     const runtime = await modelRuntime();
+    // Before anything is started that would have to be stopped if this failed.
+    const alwaysOutside = await usherOwnFolders(options.agentDir);
     const mcp = sessionMcpServers(mcpServers, {
       callTimeoutSeconds: options.mcp?.callTimeoutSeconds ?? MCP_CALL_TIMEOUT_SECONDS,
       startupTimeoutMs: options.mcp?.startupTimeoutMs ?? MCP_STARTUP_TIMEOUT_MS,
@@ -951,6 +971,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
       id: pi.sessionId,
       pi,
       modeId: profile.modes.currentModeId,
+      gate: createPermissionGate(profile, { workingDirectory: cwd, alwaysOutside }),
       updates,
       offer,
       redact: envValueRedactor(mcpServers),
@@ -975,41 +996,33 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   }
 
   /**
-   * Whether a tool call that is about to run may run, by the session's mode at this moment.
-   * In a mode that asks, the client is asked through `session/request_permission` (after the
-   * call's announcement has been sent) and only the allow option lets it run. Waits for the
-   * answer with no timeout, unless the turn is cancelled: then the decision is `cancelled` at
-   * once and an answer that comes later is ignored. Throws if the request fails; the caller
-   * treats that as no answer.
+   * The permission gate's asker for `session`'s running turn: a `session/request_permission`
+   * request (sent after the call's announcement has gone out) with the call as its `tool_call`
+   * update announced it and one option per offered choice. Throws if the request fails; the
+   * gate's caller treats that as no answer.
    */
-  async function decideToolCall(
+  function acpPermissionRequest(
     session: UsherSession,
-    toolCall: acp.ToolCallUpdate | undefined,
+    announced: ReadonlyMap<string, acp.ToolCallUpdate>,
     client: acp.AgentContext,
     announcementsSent: () => Promise<void>,
-    cancelled: AbortSignal,
-  ): Promise<ToolDecision> {
-    if (cancelled.aborted) return "cancelled";
-    if (profile.autoApproveModes.includes(session.modeId)) return "run";
-    // Never ask about a call the client was not shown: Hallpass could only reject it.
-    if (!toolCall) return "unanswered";
-    await announcementsSent();
-    if (cancelled.aborted) return "cancelled";
-    const response = await unlessAborted(
-      client.request("session/request_permission", {
+  ): AskUser {
+    return async ({ call, choices }, cancelled) => {
+      // Never ask about a call the client was not shown: Hallpass could only reject it.
+      const toolCall = announced.get(call.id);
+      if (!toolCall) return "unanswered";
+      await announcementsSent();
+      if (cancelled.aborted) return "cancel";
+      const response = await client.request("session/request_permission", {
         sessionId: session.id,
         toolCall,
-        options: [ALLOW_OPTION, REJECT_OPTION],
-      }),
-      cancelled,
-    );
-    // Whatever the client answered, an answer after the cancel does not let the call run.
-    if (cancelled.aborted) return "cancelled";
-    const outcome = response?.outcome;
-    if (outcome?.outcome === "selected" && outcome.optionId === ALLOW_OPTION.optionId) return "run";
-    if (outcome?.outcome === "selected" && outcome.optionId === REJECT_OPTION.optionId) return "refused";
-    if (outcome?.outcome === "cancelled") return "cancelled";
-    return "unanswered";
+        options: choices.map((choice) => PERMISSION_OPTIONS[choice]),
+      });
+      const outcome = response?.outcome;
+      if (outcome?.outcome === "cancelled") return "cancel";
+      if (outcome?.outcome !== "selected") return "unanswered";
+      return choices.find((choice) => PERMISSION_OPTIONS[choice].optionId === outcome.optionId) ?? "unanswered";
+    };
   }
 
   /**
