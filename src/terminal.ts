@@ -42,6 +42,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
 import { credentialProblem, defaultModel } from "./model-options.ts";
+import { isInside, sameDirectory } from "./path-rule.ts";
 import { usherHome } from "./paths.ts";
 import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
@@ -434,8 +435,8 @@ export function findProgramsOnPathOnly(): void {
 /**
  * The session `offered` to the interface, run in the working directory `cwd`. Pi offers each
  * session it opens (/resume, /import, /fork of a part of the conversation) in the directory its
- * file's header names, which may be another directory's: such a session, real path to real path
- * (case-insensitive on Windows), is opened again from its file with `cwd` in place of that
+ * file's header names, which may be another directory's: such a session, by the path rule
+ * (path-rule.ts sameDirectory), is opened again from its file with `cwd` in place of that
  * directory, its file and conversation unchanged. A branch not written yet (it holds no message)
  * starts empty at its file's place. Pi asks before a session whose header names a directory that
  * no longer exists is opened, offering to continue or fork it in the working directory.
@@ -450,23 +451,13 @@ export function inWorkingDirectory(
   return file ? sessions.open(file, offered.getSessionDir(), cwd) : sessions.create(cwd, offered.getSessionDir());
 }
 
-/** Whether `a` and `b` are the same directory, real path to real path; false when either cannot be resolved. */
-function sameDirectory(a: string, b: string): boolean {
-  const key = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-  try {
-    return key(fs.realpathSync.native(a)) === key(fs.realpathSync.native(b));
-  } catch {
-    return false;
-  }
-}
-
 /** What Pi's /import of a browser session is answered with. */
 export const BROWSER_IMPORT_REFUSAL = "Usher does not import a browser session into the coding profile: each profile opens only its own sessions.";
 
 /**
  * Pi's /import copies a session file into the current session's folder and opens it. A file in the
- * browser profile's store (`browserStore`), compared real path to real path (links, and on Windows
- * 8.3 short names and letter case, resolved), is refused before anything is copied: the interface
+ * browser profile's store (`browserStore`), compared by the path rule (links, and on Windows 8.3
+ * short names and letter case, resolved), is refused before anything is copied: the interface
  * shows BROWSER_IMPORT_REFUSAL and the import ends as cancelled (Pi ends the process on any error
  * it does not know). Pi asks to confirm the import first; it offers no earlier hook that sees the
  * file named. Any other file is imported as Pi does it.
@@ -500,20 +491,11 @@ function importSourcePath(input: string): string {
 }
 
 /**
- * Whether the existing file `file` lies in `folder`, real path to real path, case-insensitive on
- * Windows. False when either cannot be resolved: a missing folder holds nothing, and a file that
- * cannot be found is left to Pi, which reports it.
+ * Whether the existing file `file` lies in `folder`, by the path rule (path-rule.ts isInside).
+ * False when it cannot be resolved: a file that cannot be found is left to Pi, which reports it.
  */
 function isIn(folder: string, file: string): boolean {
-  let real: { folder: string; file: string };
-  try {
-    real = { folder: fs.realpathSync.native(folder), file: fs.realpathSync.native(file) };
-  } catch {
-    return false;
-  }
-  const key = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-  const root = key(real.folder);
-  return key(real.file).startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+  return fs.existsSync(file) && isInside(folder, file);
 }
 
 /**
