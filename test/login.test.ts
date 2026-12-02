@@ -203,6 +203,8 @@ test("usher login refuses GitHub Copilot and the Codex CLI sign-in, saying why",
   const codex = await usher(t, ["login", "openai-codex"], `${KEY}\n`);
   assert.equal(codex.code, 1);
   assert.match(codex.output, /openai-codex has no API key sign-in, and Usher does not use a Codex CLI sign-in/);
+  // The advice names --replace, which Sign in with ChatGPT needs over a refused sign-in stored for openai.
+  assert.match(codex.output, /usher login openai-chatgpt; add --replace when a sign-in Usher does not use is stored for openai\) or an OpenAI API key/);
   for (const [run, provider] of [[copilot, "github-copilot"], [codex, "openai-codex"]] as const) {
     assert.ok(!run.output.includes(KEY));
     // Opening Pi's auth storage may create an empty file; nothing is stored in it.

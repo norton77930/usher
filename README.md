@@ -30,6 +30,8 @@ Usher keeps its Pi state under `USHER_HOME` (default `~/.usher`).
 
 Usher sends no Pi attribution headers (`HTTP-Referer` and `X-OpenRouter-*` to OpenRouter, `X-BILLING-INVOKE-ORIGIN` to NVIDIA NIM, `x-opencode-client` to OpenCode), in `usher code` as on the ACP path. The `User-Agent`, which names Pi's HTTP client, is still sent. Setting the `PI_TELEMETRY` environment variable restores Pi's behaviour for its value: `1`, `true` or `yes` brings the headers back, and any other value keeps them off. Nothing else turns them on: `usher code`'s `/settings` has no install telemetry toggle.
 
+A program started by its name alone is found on your `PATH` only, never in the folder it is started in (which Windows otherwise searches first), in `usher code` as on the ACP path: ripgrep, fd, git, and the command of each MCP server a client names in `session/new` or `session/load`. An MCP server's command is looked for on the `PATH` of that server's own `env`; when it is not there, the request fails with a message naming the command. Give the command's full path to start a program from anywhere else.
+
 ## Credentials
 
 Credentials come from Pi's own handling: Pi's auth file (`auth.json` in Pi's agent directory, `PI_CODING_AGENT_DIR` or `~/.pi/agent`) and each provider's API key environment variable. Usher never prints a credential.
@@ -136,7 +138,7 @@ A permission request is a menu headed by the tool and what it will do: the file'
 
 In ask and auto-edit, every read, search, listing, edit and write of a file outside the working directory asks first, even where the mode would let it run inside. A link or junction inside the project that leads outside counts as outside. Usher's own folders count as outside even when the project contains them: Usher's home (`~/.usher`, or `USHER_HOME`) and the folder of Pi's auth file. In full auto nothing asks.
 
-**An allowed shell command is not confined.** The rule above covers the file tools only. A shell command runs as you: once allowed, it can read and write any file you can, anywhere, and reach the network. That is why shell commands ask in ask and auto-edit. Shell commands, and commands you type yourself with `!`, run without the environment variables that hold model provider keys (and without `PI_PACKAGE_DIR`), so a command cannot print your key. Variables that Usher does not read as provider keys still reach them, for example `GOOGLE_APPLICATION_CREDENTIALS` or `AWS_PROFILE`.
+**An allowed shell command is not confined.** The rule above covers the file tools only. A shell command runs as you: once allowed, it can read and write any file you can, anywhere, and reach the network. That is why shell commands ask in ask and auto-edit. Shell commands, and commands you type yourself with `!`, run without the environment variables that hold model provider keys (and without `PI_PACKAGE_DIR`), so a command cannot print your key. Variables that Usher does not read as provider keys still reach them, for example `GOOGLE_APPLICATION_CREDENTIALS` or `AWS_PROFILE`. They get your own values of `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK` and `PI_CODING_AGENT_DIR` (or none, when you set none), not the ones Usher sets for its own Pi.
 
 The reasons and the known limits of this boundary are in [ADR 0006](docs/adr/0006-coding-profile-permission-boundary-fixed-at-launch.md).
 
@@ -162,7 +164,7 @@ An instruction file cannot change the mode or skip, grant or answer a permission
 
 ### Signing in
 
-The rules of [Credentials](#credentials) apply inside too. `/login` offers the API-key sign-in of each provider and, as the only OAuth sign-in, OpenAI's Sign in with ChatGPT, which identifies itself as Usher, as `usher login openai-chatgpt` does. Other OAuth sign-ins (Claude Pro/Max, the Codex CLI sign-in and the rest) are not offered, and a sign-in to GitHub Copilot ends at once in Usher's refusal. A sign-in from inside is stored in Pi's auth file, where `usher login` stores it. `/logout` removes a sign-in from that file, which other tools share.
+The rules of [Credentials](#credentials) apply inside too. `/login` offers an API key for each provider and, besides those, only OpenAI's Sign in with ChatGPT, which identifies itself as Usher, as `usher login openai-chatgpt` does. The other sign-ins Pi offers (Claude Pro/Max, the Codex CLI sign-in and the rest) are not offered, and a sign-in to GitHub Copilot ends at once in Usher's refusal. A sign-in from inside is stored in Pi's auth file, where `usher login` stores it. `/logout` removes a sign-in from that file, which other tools share.
 
 ### Pi's commands
 

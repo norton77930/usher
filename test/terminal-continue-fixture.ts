@@ -3,10 +3,10 @@
 // a scripted model. argv[2] names the report file (JSON of what was seen), argv[3] the run:
 // - "first": a turn, then /new and a turn whose shell command is allowed for the session (the same
 //   command then runs again unasked);
-// - "continue": `usher code --continue`: the earlier conversation is shown, the mode is ask and the
+// - "continue": `usher code --continue`: the earlier session's messages are shown, the mode is ask and the
 //   same command asks again; a model picked by /model answers the next turn; /login to GitHub
-//   Copilot ends in Usher's refusal, the account sign-ins offered are Usher's only, and no account
-//   sign-in flow ran (each is a stub that records); /resume lists this directory's sessions only;
+//   Copilot ends in Usher's refusal, the subscription sign-ins offered are Usher's only, and no
+//   subscription sign-in flow ran (each is a stub that records); /resume lists this directory's sessions only;
 //   /import of a browser session is refused; a coding session made in ../elsewhere, once imported,
 //   runs here: a read of ../elsewhere/secret.txt asks and one of notes.txt here does not.
 // Every connection that is not local is recorded and refused.
@@ -68,7 +68,7 @@ async function waitForAny(texts: string[], since: number, ms = 30_000): Promise<
   throw new Error(`none of ${texts.join(", ")} shown`);
 }
 
-/** The account sign-in flows that were started, by provider: each is a stub that records. */
+/** The subscription sign-in flows that were started, by provider: each is a stub that records. */
 const flowsStarted: string[] = [];
 const create = ModelRuntime.create.bind(ModelRuntime);
 ModelRuntime.create = async (...args: Parameters<typeof create>) => {
@@ -113,7 +113,7 @@ try {
     await terminal.waitFor("NEWEST CONVERSATION", since, 60_000);
     seen.allowedForSession = faux.getPendingResponseCount() === 0;
   } else {
-    // The latest session's conversation is shown; the one before /new is not that session's.
+    // The latest session's messages are shown; the one before /new is not that session's.
     await terminal.waitFor("NEWEST CONVERSATION");
     seen.shown = { newest: terminal.shows("allowance turn"), older: terminal.shows("OLD CONVERSATION"), mode: terminal.shows("mode: ask") };
 

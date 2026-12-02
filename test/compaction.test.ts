@@ -50,7 +50,7 @@ function textOf(message: { content?: unknown }): string {
   return ((message.content ?? []) as { type: string; text?: string }[]).map((b) => (b.type === "text" ? b.text : "")).join("");
 }
 
-/** Whether a model request is one of Pi's summary requests (its one user message holds the conversation). */
+/** Whether a model request is one of Pi's summary requests (its one user message holds the session's messages). */
 function isSummaryRequest(context: Context): boolean {
   return /^(<conversation>|# Conversation)/.test(textOf(context.messages.find((m) => m.role === "user") ?? {}));
 }

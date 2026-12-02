@@ -1,7 +1,7 @@
 // The terminal interface (`usher code`'s terminal.ts) on a scripted terminal with a scripted model,
 // run as its own process (terminal-fixture.ts) in temporary directories, never the user's.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 import { codingProfile } from "../src/profile.ts";
 import { newSessionDir, workingDirectoryKey } from "../src/session-store.ts";
 import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher, quitAsUsher, settingsWithoutInstallTelemetry } from "../src/terminal.ts";
-import { tempDir } from "./harness.ts";
+import { shortPath, tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
 
-test("a session whose file names another directory is opened in the working directory, its conversation kept", async (t) => {
+test("a session whose file names another directory is opened in the working directory, its messages kept", async (t) => {
   const { SessionManager } = await import("@earendil-works/pi-coding-agent");
   const base = tempDir("terminal-cwd");
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -26,7 +26,7 @@ test("a session whose file names another directory is opened in the working dire
   const moved = inWorkingDirectory(SessionManager, SessionManager.open(file, store), here);
   assert.equal(moved.getCwd(), path.resolve(here));
   assert.equal(moved.getSessionFile(), file);
-  assert.equal(moved.buildSessionContext().messages.length, 1, "the conversation is kept");
+  assert.equal(moved.buildSessionContext().messages.length, 1, "its messages are kept");
 
   // The same directory, written in another letter case: left as it is.
   const same = SessionManager.open(file, store, process.platform === "win32" ? here.toUpperCase() : here);
@@ -60,12 +60,6 @@ test("on Windows, a session whose file names the working directory by its long n
   const named = SessionManager.open(made.getSessionFile()!, store, here);
   assert.equal(inWorkingDirectory(SessionManager, named, short), named);
 });
-
-/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
-function shortPath(p: string): string {
-  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
-  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
-}
 
 test("the terminal interface holds an edit at a menu, rejects and allows it, and follows mode changes by /mode and the shortcut", { timeout: 180_000 }, async (t) => {
   const base = tempDir("terminal");
@@ -527,7 +521,7 @@ test("start-up fails, before anything is shown, when a member settingsWithoutIns
 
 const CONTINUE_FIXTURE =fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));
 
-test("usher code --continue shows the latest conversation and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
+test("usher code --continue shows the latest session and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
   const base = tempDir("terminal-continue");
   const home = path.join(base, "home");
   const cwd = path.join(base, "work");
@@ -587,8 +581,8 @@ test("usher code --continue shows the latest conversation and continues it in as
     "Failed to save API key for GitHub Copilot: Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do.",
     "GitHub Copilot's API key entry ends at once in Usher's refusal",
   );
-  assert.deepEqual(next.accountProviders, ["OpenAI"], "the account sign-ins offered are Usher's only");
-  assert.deepEqual(next.flowsStarted, [], "no account sign-in flow ran");
+  assert.deepEqual(next.accountProviders, ["OpenAI"], "the subscription sign-ins offered are Usher's only");
+  assert.deepEqual(next.flowsStarted, [], "no subscription sign-in flow ran");
   assert.deepEqual(next.resume, ["first question", "allowance turn"], "/resume lists this directory's coding sessions only");
   assert.equal(
     next.importBrowser,

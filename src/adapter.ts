@@ -44,6 +44,7 @@ import { findProgramsOnPathOnly, shellTools } from "./shell-env.ts";
 import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
 import { usherHome } from "./paths.ts";
+import { internalError } from "./request-errors.ts";
 import { piConfigModule } from "./pi-internals.ts";
 import {
   envValueRedactor,
@@ -565,11 +566,6 @@ function promptContent(prompt: acp.ContentBlock[]): { text: string; images: Imag
 }
 
 
-/** A JSON-RPC internal error whose human-readable reason is also in `data.message`. */
-function internalError(message: string): acp.RequestError {
-  return new acp.RequestError(-32603, message, { message });
-}
-
 /** A model error's text sent to the client, at most (longer text is cut, with a trailing "…"). */
 const MODEL_ERROR_CHARS = 500;
 
@@ -632,13 +628,23 @@ function redactedError(error: unknown, redact: Redact): unknown {
   return error;
 }
 
-/** `handle()`, with any error it throws passed through redactedError. */
+/** `handle()`, with any error it throws passed through namingAuthFile, then redactedError. */
 async function redactingErrors<T>(redact: Redact, handle: () => Promise<T>): Promise<T> {
   try {
     return await handle();
   } catch (error) {
-    throw redactedError(error, redact);
+    throw redactedError(namingAuthFile(error), redact);
   }
+}
+
+/**
+ * `error` as the client may see it when Pi's auth file cannot be read (AuthFileReadError, at any
+ * request that reads sign-ins): an internal error saying which file and why, never anything it
+ * holds. Any other error is returned as it is.
+ */
+function namingAuthFile(error: unknown): unknown {
+  const unreadable = authFileReadError(error);
+  return unreadable ? internalError(unreadable.message) : error;
 }
 
 /**
@@ -716,25 +722,29 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // Errors of every handler that acts on a running session go through redactingErrors with that
     // session's redaction. A session's own startup (session/new, and the new servers of a
     // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
-    // Usher's wording as it is.
-    .onRequest("session/new", async ({ params }) => {
-      const runtime = await modelRuntime();
-      const model = options.model ?? (await defaultModel(runtime));
-      const store = await newSessionStore(options, params.cwd);
-      let session: UsherSession;
-      try {
-        session = await startSession(params.cwd, params.mcpServers, store, model);
-      } catch (error) {
-        // The client never learns this id: leave no session file behind.
-        fs.rmSync(store.getSessionFile()!, { force: true });
-        throw error;
-      }
-      return {
-        sessionId: session.id,
-        modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
-        configOptions: session.offer.configOptions,
-      };
-    })
+    // Usher's wording as it is: session/new goes through redactingErrors with no redaction, which
+    // still names an auth file that cannot be read.
+    // Cancelling the request (`$/cancel_request`) stops its Sign-in reads (`signal`).
+    .onRequest("session/new", ({ params, signal }) =>
+      redactingErrors(NO_REDACTION, async () => {
+        const runtime = await modelRuntime();
+        const model = options.model ?? (await defaultModel(runtime, { signal }));
+        const store = await newSessionStore(options, params.cwd);
+        let session: UsherSession;
+        try {
+          session = await startSession(params.cwd, params.mcpServers, store, model, signal);
+        } catch (error) {
+          // The client never learns this id: leave no session file behind.
+          fs.rmSync(store.getSessionFile()!, { force: true });
+          throw error;
+        }
+        return {
+          sessionId: session.id,
+          modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
+          configOptions: session.offer.configOptions,
+        };
+      }),
+    )
     // A load stops the open session it replaces: that session's text is redacted.
     .onRequest("session/load", ({ params, client }) => redactingErrors(redactorOf(params.sessionId), () => loadSession(params, client)))
     .onRequest("session/set_mode", ({ params, client }) =>
@@ -771,10 +781,6 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         session.turn = turn;
         try {
           return await runTurn(session, turn.signal, params.prompt, client);
-        } catch (error) {
-          // Pi's auth file cannot be read: say which file and why (never anything it holds).
-          const unreadable = authFileReadError(error);
-          throw unreadable ? internalError(unreadable.message) : error;
         } finally {
           if (session.turn === turn) session.turn = undefined;
         }
@@ -953,16 +959,17 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   /**
    * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
    * session table. On failure, or when the connection closes first, nothing is left running:
-   * no Pi session, no MCP server process.
+   * no Pi session, no MCP server process. `signal` aborts the Sign-in read of the model offer.
    */
   function startSession(
     cwd: string,
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
+    signal?: AbortSignal,
   ): Promise<UsherSession> {
     if (connectionClosed) return Promise.reject(internalError("The connection closed before the session could start."));
-    return tracked(buildSession(cwd, mcpServers, store, model));
+    return tracked(buildSession(cwd, mcpServers, store, model, signal));
   }
 
   async function buildSession(
@@ -970,6 +977,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<UsherSession> {
     const runtime = await modelRuntime();
     // Before anything is started that would have to be stopped if this failed.
@@ -988,7 +996,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     let offer: ModelOffer;
     try {
       await Promise.race([mcp.ready(), whenConnectionClosed]);
-      offer = await offerModels(runtime, pi.model);
+      offer = await offerModels(runtime, pi.model, { signal });
       if (connectionClosed) await whenConnectionClosed;
     } catch (error) {
       // No half-built session: stop it and its MCP server processes.

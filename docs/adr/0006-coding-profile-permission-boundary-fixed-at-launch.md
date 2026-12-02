@@ -48,3 +48,7 @@ Instruction files (`AGENTS.md`, `CLAUDE.md`) reach the model, but they cannot ch
 - **A sandbox for shell commands.** Out of scope in spec #22; instead the README says plainly that an allowed command is not confined.
 
 Source: spec #22 and tickets #24 to #32.
+
+## Amendment, 2026-12-02 (spec #48, ticket #52)
+
+The `PATH`-only lookup of programs started by name alone also holds on the ACP path, not only in the terminal interface: Pi's shell tools, ripgrep and fd, and the command of each MCP server named in session/new or session/load. An MCP server's command named alone is looked for on the `PATH` of that server's own environment, never in the folder the session is opened in; when it is not there, session/new fails with a message naming the command. Shell commands (the shell tools and `!`) get the user's own values of the `PI_*` variables Usher sets for its own Pi (`PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, `PI_CODING_AGENT_DIR`), or none when the user set none, not Usher's.

@@ -63,9 +63,9 @@ export const DEFAULT_MODELS: readonly { provider: string; id: string }[] = [
   { provider: "google", id: "gemini-4-argon" },
 ];
 
-/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks). */
-export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | undefined> {
-  const available = await runtime.getAvailable();
+/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks); `signal` aborts the Sign-in read. */
+export async function defaultModel(runtime: ModelRuntime, options: { signal?: AbortSignal } = {}): Promise<Model<Api> | undefined> {
+  const available = await runtime.getAvailable(undefined, { signal: options.signal });
   for (const entry of DEFAULT_MODELS) {
     const model = available.find((m) => m.provider === entry.provider && m.id === entry.id);
     if (model) return model;
@@ -74,8 +74,18 @@ export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | 
 }
 
 /**
+ * What of `refused` Pi's auth file stores, which `usher login … --replace` replaces: a key stored
+ * as a `command`, another `sign-in`, or undefined for a credential found elsewhere (an environment
+ * variable, or a key handed in).
+ */
+function storedAs(refused: RefusedSignIn): "command" | "sign-in" | undefined {
+  if (refused.kind === "command-key") return "command";
+  return refused.kind === "stored" ? "sign-in" : undefined;
+}
+
+/**
  * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
- * It names the provider and says an API key or login is missing, and names the sign-ins
+ * It names the provider and says a sign-in is missing, and names the sign-ins
  * Usher does not use (`refused`, stored or from the environment) by provider and kind; it never carries a credential.
  * `fromInside`: the prompt was sent inside `usher code`, where /login signs in too.
  */
@@ -87,7 +97,7 @@ export async function credentialProblem(
 ): Promise<string | undefined> {
   // While Pi's auth file holds a refused entry for Sign in with ChatGPT's provider, the plain
   // command is refused ("Usher will not replace it"): name the one that replaces it, or none.
-  const chatgptHeld = refused.some((r) => r.providerId === CHATGPT_SIGN_IN.providerId && r.kind !== "not-allowed");
+  const chatgptHeld = refused.some((r) => r.providerId === CHATGPT_SIGN_IN.providerId && storedAs(r));
   const chatgpt = chatgptHeld ? replaceCommand(runtime, CHATGPT_SIGN_IN.providerId, CHATGPT_SIGN_IN.name) : `\`usher login ${CHATGPT_SIGN_IN.name}\``;
   const login = `with ${fromInside ? "/login or " : ""}\`usher login <provider>\`${chatgpt ? ` (or Sign in with ChatGPT: ${chatgpt})` : ""}`;
   const model = chosenModel(sessionModel);
@@ -102,15 +112,16 @@ export async function credentialProblem(
       .filter((provider) => provider.auth.apiKey || (provider.auth.oauth && !signInRefusal(provider.id, "oauth")))
       .map((provider) => provider.id);
     const notUsed = refused.length > 0 ? ` Usher does not use these sign-ins: ${refused.map((r) => `${r.providerId} (${r.reason})`).join("; ")}.` : "";
-    const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
+    const named = lacking.length > 0 ? ` Providers without a sign-in: ${lacking.join(", ")}.` : "";
     // `usher login` (and /login) leave a stored sign-in Usher does not use in place unless --replace is given.
     const replaceable = refused.flatMap((r) => {
-      const command = r.kind === "not-allowed" ? undefined : replaceCommand(runtime, r.providerId);
-      return command ? [{ kind: r.kind, command }] : [];
+      const stored = storedAs(r);
+      const command = stored && replaceCommand(runtime, r.providerId);
+      return command ? [{ stored, command }] : [];
     });
-    const what = replaceable.every((r) => r.kind === "command-key") ? "command" : "sign-in";
+    const what = replaceable.every((r) => r.stored === "command") ? "command" : "sign-in";
     const replace = replaceable.length > 0 ? ` Replace the stored ${what} with ${replaceable.map((r) => r.command).join(" or ")}, or` : "";
-    return `No model is usable: no provider has an API key or login.${notUsed}${replace} ${replace ? "add" : "Add"} an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
+    return `No model is usable: no provider has a sign-in.${notUsed}${replace} ${replace ? "add" : "Add"} an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   const own = refused.find((r) => r.providerId === model.provider);
@@ -118,8 +129,9 @@ export async function credentialProblem(
   // `usher login` (and /login) leave a stored sign-in Usher does not use in place unless --replace
   // is given. For a key stored as a command of a provider it does not accept, the file is the only
   // place to replace the command; another stored sign-in no Usher sign-in replaces gets no command.
-  const storedCommand = refused.some((r) => r.providerId === model.provider && r.kind === "command-key");
-  const storedSignIn = refused.some((r) => r.providerId === model.provider && r.kind === "stored");
+  const stored = new Set(refused.filter((r) => r.providerId === model.provider).map(storedAs));
+  const storedCommand = stored.has("command");
+  const storedSignIn = stored.has("sign-in");
   const replace = storedCommand || storedSignIn ? replaceCommand(runtime, model.provider) : undefined;
   const advice = storedCommand
     ? replace
@@ -128,5 +140,5 @@ export async function credentialProblem(
     : storedSignIn
       ? replace && `Replace it with ${replace}`
       : `Add an API key for ${model.provider} ${login}`;
-  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice ? `${advice}, or choose another model` : "Choose another model"}.`;
+  return `No sign-in found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice ? `${advice}, or choose another model` : "Choose another model"}.`;
 }

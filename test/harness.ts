@@ -45,7 +45,7 @@ export interface FakeMcpServer {
   /** Tool calls the server ran, in order, each recorded as it started. */
   calls(): { tool: string; arguments: Record<string, unknown> }[];
   /** Process starts the server recorded, in order. */
-  starts(): { pid: number; parentMarker: string | null; piPackageDir: string | null }[];
+  starts(): { pid: number; parentMarker: string | null; piPackageDir: string | null; pathKeys: string[] }[];
   /** MCP requests the client cancelled (`notifications/cancelled`), in order. */
   cancellations(): { requestId: unknown }[];
   /** How many `hold` calls have sent their result. */
@@ -106,7 +106,7 @@ export function fakeMcpServer(
       env,
     },
     calls: () => read().filter((e) => e.event === "call").map(({ tool, arguments: args }) => ({ tool, arguments: args })),
-    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker, piPackageDir }) => ({ pid, parentMarker, piPackageDir })),
+    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker, piPackageDir, pathKeys }) => ({ pid, parentMarker, piPackageDir, pathKeys })),
     cancellations: () => read().filter((e) => e.event === "cancelled").map(({ requestId }) => ({ requestId })),
     holdsAnswered: () => read().filter((e) => e.event === "answered").length,
     releaseHolds: () => fs.writeFileSync(`${recordFile}.release`, ""),
@@ -194,6 +194,25 @@ export function watchChildren(): void {
     if (child.pid !== undefined) closedByPid.set(child.pid, new Promise<void>((resolve) => child.on("close", () => resolve())));
     return child;
   }) as typeof spawn;
+}
+
+/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
+export function shortPath(p: string): string {
+  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
+  return childProcess.spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
+}
+
+/**
+ * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
+ * need a privilege the test lacks, a junction (which Windows follows the same way).
+ */
+export function linkFolder(target: string, link: string): void {
+  try {
+    fs.symlinkSync(target, link, "dir");
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+    fs.symlinkSync(target, link, "junction");
+  }
 }
 
 /** Resolves when every process of `pids` has closed; `watchChildren()` must have seen it start. */

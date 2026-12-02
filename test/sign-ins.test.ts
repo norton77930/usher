@@ -245,6 +245,7 @@ test("a delete checks the entry it deletes under the same hold of Pi's lock: one
   claudeStored();
   await assert.rejects(credentials.delete("anthropic"), /Usher does not remove the sign-in stored for anthropic \(a Claude Pro\/Max sign-in/);
   assert.deepEqual(stored(), claude, "the Claude sign-in stays");
+  assert.equal(fs.existsSync(`${authFile}.lock`), false, "the refused delete let go of Pi's lock");
 
   // The Pi CLI stores a Claude sign-in as soon as a hold of the lock ends: after the delete's own,
   // so the key checked is the key deleted, and the Claude sign-in stays.
@@ -258,6 +259,19 @@ test("a delete checks the entry it deletes under the same hold of Pi's lock: one
   await credentials.delete("anthropic");
   assert.deepEqual(stored(), claude, "the Claude sign-in stored after the delete stays");
   assert.equal(waits.waits, 1, "one hold of Pi's lock");
+});
+
+test("a delete reads the auth file as a read does: a leading BOM is dropped, and content that is not an object is a damaged file", async (t) => {
+  const { credentials, authFile } = await bareAuthFileStore(t, {});
+  fs.writeFileSync(authFile, `﻿${JSON.stringify({ openai: FAKE_KEY, google: { type: "api_key", key: "fake-google-key-7777" } })}`);
+  await credentials.delete("openai");
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^﻿/, ""))), ["google"], "only the deleted entry is gone");
+
+  for (const content of ["null", "[]", '"text"']) {
+    fs.writeFileSync(authFile, content);
+    await assert.rejects(credentials.delete("openai"), /Pi's auth file \(auth\.json in Pi's agent directory\) is damaged/, content);
+    assert.equal(fs.readFileSync(authFile, "utf8"), content, `${content}: the file stays as it was`);
+  }
 });
 
 test("one refused-Sign-in call waits on Pi's lock at most once, even when the auth file changes between its reads", async (t) => {

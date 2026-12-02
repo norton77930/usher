@@ -14,6 +14,7 @@ import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import type { createMcpExtension, ExtensionFactory, McpServerEntry } from "@earendil-works/pi-coding-agent";
 import { StdioTransport, type JsonRpcMessage, type StdioTransportOptions } from "@earendil-works/pi-mcp";
+import { internalError } from "./request-errors.ts";
 
 /** MCP tool calls may wait minutes for the owner's consent in the browser. */
 export const MCP_CALL_TIMEOUT_SECONDS = 600;
@@ -169,7 +170,9 @@ function isFile(file: string): boolean {
 /**
  * The file a server's `command` names, when it is a name alone (no folder in it) on Windows: the
  * first match on PATH only, a folder after folder and in each the name with each PATHEXT
- * extension in turn (the order Windows uses), taken from `env` (the server's own). Pi starts a
+ * extension in turn (the order Windows uses), then folder after folder the name alone (an
+ * extensionless script that cross-spawn runs through its `#!` line), taken from `env` (the
+ * server's own). Pi starts a
  * server with cross-spawn, which looks in the working directory before PATH, with every
  * extension, and runs a file that begins with `#!` through the program that line names: so a
  * script of that name in the working directory would be run. A command with a folder in it, and
@@ -182,15 +185,18 @@ export function resolveCommand(command: string, env: Record<string, string>, pla
   const value = (name: string) => env[Object.keys(env).find((key) => key.toLowerCase() === name) ?? ""];
   const extensions = (value("pathext") || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
   const own = extensions.some((extension) => command.toLowerCase().endsWith(extension.toLowerCase()));
-  const names = [...(own ? [command] : []), ...extensions.map((extension) => command + extension)];
   const folders = (value("path") ?? "")
     .split(";")
     .map((folder) => folder.trim().replace(/^"(.*)"$/, "$1"))
     .filter(Boolean);
-  for (const folder of folders) {
-    for (const name of names) {
-      const file = path.resolve(folder, name);
-      if (isFile(file)) return file;
+  // As cross-spawn looks: every folder for a PATHEXT name, then every folder for the name alone
+  // (an extensionless script, run through its `#!` line).
+  for (const names of [[...(own ? [command] : []), ...extensions.map((extension) => command + extension)], [command]]) {
+    for (const folder of folders) {
+      for (const name of names) {
+        const file = path.resolve(folder, name);
+        if (isFile(file)) return file;
+      }
     }
   }
   return undefined;
@@ -277,8 +283,7 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
     const command = resolveCommand(server.command, serverEnv(server.env));
     if (command === undefined) {
       // The same failure, as the client sees it, as a command that cannot be started.
-      const message = `MCP server "${server.name}" failed to start: the command "${server.command}" was not found on PATH. Give its full path, or put its folder on PATH.`;
-      throw new acp.RequestError(-32603, message, { message });
+      throw internalError(`MCP server "${server.name}" failed to start: the command "${server.command}" was not found on PATH. Give its full path, or put its folder on PATH.`);
     }
     return { ...server, command };
   });

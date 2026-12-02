@@ -3,12 +3,11 @@
 // directory, and a temporary Pi agent directory, and asserts on marker texts only: the temporary
 // folder's own real ancestors may hold instruction files on this machine.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { browserProfile, codingProfile, type Profile } from "../src/profile.ts";
-import { fauxAssistantMessage, fauxToolCall, startHarness, tempDir, type Harness } from "./harness.ts";
+import { fauxAssistantMessage, fauxToolCall, linkFolder, shortPath, startHarness, tempDir, type Harness } from "./harness.ts";
 
 // Pi's grep and find download ripgrep and fd when they are missing: keep the suite offline.
 process.env.PI_OFFLINE = "1";
@@ -94,24 +93,20 @@ test("a coding session does not give the model the context file in Pi's agent di
   assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);
 });
 
-/**
- * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
- * need a privilege the test lacks, a junction (which Windows follows the same way).
- */
-function linkFolder(target: string, link: string): void {
-  try {
-    fs.symlinkSync(target, link, "dir");
-  } catch (error) {
-    if (process.platform !== "win32") throw error;
-    fs.symlinkSync(target, link, "junction");
-  }
-}
+test("a working directory reached through a link gives the model its own AGENTS.md and the files of the folders above the link", async () => {
+  const { cwd, agentDir } = layout({ cwd: { "AGENTS.md": "MARKER-CWD-AGENTS" } });
+  const linkParent = fs.realpathSync.native(tempDir("link-parent"));
+  dirs.push(linkParent);
+  fs.writeFileSync(path.join(linkParent, "CLAUDE.md"), "MARKER-LINK-PARENT-CLAUDE");
+  const link = path.join(linkParent, "work-link");
+  linkFolder(cwd, link);
 
-/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
-function shortPath(p: string): string {
-  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
-  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
-}
+  const system = await systemPromptSeen(codingProfile, { cwd: link, agentDir });
+
+  assert.match(system, /MARKER-CWD-AGENTS/);
+  assert.match(system, /MARKER-LINK-PARENT-CLAUDE/);
+  assert.ok(system.indexOf("MARKER-LINK-PARENT-CLAUDE") < system.indexOf("MARKER-CWD-AGENTS"), "the ancestor's file comes first");
+});
 
 /** A working directory `work` inside an agent directory, each holding an AGENTS.md marker. */
 function workingDirectoryInsideAgentDir() {

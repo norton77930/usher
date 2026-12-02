@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
+  closed,
   fakeMcpServer,
   fauxAssistantMessage,
   fauxToolCall,
-  isRunning,
   startHarness,
   waitUntil,
+  watchChildren,
   within,
   type Harness,
   type PermissionAnswer,
 } from "./harness.ts";
+
+watchChildren();
 
 let h: Harness;
 afterEach(async () => {
@@ -131,7 +134,7 @@ test("session/cancel during a running MCP tool call ends the turn as cancelled w
   // The server is still blocked in the cancelled call; closing the connection stops it anyway.
   const pids = server.starts().map((s) => s.pid);
   await h.close();
-  await waitUntil("the MCP server process to exit", () => !pids.some(isRunning), 5000);
+  await closed(pids);
 });
 
 test("a late result of an MCP call cancelled with its turn reaches neither the client nor the next turn", async () => {
@@ -249,6 +252,34 @@ test("session/cancel while the turn's Sign-in read waits (on Pi's auth-file lock
 
   assert.equal((await within("the cancelled prompt", prompt, PROMPTLY_MS)).stopReason, "cancelled");
 });
+
+for (const models of ["default", "none"] as const) {
+  // With a model given (default), the read is the session's model offer; with none, the default model's.
+  test(`cancelling a session/new while its Sign-in read waits ends it at once (models: ${models})`, async () => {
+    let reading = false;
+    h = await startHarness({
+      models,
+      // Once the runtime is up, every read of usable models settles only when its signal aborts, as
+      // one waiting on Pi's auth-file lock that another holder keeps.
+      modelRuntime: async (runtime) => {
+        runtime.getAvailable = (_providerId, options) =>
+          new Promise((_, reject) => {
+            reading = true;
+            options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+          });
+        return runtime;
+      },
+    });
+    await h.initialize();
+    const cancel = new AbortController();
+    const started = h.agent.request("session/new", { cwd: h.cwd, mcpServers: [] }, { cancellationSignal: cancel.signal });
+    started.catch(() => undefined);
+    await waitUntil("the Sign-in read to start", () => reading);
+    cancel.abort();
+
+    await within("the cancelled session/new", assert.rejects(started), PROMPTLY_MS);
+  });
+}
 
 test("session/cancel with no turn running, for an unknown session, or after a turn ended answers nothing and does not cancel the next turn", async () => {
   h = await startHarness();

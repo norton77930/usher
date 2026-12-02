@@ -58,9 +58,32 @@ test("a PATH entry in quotes, empty, or relative", windows, (t) => {
   assert.equal(found("tool", {}), undefined, "no PATH holds nothing");
 });
 
+test("a PATH entry relative to another drive is taken from that drive's current folder, not Usher's own", windows, (t) => {
+  const dir = folderWith(t, "tool.cmd");
+  const drive = path.parse(dir).root.slice(0, 2);
+  if (drive.toLowerCase() === path.parse(process.cwd()).root.slice(0, 2).toLowerCase()) {
+    t.skip("the temp folder is on Usher's own drive");
+    return;
+  }
+  // As Windows resolves `X:folder`: from X:'s current folder (the hidden =X: variable), else its root.
+  const base = process.env[`=${drive.toUpperCase()}`] ?? `${drive}\\`;
+  const entry = `${drive}${path.relative(base, dir)}`;
+  assert.ok(!path.isAbsolute(entry), `${entry} is drive-relative`);
+  assert.equal(found("tool", { Path: entry }), at(dir, "tool.cmd"));
+});
+
 test("a command with an extension and no separator is found as it is named", windows, (t) => {
   const dir = folderWith(t, "node.exe");
   assert.equal(found("node.exe", { Path: dir }), at(dir, "node.exe"));
+});
+
+test("a file of the name alone (an extensionless #! script) is found after every PATHEXT name, as cross-spawn finds it", windows, (t) => {
+  const bare = folderWith(t, "tool");
+  const withExtension = path.join(path.dirname(bare), "Other");
+  fs.mkdirSync(withExtension);
+  fs.writeFileSync(path.join(withExtension, "tool.cmd"), "");
+  assert.equal(found("tool", { Path: bare }), at(bare, "tool"), "the name alone");
+  assert.equal(found("tool", { Path: [bare, withExtension].join(";") }), at(withExtension, "tool.cmd"), "a PATHEXT name in a later folder first");
 });
 
 test("a command with a drive, a folder or a separator is returned as given", () => {
