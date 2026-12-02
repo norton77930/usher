@@ -233,6 +233,33 @@ async function bareAuthFileStore(t: TestContext, entries: Record<string, Credent
 
 const FAKE_KEY: Credential = { type: "api_key", key: "fake-openai-key-1234" };
 
+test("a delete checks the entry it deletes under the same hold of Pi's lock: one another tool stores meanwhile stays (#54)", async (t) => {
+  const key: Credential = { type: "api_key", key: "sk-ant-api03-fake-key-1234" };
+  const claude = oauth("sk-ant-oat01-fake-access-1234");
+  const { credentials, authFile } = await bareAuthFileStore(t, { anthropic: key });
+  const stored = () => JSON.parse(fs.readFileSync(authFile, "utf8")).anthropic;
+  const claudeStored = () => fs.writeFileSync(authFile, JSON.stringify({ anthropic: claude }));
+
+  // The check reads the file under the lock, not from an earlier read.
+  assert.deepEqual(await credentials.read("anthropic"), key);
+  claudeStored();
+  await assert.rejects(credentials.delete("anthropic"), /Usher does not remove the sign-in stored for anthropic \(a Claude Pro\/Max sign-in/);
+  assert.deepEqual(stored(), claude, "the Claude sign-in stays");
+
+  // The Pi CLI stores a Claude sign-in as soon as a hold of the lock ends: after the delete's own,
+  // so the key checked is the key deleted, and the Claude sign-in stays.
+  fs.writeFileSync(authFile, JSON.stringify({ anthropic: key }));
+  let armed = false;
+  const waits = await lockWaits(t, () => {
+    if (armed) claudeStored();
+    armed = false;
+  });
+  armed = true;
+  await credentials.delete("anthropic");
+  assert.deepEqual(stored(), claude, "the Claude sign-in stored after the delete stays");
+  assert.equal(waits.waits, 1, "one hold of Pi's lock");
+});
+
 test("one refused-Sign-in call waits on Pi's lock at most once, even when the auth file changes between its reads", async (t) => {
   const { credentials, authFile } = await bareAuthFileStore(t, { openai: FAKE_KEY, google: { type: "api_key", key: "fake-google-key-1234" } });
   let writes = 0;

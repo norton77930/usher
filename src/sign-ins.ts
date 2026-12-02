@@ -322,21 +322,26 @@ export class UsherCredentialStore implements CredentialStore {
 
   /**
    * Pi's delete (its /logout). A refused credential belongs to another tool and is not removed
-   * unless `allowReplacing` was called, as modify does not replace it. The stored entry is checked
-   * under Pi's lock (a modify that writes nothing); the delete then takes the lock again.
+   * unless `allowReplacing` was called, as modify does not replace it. Over Pi's auth file the
+   * entry is checked and deleted under one hold of Pi's lock (deleteChecked), so a refused entry
+   * another tool stores meanwhile is never deleted unchecked. A store with no deleteChecked (one of
+   * this process only) is checked under its lock first, then deleted.
    */
   async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
-    if (!this.replaceable.has(providerId)) {
-      await this.inner.modify(
-        providerId,
-        async (current) => {
-          const held = current && credentialRefusal(providerId, current, this.isCommand);
-          if (held) throw new Error(`Usher does not remove the sign-in stored for ${providerId} (${held}): it belongs to another tool.`);
-          return undefined;
-        },
-        options,
-      );
-    }
+    if (this.replaceable.has(providerId)) return this.inner.delete(providerId, options);
+    const check = (current: Credential | undefined): void => {
+      const held = current && credentialRefusal(providerId, current, this.isCommand);
+      if (held) throw new Error(`Usher does not remove the sign-in stored for ${providerId} (${held}): it belongs to another tool.`);
+    };
+    if (hasCheckedDelete(this.inner)) return this.inner.deleteChecked(providerId, check, options);
+    await this.inner.modify(
+      providerId,
+      async (current) => {
+        check(current);
+        return undefined;
+      },
+      options,
+    );
     return this.inner.delete(providerId, options);
   }
 
@@ -376,13 +381,26 @@ export class UsherCredentialStore implements CredentialStore {
 type CredentialReads = Pick<CredentialStore, "read" | "list">;
 
 /** A store that can answer several reads from one load of Pi's auth file (`snapshot`). */
-interface SnapshotCredentialStore extends CredentialStore {
+interface SnapshotCredentialStore extends CheckedDeleteStore {
   /** Reads answered from the file as one load finds it: at most one wait on Pi's lock, then none. */
   snapshot(options?: AuthOperationOptions): Promise<CredentialReads>;
 }
 
 function hasSnapshots(store: CredentialStore): store is SnapshotCredentialStore {
   return typeof (store as Partial<SnapshotCredentialStore>).snapshot === "function";
+}
+
+/** A store that can check an entry and delete it under one hold of Pi's lock (`deleteChecked`). */
+interface CheckedDeleteStore extends CredentialStore {
+  /**
+   * Under one hold of Pi's auth-file lock: read the entry stored for `providerId` (as stored, not
+   * resolved), run `check` on it, which throws to keep it, then delete it.
+   */
+  deleteChecked(providerId: string, check: (stored: Credential | undefined) => void, options?: AuthOperationOptions): Promise<void>;
+}
+
+function hasCheckedDelete(store: CredentialStore): store is CheckedDeleteStore {
+  return typeof (store as Partial<CheckedDeleteStore>).deleteChecked === "function";
 }
 
 function refusalKey(refused: RefusedSignIn): string {
@@ -421,6 +439,7 @@ function withoutFileText(store: SnapshotCredentialStore): SnapshotCredentialStor
     snapshot: async (options) => guardedReads(await guard(() => store.snapshot(options))),
     modify: (providerId, fn, options) => guard(() => store.modify(providerId, fn, options)),
     delete: (providerId, options) => guard(() => store.delete(providerId, options)),
+    deleteChecked: (providerId, check, options) => guard(() => store.deleteChecked(providerId, check, options)),
   };
 }
 
@@ -479,9 +498,10 @@ function openError(file: string): AuthFileReadError | undefined {
  * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
  * whose reads Usher answers itself (withoutCommandKeys, which notes a refusal with `notes`) from
  * the file as loaded under Pi's lock by Pi's `FileAuthStorageBackend` (the backend AuthStorage
- * writes through). AuthStorage is created at the first write or delete, not before: creating it
- * creates the file (as `{}`) and its directory, so a sign-in refused before it writes, or a run
- * that only reads, leaves a machine without the file as it was (a read of no file takes no lock).
+ * writes through). AuthStorage is created at the first write, not before: creating it creates the
+ * file (as `{}`) and its directory, so a sign-in refused before it writes, or a run that only
+ * reads, leaves a machine without the file as it was (a read of no file takes no lock). A delete
+ * goes through that backend itself (deleteChecked), checking the entry under the same hold of the lock.
  * With `readOnly`, Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no
  * file or directory and cannot write. Its reads are answered the same way, from the credentials it
  * loaded (its `load`, private in its types): its own `read` hands back a command key as stored and
@@ -503,18 +523,36 @@ async function piAuthStorage(authPath: string, readOnly: boolean, notes: Refusal
       },
       forget: () => undefined,
     };
-    return withoutFileText(withoutCommandKeys(storage, stored, values, notes));
+    // Pi's read-only store refuses every delete, so its checked delete is its delete.
+    const readOnly: CheckedDeleteStore = {
+      read: (providerId, options) => storage.read(providerId, options),
+      list: (options) => storage.list(options),
+      modify: (providerId, fn, options) => storage.modify(providerId, fn, options),
+      delete: (providerId, options) => storage.delete(providerId, options),
+      deleteChecked: (providerId, _check, options) => storage.delete(providerId, options),
+    };
+    return withoutFileText(withoutCommandKeys(readOnly, stored, values, notes));
   }
   const [{ AuthStorage }, { FileAuthStorageBackend }] = await Promise.all([piAuthStorageModule("AuthStorage"), piAuthStorageModule("FileAuthStorageBackend")]);
-  const stored = authFileReader(new FileAuthStorageBackend(authPath), authPath);
+  const backend = new FileAuthStorageBackend(authPath);
+  const stored = authFileReader(backend, authPath);
   let writable: CredentialStore | undefined;
   const opened = () => (writable ??= AuthStorage.create(authPath));
   // Only modify and delete reach it (withoutCommandKeys answers the reads).
-  const store: CredentialStore = {
+  const store: CheckedDeleteStore = {
     read: (providerId, options) => opened().read(providerId, options),
     list: (options) => opened().list(options),
     modify: (providerId, fn, options) => opened().modify(providerId, fn, options),
     delete: (providerId, options) => opened().delete(providerId, options),
+    // AuthStorage's delete (its parse of the file and its write), with `check` under the same hold of Pi's lock.
+    deleteChecked: (providerId, check, options) =>
+      backend.withLockAsync(async (current) => {
+        const text = (current ?? "").replace(/^﻿/, "");
+        const data = (text ? JSON.parse(text) : {}) as Record<string, Credential | undefined>;
+        check(data[providerId]);
+        delete data[providerId];
+        return { result: undefined, next: JSON.stringify(data, null, 2) };
+      }, options),
   };
   return withoutFileText(withoutCommandKeys(store, stored, values, notes));
 }
@@ -545,7 +583,7 @@ interface RefusalNotes {
  * Pi's; after a write, the next read loads the file again, as Pi's.
  */
 function withoutCommandKeys(
-  store: CredentialStore,
+  store: CheckedDeleteStore,
   stored: AuthFileReader,
   values: ConfigValues,
   notes: RefusalNotes,
@@ -593,6 +631,7 @@ function withoutCommandKeys(
     snapshot: loaded,
     modify: (providerId, fn, options) => written(store.modify(providerId, fn, options)),
     delete: (providerId, options) => written(store.delete(providerId, options)),
+    deleteChecked: (providerId, check, options) => written(store.deleteChecked(providerId, check, options)),
   };
 }
 

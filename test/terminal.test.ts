@@ -103,8 +103,9 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   assert.deepEqual(seen.fullAuto, { asked: false, outside: "out\n" }, "full auto: a write outside the working directory ran unasked");
   assert.deepEqual(seen.network, [], "no connection left the machine");
   // Pi's own files (here the session) went to Usher's home; the Pi directory the test gave holds
-  // only the auth file, and nothing is under ~/.pi.
-  assert.deepEqual(seen.piDirFiles, ["auth.json"]);
+  // nothing of Pi's own (the auth file is created only on the first write, and nothing here
+  // signs in), and nothing is under ~/.pi.
+  assert.deepEqual(seen.piDirFiles, []);
   // The session is named as Pi names those it starts (<timestamp>_<id>.jsonl), in the working directory's folder.
   assert.ok(seen.usherPiDirFiles.some((file: string) => /^coding-sessions\/work-[0-9a-f]+\/[\dT-]+Z_[0-9a-f-]+\.jsonl$/.test(file)), seen.usherPiDirFiles.join(", "));
   assert.ok(!fs.existsSync(path.join(home, ".pi")), "nothing under ~/.pi");
