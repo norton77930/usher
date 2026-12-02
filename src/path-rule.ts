@@ -2,7 +2,9 @@
 // the other. Both sides are compared by their real path, as the native resolver gives it: symbolic
 // links and junctions followed, and on Windows 8.3 short names expanded and the on-disk letter
 // case taken. A path that does not exist yet is its nearest existing ancestor's real path with the
-// rest appended. Letter case is ignored on Windows only.
+// rest appended. On Windows only, the case of ASCII letters (A-Z) is ignored, as NTFS always
+// ignores it; every other character must match exactly, since a fold JavaScript makes (KELVIN SIGN
+// to k, say) may be one NTFS does not, and a part that does not exist yet has no on-disk case.
 //
 // Every place Usher compares paths uses it: the working directory check behind permission requests
 // (working-directory.ts, which first rejects what Pi's normaliser rejects), the shell's
@@ -67,14 +69,14 @@ function parentOf(current: string, target: string, missing: string[]): string {
   return parent;
 }
 
-/** How a real path is compared: as written, without letter case on Windows. */
+/** How a real path is compared: as written, without the case of ASCII letters on Windows. */
 function key(p: string): string {
-  return IS_WINDOWS ? p.toLowerCase() : p;
+  return IS_WINDOWS ? p.replace(/[A-Z]/g, (letter) => letter.toLowerCase()) : p;
 }
 
 /**
  * Whether `target` is `root` or lies inside it, both already real paths (or both as written, when
- * a caller judges the spelling itself). Ignores letter case on Windows only.
+ * a caller judges the spelling itself). Ignores the case of ASCII letters on Windows only.
  */
 export function within(root: string, target: string): boolean {
   const rootKey = key(path.resolve(root));

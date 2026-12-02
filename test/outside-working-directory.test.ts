@@ -7,6 +7,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { after, afterEach, test } from "node:test";
+import { samePath, within } from "../src/path-rule.ts";
 import { createPermissionGate, type AskUser } from "../src/permission-gate.ts";
 import { codingProfile } from "../src/profile.ts";
 import { fauxAssistantMessage, fauxToolCall, linkFolder, shortPath, startHarness, tempDir, type Harness } from "./harness.ts";
@@ -258,6 +259,14 @@ test("on Windows, letter case, slashes, trailing separators and the \\\\?\\ pref
   }
 });
 
+test("on Windows, the path rule ignores the case of ASCII letters only", windows, () => {
+  // KELVIN SIGN lowercases to "k" in JavaScript, but NTFS keeps it apart from "K" and "k" (#58).
+  assert.equal(samePath("C:\\x\\WORK", "C:\\x\\work"), true);
+  assert.equal(within("C:\\x\\work", "C:\\X\\WORK\\new.txt"), true);
+  assert.equal(samePath("C:\\x\\wor\u212A", "C:\\x\\work"), false);
+  assert.equal(within("C:\\x\\work", "C:\\x\\wor\u212A\\new.txt"), false);
+});
+
 test("on Windows, a Git Bash style /c/... path is judged as the drive path Pi turns it into", windows, async () => {
   const { project, outside } = layout();
   const bashStyle = (p: string) => `/${p[0].toLowerCase()}/${p.slice(3).replaceAll("\\", "/")}`;
@@ -495,6 +504,28 @@ test("on Windows, in auto-edit an edit and a write through a case-only different
   const cwd = workingDirectory();
 
   assert.deepEqual(await askedInAutoEditThrough(cwd, cwd.toUpperCase()), []);
+});
+
+test("on Windows, in auto-edit a write to a new folder whose name only folds to the working directory's outside ASCII asks", windows, async () => {
+  // KELVIN SIGN lowercases to "k" in JavaScript, but NTFS keeps "wor\u212A" apart from "work" (#58).
+  const x = workingDirectory();
+  const cwd = path.join(x, "work");
+  fs.mkdirSync(cwd);
+  const sibling = path.join(x, "wor\u212A");
+  const harness = await startHarness({ profile: codingProfile, cwd });
+  h = harness;
+  const { sessionId } = await harness.newSession();
+  await harness.agent.request("session/set_mode", { sessionId, modeId: "auto-edit" });
+  harness.answerPermissions("reject");
+  harness.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("write", { path: path.join(sibling, "new.txt"), content: "new\n" }, { id: "call_write" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage("Done."),
+  ]);
+
+  assert.equal((await harness.prompt(sessionId, "Write")).stopReason, "end_turn");
+
+  assert.deepEqual(harness.permissionRequests.map((r) => r.toolCall.toolCallId), ["call_write"]);
+  assert.equal(fs.existsSync(sibling), false);
 });
 
 test("reading Usher's sign-in file asks, and a rejected read does not show the model the key", async () => {
