@@ -632,13 +632,23 @@ function redactedError(error: unknown, redact: Redact): unknown {
   return error;
 }
 
-/** `handle()`, with any error it throws passed through redactedError. */
+/** `handle()`, with any error it throws passed through namingAuthFile, then redactedError. */
 async function redactingErrors<T>(redact: Redact, handle: () => Promise<T>): Promise<T> {
   try {
     return await handle();
   } catch (error) {
-    throw redactedError(error, redact);
+    throw redactedError(namingAuthFile(error), redact);
   }
+}
+
+/**
+ * `error` as the client may see it when Pi's auth file cannot be read (AuthFileReadError, at any
+ * request that reads sign-ins): an internal error saying which file and why, never anything it
+ * holds. Any other error is returned as it is.
+ */
+function namingAuthFile(error: unknown): unknown {
+  const unreadable = authFileReadError(error);
+  return unreadable ? internalError(unreadable.message) : error;
 }
 
 /**
@@ -716,25 +726,28 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // Errors of every handler that acts on a running session go through redactingErrors with that
     // session's redaction. A session's own startup (session/new, and the new servers of a
     // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
-    // Usher's wording as it is.
-    .onRequest("session/new", async ({ params }) => {
-      const runtime = await modelRuntime();
-      const model = options.model ?? (await defaultModel(runtime));
-      const store = await newSessionStore(options, params.cwd);
-      let session: UsherSession;
-      try {
-        session = await startSession(params.cwd, params.mcpServers, store, model);
-      } catch (error) {
-        // The client never learns this id: leave no session file behind.
-        fs.rmSync(store.getSessionFile()!, { force: true });
-        throw error;
-      }
-      return {
-        sessionId: session.id,
-        modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
-        configOptions: session.offer.configOptions,
-      };
-    })
+    // Usher's wording as it is: session/new goes through redactingErrors with no redaction, which
+    // still names an auth file that cannot be read.
+    .onRequest("session/new", ({ params }) =>
+      redactingErrors(NO_REDACTION, async () => {
+        const runtime = await modelRuntime();
+        const model = options.model ?? (await defaultModel(runtime));
+        const store = await newSessionStore(options, params.cwd);
+        let session: UsherSession;
+        try {
+          session = await startSession(params.cwd, params.mcpServers, store, model);
+        } catch (error) {
+          // The client never learns this id: leave no session file behind.
+          fs.rmSync(store.getSessionFile()!, { force: true });
+          throw error;
+        }
+        return {
+          sessionId: session.id,
+          modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
+          configOptions: session.offer.configOptions,
+        };
+      }),
+    )
     // A load stops the open session it replaces: that session's text is redacted.
     .onRequest("session/load", ({ params, client }) => redactingErrors(redactorOf(params.sessionId), () => loadSession(params, client)))
     .onRequest("session/set_mode", ({ params, client }) =>
@@ -771,10 +784,6 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         session.turn = turn;
         try {
           return await runTurn(session, turn.signal, params.prompt, client);
-        } catch (error) {
-          // Pi's auth file cannot be read: say which file and why (never anything it holds).
-          const unreadable = authFileReadError(error);
-          throw unreadable ? internalError(unreadable.message) : error;
         } finally {
           if (session.turn === turn) session.turn = undefined;
         }

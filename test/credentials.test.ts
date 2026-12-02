@@ -262,6 +262,39 @@ test("an auth file that becomes unreadable fails session/prompt with a message n
   }
 });
 
+test("an auth file that becomes unreadable fails session/new, session/load and session/set_config_option with a message naming the file and the error code", async () => {
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: SECRET } });
+  const authFile = path.join(piDir, "auth.json");
+  const trigger = path.join(piDir, "deny-now");
+  const cwd = tempDir("cred-cwd-denied-start");
+  const namesTheFile = (method: string, failed: Reply["error"]) => {
+    assert.ok(failed, `${method} fails`);
+    assert.ok(failed.message.includes(authFile), `${method}: the message names the file: ${failed.message}`);
+    assert.match(failed.message, /\bEACCES\b/);
+    assert.equal(failed.data?.message, failed.message);
+  };
+  try {
+    const run = await withBin(
+      { PI_CODING_AGENT_DIR: piDir, USHER_TEST_DENIED: "stat", USHER_TEST_DENIED_WHILE: trigger },
+      async (call) => {
+        const created = (await call("session/new", { cwd, mcpServers: [] })).result;
+        const model = created.configOptions.find((o: { category: string }) => o.category === "model");
+        fs.writeFileSync(trigger, "");
+        namesTheFile("session/new", (await call("session/new", { cwd, mcpServers: [] })).error);
+        namesTheFile(
+          "session/set_config_option",
+          (await call("session/set_config_option", { sessionId: created.sessionId, configId: model.id, value: model.currentValue })).error,
+        );
+        namesTheFile("session/load", (await call("session/load", { sessionId: created.sessionId, cwd, mcpServers: [] })).error);
+      },
+      new URL("./auth-file-denied.ts", import.meta.url).href,
+    );
+    assert.ok(!run.all().includes(SECRET), "nothing from the file");
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a new session's default model comes from Usher's table: the first provider with a key, in a fixed order", async () => {
   const cwd = tempDir("cred-cwd-6");
   const current = async (env: Record<string, string>) => {
