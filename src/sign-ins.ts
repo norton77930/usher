@@ -32,7 +32,7 @@ import type {
   LoginOptions,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { samePath } from "./path-rule.ts";
+import { surelySamePath } from "./path-rule.ts";
 import { usherHome } from "./paths.ts";
 import { piAuthStorageModule, piConfigModule, piConfigValueModule, piModelRuntimeModule } from "./pi-internals.ts";
 
@@ -485,7 +485,7 @@ function readErrorOn(file: string, error: unknown): AuthFileReadError | undefine
   if (!(error instanceof Error)) return undefined;
   const { code, path: target } = error as NodeJS.ErrnoException;
   if (typeof code !== "string" || code === "ENOENT" || typeof target !== "string") return undefined;
-  return samePath(target, file) ? new AuthFileReadError(file, code) : undefined;
+  return surelySamePath(target, file) ? new AuthFileReadError(file, code) : undefined;
 }
 
 /**

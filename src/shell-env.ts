@@ -12,7 +12,7 @@
 import path from "node:path";
 import type { BashOperations, ExtensionFactory, ModelRuntime, PowerShellOperations, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { NOT_INHERITED } from "./mcp-servers.ts";
-import { realPath, samePath } from "./path-rule.ts";
+import { mayBeSamePath, realPath } from "./path-rule.ts";
 
 /**
  * Credential variables of Amazon Bedrock, which Pi reads (pi-ai providers/amazon-bedrock.js) but
@@ -196,7 +196,7 @@ async function powerShellOperations(): Promise<PowerShellOperations> {
 async function refuseShellInWorkingDirectory(shell: string, cwd: string): Promise<void> {
   const folders = [...(await resolvedAndReal(cwd)), ...(await resolvedAndReal(process.cwd()))];
   const files = path.win32.isAbsolute(shell) ? await resolvedAndReal(shell) : [];
-  if (files.length === 0 || folders.some((folder) => files.some((file) => samePath(path.dirname(file), folder)))) {
+  if (files.length === 0 || folders.some((folder) => files.some((file) => mayBeSamePath(path.dirname(file), folder)))) {
     throw new Error(`Usher does not run a shell found in the working directory: ${shell}`);
   }
 }

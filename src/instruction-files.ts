@@ -1,6 +1,6 @@
 // Which of the context files Pi's resource loader finds reach the model.
 import path from "node:path";
-import { realPathSync, samePath } from "./path-rule.ts";
+import { mayBeSamePath, realPathSync, surelySamePath } from "./path-rule.ts";
 
 /** A context file as Pi's resource loader gives it: its path and its text. */
 export interface ContextFile {
@@ -41,9 +41,9 @@ export function projectInstructionFiles(found: readonly ContextFile[], cwd: stri
   const agent = [path.resolve(agentDir), realOrAsWritten(agentDir)];
   const allowed = selfAndAncestors(cwd)
     .map(realOrAsWritten)
-    .filter((dir) => !agent.some((spelling) => samePath(spelling, dir)));
+    .filter((dir) => !agent.some((spelling) => mayBeSamePath(spelling, dir)));
   return found.filter((file) => {
     const dir = realOrAsWritten(path.dirname(path.resolve(file.path)));
-    return allowed.some((ancestor) => samePath(ancestor, dir));
+    return allowed.some((ancestor) => surelySamePath(ancestor, dir));
   });
 }
