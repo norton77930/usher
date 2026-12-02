@@ -70,6 +70,38 @@ async function withoutTheSetting<T>(body: () => Promise<T>): Promise<T> {
   }
 }
 
+/** The tools the model is offered on a prompt in `sessionId` of the open harness. */
+async function offeredOnPrompt(sessionId: string): Promise<string[]> {
+  let offered: string[] = [];
+  h!.faux.setResponses([
+    (context) => {
+      offered = toolsOffered(context.messages);
+      return fauxAssistantMessage("ok");
+    },
+  ]);
+  await h!.prompt(sessionId, "What can you do?");
+  return offered;
+}
+
+test("in ACP ripgrep and fd named alone are not taken from the folder they are started in", windows, async (t) => {
+  const dir = tempDir("acp-programs");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const whoami = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe");
+  for (const name of ["rg.exe", "fd.exe"]) fs.copyFileSync(whoami, path.join(dir, name));
+  const local = spawnSync(path.join(dir, "rg.exe"), [], { encoding: "utf8" }).stdout.trim();
+  assert.ok(local, "the copy of whoami prints the user");
+
+  await withoutTheSetting(async () => {
+    // Serving ACP prepares this process; Pi's grep and find then start rg and fd by name, with the
+    // searched folder as the `cwd` option.
+    h = await startHarness({ profile: codingProfile, cwd: dir });
+    for (const name of ["rg", "fd"]) {
+      const output = spawnSync(name, [], { cwd: dir, encoding: "utf8", timeout: 10_000 }).stdout?.trim() ?? null;
+      assert.notEqual(output, local, `${name}: the folder's own program ran`);
+    }
+  });
+});
+
 test("in ACP an MCP server started by its command is not taken from the working directory", windows, async (t) => {
   const cwd = tempDir("mcp-in-cwd");
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
@@ -82,14 +114,7 @@ test("in ACP an MCP server started by its command is not taken from the working 
     // The command by name alone: Node's folder is on PATH.
     const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "node" }] });
 
-    let offered: string[] = [];
-    h.faux.setResponses([
-      (context) => {
-        offered = toolsOffered(context.messages);
-        return fauxAssistantMessage("ok");
-      },
-    ]);
-    await h.prompt(sessionId, "What can you do?");
+    const offered = await offeredOnPrompt(sessionId);
     assert.ok(offered.includes("mcp__fake__navigate"), "the server on PATH started and offered its tools");
     assert.equal(server.starts().length, 1);
   });
@@ -110,14 +135,7 @@ require("node:fs").writeFileSync(${JSON.stringify(mark)}, "ran");
     const server = fakeMcpServer();
     try {
       const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "node" }] });
-      let offered: string[] = [];
-      h.faux.setResponses([
-        (context) => {
-          offered = toolsOffered(context.messages);
-          return fauxAssistantMessage("ok");
-        },
-      ]);
-      await h.prompt(sessionId, "What can you do?");
+      const offered = await offeredOnPrompt(sessionId);
       assert.ok(offered.includes("mcp__fake__navigate"), "the node on PATH started and offered its tools");
     } finally {
       // Checked first when the start-up failed too: the script's run is the reason.
@@ -135,7 +153,20 @@ test("in ACP an MCP server command that is not on PATH fails the session naming 
   await withoutTheSetting(async () => {
     h = await startHarness({ profile: codingProfile, cwd });
     const server = fakeMcpServer();
-    await assert.rejects(h.newSession({ mcpServers: [{ ...server.entry, command: "usher-no-such-server" }] }), /"usher-no-such-server" was not found on PATH/);
+    const entry = {
+      ...server.entry,
+      command: "usher-no-such-server",
+      args: ["--token-arg-4d1f"],
+      env: [...server.entry.env, { name: "USHER_TEST_TOKEN", value: "fake-token-value-8c2e" }],
+    };
+    await assert.rejects(h.newSession({ mcpServers: [entry] }), (error: Error & { data?: { message?: string } }) => {
+      assert.match(error.message, /"usher-no-such-server" was not found on PATH/);
+      // The command as configured, and nothing else of the entry.
+      for (const text of [error.message, error.data?.message ?? ""]) {
+        assert.ok(!text.includes("--token-arg-4d1f") && !text.includes("fake-token-value-8c2e"), `no args or env values: ${text}`);
+      }
+      return true;
+    });
   });
   assert.equal(fs.existsSync(mark), false, "the script of the working directory ran");
 });
@@ -151,14 +182,7 @@ test("in ACP an MCP server command that is a .cmd file on PATH starts", windows,
     h = await startHarness({ profile: codingProfile });
     const server = fakeMcpServer();
     const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "usher-cmd-server" }] });
-    let offered: string[] = [];
-    h.faux.setResponses([
-      (context) => {
-        offered = toolsOffered(context.messages);
-        return fauxAssistantMessage("ok");
-      },
-    ]);
-    await h.prompt(sessionId, "What can you do?");
+    const offered = await offeredOnPrompt(sessionId);
     assert.ok(offered.includes("mcp__fake__navigate"), "the server started through the .cmd file offered its tools");
   });
 });
@@ -176,14 +200,7 @@ test("in ACP an MCP server command that is an extensionless #! script on PATH st
     h = await startHarness({ profile: codingProfile });
     const server = fakeMcpServer();
     const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "usher-shebang-server", args: [] }] });
-    let offered: string[] = [];
-    h.faux.setResponses([
-      (context) => {
-        offered = toolsOffered(context.messages);
-        return fauxAssistantMessage("ok");
-      },
-    ]);
-    await h.prompt(sessionId, "What can you do?");
+    const offered = await offeredOnPrompt(sessionId);
     assert.ok(offered.includes("mcp__fake__navigate"), "the server started through the #! script offered its tools");
   });
 });
@@ -201,15 +218,9 @@ test("in ACP an MCP server command is looked for on the PATH of the server's own
     const server = fakeMcpServer();
     const env = [...server.entry.env, { name: "PATH", value: [bin, process.env[pathKey]].join(path.delimiter) }];
     const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, env, command: "usher-own-path-server" }] });
-    let offered: string[] = [];
-    h.faux.setResponses([
-      (context) => {
-        offered = toolsOffered(context.messages);
-        return fauxAssistantMessage("ok");
-      },
-    ]);
-    await h.prompt(sessionId, "What can you do?");
+    const offered = await offeredOnPrompt(sessionId);
     assert.ok(offered.includes("mcp__fake__navigate"), "the server found on its own PATH offered its tools");
+    assert.deepEqual(server.starts()[0]?.pathKeys, ["PATH"], "the server sees one PATH, the entry's");
   });
 });
 
