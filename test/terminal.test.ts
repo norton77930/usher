@@ -74,11 +74,10 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   for (const dir of [home, cwd, path.join(base, "empty-path")]) fs.mkdirSync(dir, { recursive: true });
   const report = path.join(base, "report.json");
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  const child = spawn(process.execPath, [FIXTURE, report], {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") },
-  });
+  // PI_OFFLINE not set by the user, PI_SKIP_VERSION_CHECK and PI_CODING_AGENT_DIR set.
+  const { PI_OFFLINE: _, ...inherited } = process.env;
+  const env = { ...inherited, HOME: home, USERPROFILE: home, PI_SKIP_VERSION_CHECK: "no", PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") };
+  const child = spawn(process.execPath, [FIXTURE, report], { cwd, stdio: ["ignore", "pipe", "pipe"], env });
   let output = "";
   child.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
@@ -89,6 +88,9 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   assert.equal(seen.failed, undefined, `${seen.failed}\nscreen:\n${seen.screen}`);
   assert.equal(seen.runFailed, undefined);
 
+  // A shell command of `usher code` sees none of the Pi variables Usher set for its own Pi (here
+  // PI_OFFLINE), and the values the user had set for the others.
+  assert.equal(seen.piVariables, `PI_OFFLINE=[] PI_SKIP_VERSION_CHECK=[no] PI_CODING_AGENT_DIR=[${path.join(home, "pi-agent")}]`);
   assert.equal(seen.header, true, "Usher's header");
   assert.equal(seen.piDocsLine, false, "Pi's line about explaining itself is gone");
   assert.equal(seen.notice, true, "the missing rg and fd are named");
