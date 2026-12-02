@@ -63,6 +63,15 @@ test("a command with an extension and no separator is found as it is named", win
   assert.equal(found("node.exe", { Path: dir }), at(dir, "node.exe"));
 });
 
+test("a file of the name alone (an extensionless #! script) is found after every PATHEXT name, as cross-spawn finds it", windows, (t) => {
+  const bare = folderWith(t, "tool");
+  const withExtension = path.join(path.dirname(bare), "Other");
+  fs.mkdirSync(withExtension);
+  fs.writeFileSync(path.join(withExtension, "tool.cmd"), "");
+  assert.equal(found("tool", { Path: bare }), at(bare, "tool"), "the name alone");
+  assert.equal(found("tool", { Path: [bare, withExtension].join(";") }), at(withExtension, "tool.cmd"), "a PATHEXT name in a later folder first");
+});
+
 test("a command with a drive, a folder or a separator is returned as given", () => {
   assert.equal(resolveCommand("C:x", { Path: "C:\\nowhere" }, "win32"), "C:x");
   assert.equal(resolveCommand(".\\x", { Path: "C:\\nowhere" }, "win32"), ".\\x");

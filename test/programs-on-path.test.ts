@@ -163,6 +163,31 @@ test("in ACP an MCP server command that is a .cmd file on PATH starts", windows,
   });
 });
 
+test("in ACP an MCP server command that is an extensionless #! script on PATH starts", windows, async (t) => {
+  const bin = tempDir("mcp-shebang-on-path");
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const fake = fileURLToPath(new URL("./fake-mcp-server.ts", import.meta.url));
+  // No extension: cross-spawn runs it through the program its first line names, as it did before #52.
+  fs.writeFileSync(path.join(bin, "usher-shebang-server"), `#!/usr/bin/env node\nimport(${JSON.stringify(pathToFileURL(fake).href)});\n`);
+
+  await withoutTheSetting(async () => {
+    const pathKey = Object.keys(process.env).find((name) => name.toLowerCase() === "path") ?? "PATH";
+    process.env[pathKey] = [bin, process.env[pathKey]].join(path.delimiter);
+    h = await startHarness({ profile: codingProfile });
+    const server = fakeMcpServer();
+    const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "usher-shebang-server", args: [] }] });
+    let offered: string[] = [];
+    h.faux.setResponses([
+      (context) => {
+        offered = toolsOffered(context.messages);
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    await h.prompt(sessionId, "What can you do?");
+    assert.ok(offered.includes("mcp__fake__navigate"), "the server started through the #! script offered its tools");
+  });
+});
+
 test("in ACP an MCP server command is looked for on the PATH of the server's own env", windows, async (t) => {
   const bin = tempDir("mcp-cmd-on-own-path");
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
