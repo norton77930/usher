@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { afterEach, test } from "node:test";
 import { startUsher } from "./bin-client.ts";
 import {
+  closed,
   fakeMcpServer,
   fauxAssistantMessage,
   fauxToolCall,
@@ -13,10 +14,13 @@ import {
   startHarness,
   tempDir,
   waitUntil,
+  watchChildren,
   within,
   type Harness,
   type PermissionAnswer,
 } from "./harness.ts";
+
+watchChildren();
 
 const open: Harness[] = [];
 const dirs: string[] = [];
@@ -44,7 +48,7 @@ function sharedDirs() {
 
 /** How long Usher may take to stop everything once the connection closed. */
 const STOP_BOUND_MS = 10_000;
-/** How long a stopped session's MCP server process may take to exit. */
+/** How long a stopped session's MCP server process may take to exit, when the bin started it (no close event reaches this process). */
 const EXIT_BOUND_MS = 5_000;
 
 /**
@@ -62,7 +66,7 @@ async function closeWhileStarting(h: Harness, start: (entry: ReturnType<typeof f
   await within("Usher to stop after the connection closed", h.stopped, STOP_BOUND_MS);
   const pids = server.starts().map((s) => s.pid);
   assert.equal(pids.length, 1);
-  await waitUntil("the MCP server of the late session to exit", () => !pids.some(isRunning), EXIT_BOUND_MS);
+  await closed(pids);
 }
 
 test("a session/new that finishes starting after the connection closed is stopped with its MCP server", async () => {
@@ -108,7 +112,7 @@ test("session/load of a session whose turn waits for permission cancels that tur
   assert.deepEqual(before.calls(), [], "the tool did not run");
   assert.equal(modelAskedAgain, false, "the turn did not go on after the load");
   const pids = before.starts().map((s) => s.pid);
-  await waitUntil("the replaced session's MCP server to exit", () => !pids.some(isRunning), EXIT_BOUND_MS);
+  await closed(pids);
 
   h.faux.setResponses([fauxAssistantMessage("Hello again.")]);
   assert.equal((await h.prompt(sessionId, "Hi")).stopReason, "end_turn");

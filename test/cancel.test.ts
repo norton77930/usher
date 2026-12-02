@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type * as acp from "@agentclientprotocol/sdk";
 import {
+  closed,
   fakeMcpServer,
   fauxAssistantMessage,
   fauxToolCall,
-  isRunning,
   startHarness,
   waitUntil,
+  watchChildren,
   within,
   type Harness,
   type PermissionAnswer,
 } from "./harness.ts";
+
+watchChildren();
 
 let h: Harness;
 afterEach(async () => {
@@ -131,7 +134,7 @@ test("session/cancel during a running MCP tool call ends the turn as cancelled w
   // The server is still blocked in the cancelled call; closing the connection stops it anyway.
   const pids = server.starts().map((s) => s.pid);
   await h.close();
-  await waitUntil("the MCP server process to exit", () => !pids.some(isRunning), 5000);
+  await closed(pids);
 });
 
 test("a late result of an MCP call cancelled with its turn reaches neither the client nor the next turn", async () => {
