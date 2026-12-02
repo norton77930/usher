@@ -89,8 +89,12 @@ async function acpRequest(target: Target): Promise<http.IncomingHttpHeaders> {
   return server.requests[0]!;
 }
 
-/** One prompt to `target` through a session built as `usher code` builds it (createPiSession; terminal.ts reuses its settings). */
-async function codeRequest(target: Target): Promise<http.IncomingHttpHeaders> {
+/**
+ * One prompt to `target` through a session built as `usher code` builds it (createPiSession;
+ * terminal.ts reuses its settings). `telemetryToggledOn`: first turn install telemetry on in the
+ * session's settings, as the toggle of Pi's /settings does.
+ */
+async function codeRequest(target: Target, { telemetryToggledOn = false } = {}): Promise<http.IncomingHttpHeaders> {
   const agentDir = tempDir("agent");
   const cwd = tempDir("cwd");
   dirs.push(agentDir, cwd);
@@ -100,6 +104,7 @@ async function codeRequest(target: Target): Promise<http.IncomingHttpHeaders> {
   assert.ok(model, `${target}/stub is usable`);
   const session = await createPiSession({ profile: codingProfile, agentDir }, runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model }, { bind: false });
   try {
+    if (telemetryToggledOn) session.settingsManager.setEnableInstallTelemetry(true);
     await session.prompt("Hi");
   } finally {
     session.dispose();
@@ -128,4 +133,13 @@ for (const [via, request] of Object.entries(PATHS)) {
       assert.match(String(headers["user-agent"]), /^pi\/\S+ \(/);
     });
   }
+}
+
+for (const target of TARGETS) {
+  test(`usher code: install telemetry turned on in the session's settings (Pi's /settings) brings no attribution to ${target}`, async () => {
+    const headers = await codeRequest(target, { telemetryToggledOn: true });
+
+    for (const name of ALL_ATTRIBUTION_HEADERS) assert.equal(headers[name], undefined, `${name} is not sent`);
+    assert.match(String(headers["user-agent"]), /^pi\/\S+ \(/);
+  });
 }

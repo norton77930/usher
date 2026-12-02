@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { codingProfile } from "../src/profile.ts";
 import { newSessionDir, workingDirectoryKey } from "../src/session-store.ts";
-import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher, quitAsUsher } from "../src/terminal.ts";
+import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher, quitAsUsher, settingsWithoutInstallTelemetry } from "../src/terminal.ts";
 import { tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
@@ -377,10 +377,46 @@ test("start-up fails, naming the member, when a member of Pi's interactive mode 
 test("Pi's interactive mode still has every member Usher replaces, and its /quit command", async () => {
   const pi = await import("@earendil-works/pi-coding-agent");
   const prototype = pi.InteractiveMode.prototype as unknown as Record<string, unknown>;
-  for (const name of REPLACED_MEMBERS) assert.equal(typeof prototype[name], "function", name);
+  for (const name of [...REPLACED_MEMBERS, "showSettingsSelector"]) assert.equal(typeof prototype[name], "function", name);
   const { piSlashCommandsModule } = await import("../src/pi-internals.ts");
   const { BUILTIN_SLASH_COMMANDS } = await piSlashCommandsModule();
   assert.ok(BUILTIN_SLASH_COMMANDS.some((command) => command.name === "quit"));
+});
+
+/** A stand-in for Pi 1.5.2's interactive mode as far as settingsWithoutInstallTelemetry reaches it: /settings shows its list. */
+function settingsFakes() {
+  const items = [
+    { id: "collapse-changelog", label: "Collapse changelog" },
+    { id: "install-telemetry", label: "Install telemetry" },
+    { id: "default-project-trust", label: "Default project trust" },
+  ];
+  const mode = {
+    editorContainer: { children: [] as object[] },
+    showSettingsSelector(this: { editorContainer: { children: object[] } }) {
+      this.editorContainer.children = [{ getSettingsList: () => ({ items, filteredItems: items }) }];
+    },
+  };
+  return { mode, items };
+}
+
+test("Pi's /settings shows no install telemetry toggle: Usher keeps it off", () => {
+  const { mode, items } = settingsFakes();
+  settingsWithoutInstallTelemetry(mode as never);
+
+  mode.showSettingsSelector();
+  assert.deepEqual(items.map((item) => item.id), ["collapse-changelog", "default-project-trust"]);
+});
+
+test("start-up fails when a member settingsWithoutInstallTelemetry reaches is missing, and /settings fails when the toggle is not found", () => {
+  for (const missing of ["showSettingsSelector", "editorContainer"] as const) {
+    const { mode } = settingsFakes();
+    delete (mode as Record<string, unknown>)[missing];
+    assert.throws(() => settingsWithoutInstallTelemetry(mode as never), new RegExp(`InteractiveMode\\.${missing}.* was not found`), missing);
+  }
+  const { mode, items } = settingsFakes();
+  items.splice(1, 1);
+  settingsWithoutInstallTelemetry(mode as never);
+  assert.throws(() => mode.showSettingsSelector(), /Install telemetry setting was not found/);
 });
 
 const CONTINUE_FIXTURE =fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));

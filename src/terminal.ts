@@ -10,7 +10,9 @@
 // - Pi's start-up network calls (model catalogues, version and package update checks, install
 //   telemetry) are off: PI_OFFLINE is set before the model runtime is created. It also stops Pi
 //   downloading fd and rg, which the user installs: Pi warns when they are not found, and Usher's
-//   notice says how to install them (terminal-search-tools.ts).
+//   notice says how to install them (terminal-search-tools.ts). Pi's attribution headers stay off
+//   whatever the session's settings say, and /settings has no install telemetry toggle
+//   (settingsWithoutInstallTelemetry).
 // - Pi's own directory (its log directory, keybindings and the other files the interface reads or
 //   writes there) is Usher's, never ~/.pi/agent. Pi's auth file stays where `usher login` writes it.
 // - Sessions live in the working directory's folder of the coding store, the first one (a new one,
@@ -134,6 +136,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   const mode = new pi.InteractiveMode(host, { terminal });
   const { detectInstallChange } = await piConfigModule("detectInstallChange");
   leaveAsUsher(mode, host, { agentDir, cwd, detectInstallChange });
+  settingsWithoutInstallTelemetry(mode);
   await mode.run();
 }
 
@@ -360,6 +363,36 @@ export function leaveAsUsher(
       const build = (child as { build?: () => string }).build;
       if (typeof build === "function") (child as { build: () => string }).build = () => restartUsher(build());
     }
+  };
+}
+
+/** The members of Pi 1.5.2's InteractiveMode (private there) that settingsWithoutInstallTelemetry reaches. */
+interface PiSettings {
+  showSettingsSelector(): void;
+  editorContainer: { children: object[] };
+}
+
+/**
+ * Pi's /settings has an "Install telemetry" toggle. Usher keeps install telemetry off whatever the
+ * session's settings say (adapter.ts createPiSession; only PI_TELEMETRY changes it), and Pi's
+ * version ping is off with PI_OFFLINE, so the toggle would change nothing while its list showed it
+ * on: it is taken out of the list each time /settings opens. Throws, at start-up, when a member
+ * reached is missing, and when /settings opens without the toggle where Usher expects it.
+ */
+export function settingsWithoutInstallTelemetry(mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>): void {
+  const pi = mode as unknown as PiSettings;
+  if (typeof pi.showSettingsSelector !== "function") throw new Error("Pi's InteractiveMode.showSettingsSelector was not found where Usher expects it.");
+  if (!Array.isArray(pi.editorContainer?.children)) throw new Error("Pi's InteractiveMode.editorContainer.children was not found where Usher expects it.");
+  const showSettingsSelector = pi.showSettingsSelector.bind(mode);
+  pi.showSettingsSelector = () => {
+    showSettingsSelector();
+    // The selector is the component shown in the editor's place; its list's items are those shown
+    // (Pi's list filters a copy only once the user searches, which has not happened yet).
+    const selector = pi.editorContainer.children.find((child) => typeof (child as { getSettingsList?: unknown }).getSettingsList === "function");
+    const items = (selector as { getSettingsList(): { items?: unknown } } | undefined)?.getSettingsList().items;
+    const index = Array.isArray(items) ? items.findIndex((item: { id?: unknown }) => item?.id === "install-telemetry") : -1;
+    if (index === -1) throw new Error("Pi's Install telemetry setting was not found where Usher expects it.");
+    (items as unknown[]).splice(index, 1);
   };
 }
 

@@ -184,6 +184,13 @@ export async function createPiSession(
     compaction: { enabled: true, ...COMPACTION, ...options.compaction },
     retry: { enabled: true, ...RETRY, ...options.retry },
   });
+  // Pi reads the setting at each request, and its /settings (usher code) can turn it on: it stays
+  // off whatever the session's settings say (terminal.ts also hides the toggle). PI_TELEMETRY is
+  // still read first.
+  if (typeof settingsManager.getEnableInstallTelemetry !== "function") {
+    throw new Error("Pi's SettingsManager.getEnableInstallTelemetry was not found where Usher expects it.");
+  }
+  settingsManager.getEnableInstallTelemetry = () => false;
   // Pi's generated prompt is used when the loader gives no prompt of its own. An empty string, not
   // undefined, keeps the loader from looking for a prompt file on disk.
   const prompt = profile.systemPrompt;
