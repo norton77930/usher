@@ -9,10 +9,10 @@
 // it the same environment through Pi's `user_bash` hook.
 //
 // Both also refuse a shell found in the working directory (refuseShellInWorkingDirectory).
-import fsp from "node:fs/promises";
 import path from "node:path";
 import type { BashOperations, ExtensionFactory, ModelRuntime, PowerShellOperations, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { NOT_INHERITED } from "./mcp-servers.ts";
+import { realPath, samePath } from "./path-rule.ts";
 
 /**
  * Credential variables of Amazon Bedrock, which Pi reads (pi-ai providers/amazon-bedrock.js) but
@@ -141,13 +141,14 @@ async function powerShellOperations(): Promise<PowerShellOperations> {
  * directory) before PATH, whatever NoDefaultCurrentDirectoryInExePath says. Only that folder
  * itself is refused, not what lies beneath it: `where` does not look there, and Usher started in
  * the home folder would otherwise refuse the user's own PowerShell installed under it. Compared
- * as resolved and as real paths, without case; a path that is not absolute counts as in it. Only
- * called on Windows: elsewhere Pi takes /bin/bash or what `which` finds on PATH.
+ * as resolved and as real paths, by the path rule (path-rule.ts); a path that is not absolute
+ * counts as in it. Only called on Windows: elsewhere Pi takes /bin/bash or what `which` finds on
+ * PATH.
  */
 async function refuseShellInWorkingDirectory(shell: string, cwd: string): Promise<void> {
   const folders = [...(await resolvedAndReal(cwd)), ...(await resolvedAndReal(process.cwd()))];
   const files = path.win32.isAbsolute(shell) ? await resolvedAndReal(shell) : [];
-  if (files.length === 0 || folders.some((folder) => files.some((file) => isDirectlyIn(folder, file)))) {
+  if (files.length === 0 || folders.some((folder) => files.some((file) => samePath(path.dirname(file), folder)))) {
     throw new Error(`Usher does not run a shell found in the working directory: ${shell}`);
   }
 }
@@ -156,14 +157,8 @@ async function refuseShellInWorkingDirectory(shell: string, cwd: string): Promis
 async function resolvedAndReal(target: string): Promise<string[]> {
   const resolved = path.resolve(target);
   try {
-    return [resolved, await fsp.realpath(resolved)];
+    return [resolved, await realPath(resolved)];
   } catch {
     return [resolved];
   }
-}
-
-/** Whether the Windows path `file` is a file of `folder` itself, compared without case. */
-function isDirectlyIn(folder: string, file: string): boolean {
-  const root = folder.toLowerCase().replace(/\\+$/, "");
-  return path.win32.dirname(file).toLowerCase().replace(/\\+$/, "") === root;
 }
