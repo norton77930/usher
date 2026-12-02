@@ -99,22 +99,30 @@ export async function credentialProblem(
       .map((provider) => provider.id);
     const notUsed = refused.length > 0 ? ` Usher does not use these sign-ins: ${refused.map((r) => `${r.providerId} (${r.reason})`).join("; ")}.` : "";
     const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
-    // `usher login` leaves a key stored as a command in place unless --replace is given.
-    const commands = refused.flatMap((r) => (r.kind === "command-key" ? [replaceCommand(runtime, r.providerId)] : [])).filter((c) => c !== undefined);
-    const replace = commands.length > 0 ? ` Replace the stored command with ${commands.join(" or ")}, or` : "";
+    // `usher login` (and /login) leave a stored sign-in Usher does not use in place unless --replace is given.
+    const replaceable = refused.flatMap((r) => {
+      const command = r.kind === "not-allowed" ? undefined : replaceCommand(runtime, r.providerId);
+      return command ? [{ kind: r.kind, command }] : [];
+    });
+    const what = replaceable.every((r) => r.kind === "command-key") ? "command" : "sign-in";
+    const replace = replaceable.length > 0 ? ` Replace the stored ${what} with ${replaceable.map((r) => r.command).join(" or ")}, or` : "";
     return `No model is usable: no provider has an API key or login.${notUsed}${replace} ${replace ? "add" : "Add"} an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   const own = refused.find((r) => r.providerId === model.provider);
   const notUsed = own ? ` Usher does not use ${own.reason}; an API key is needed.` : "";
-  // `usher login` leaves a key stored as a command in place unless --replace is given; for a
-  // provider it does not accept, the file is the only place to replace the command.
-  const stored = refused.some((r) => r.providerId === model.provider && r.kind === "command-key");
-  const replace = stored ? replaceCommand(runtime, model.provider) : undefined;
-  const advice = !stored
-    ? `Add an API key for ${model.provider} ${login}`
-    : replace
+  // `usher login` (and /login) leave a stored sign-in Usher does not use in place unless --replace
+  // is given. For a key stored as a command of a provider it does not accept, the file is the only
+  // place to replace the command; another stored sign-in no Usher sign-in replaces gets no command.
+  const storedCommand = refused.some((r) => r.providerId === model.provider && r.kind === "command-key");
+  const storedSignIn = refused.some((r) => r.providerId === model.provider && r.kind === "stored");
+  const replace = storedCommand || storedSignIn ? replaceCommand(runtime, model.provider) : undefined;
+  const advice = storedCommand
+    ? replace
       ? `Replace the stored command with ${replace}`
-      : "Replace the stored command in Pi's auth file (auth.json in Pi's agent directory) with the key itself";
-  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice}, or choose another model.`;
+      : "Replace the stored command in Pi's auth file (auth.json in Pi's agent directory) with the key itself"
+    : storedSignIn
+      ? replace && `Replace it with ${replace}`
+      : `Add an API key for ${model.provider} ${login}`;
+  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice ? `${advice}, or choose another model` : "Choose another model"}.`;
 }

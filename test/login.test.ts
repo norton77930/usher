@@ -20,8 +20,8 @@ interface Run {
 /**
  * Run `usher <args>` with `input` piped to stdin, in fresh temp directories, until it exits or
  * `until(output)` holds (then it is killed). The Pi agent directory is kept for the test to read;
- * with `auth`, Pi's auth file holds it before the run. `extra`: environment added, and a module
- * preloaded into the bin.
+ * with `auth`, Pi's auth file holds it before the run. `extra`: environment added, a module
+ * preloaded into the bin, and with `emptyPiDir` the Pi agent directory made (empty) before the run.
  */
 async function usher(
   t: { after: (fn: () => void) => void },
@@ -29,12 +29,13 @@ async function usher(
   input: string,
   until?: (output: string) => boolean,
   auth?: Record<string, unknown> | string,
-  extra: { env?: Record<string, string>; preload?: string } = {},
+  extra: { env?: Record<string, string>; preload?: string; emptyPiDir?: boolean } = {},
 ): Promise<Run> {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("login-home");
   const piDir = path.join(home, "pi-agent");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  if (extra.emptyPiDir) fs.mkdirSync(piDir, { recursive: true });
   if (auth) {
     fs.mkdirSync(piDir, { recursive: true });
     fs.writeFileSync(path.join(piDir, "auth.json"), typeof auth === "string" ? auth : JSON.stringify(auth));
@@ -166,6 +167,25 @@ test("with an auth file that cannot be read, usher login names the file and the 
   assert.match(run.output, /\bEACCES\b/);
   assert.doesNotMatch(run.output, /failed unexpectedly/);
   assert.ok(!run.output.includes(KEY) && !run.output.includes("fake-anthropic-key-5678"), "no credential printed");
+});
+
+test("a refused usher login on a Pi directory with no auth file leaves the directory empty: no auth file, no lock file", async (t) => {
+  const probe = probeCommand(t);
+  const refusals: Array<[string, string[], string, RegExp]> = [
+    ["a key given as a command", ["login", "anthropic"], `${probe.command}\n`, /an API key stored as a command, which Usher does not run/],
+    ["a pasted Claude Pro/Max token", ["login", "anthropic"], "sk-ant-oat01-usher-login-fresh-4c1d\n", /Claude Pro\/Max token/],
+    ["nothing entered", ["login", "anthropic"], "\n", /Nothing was entered/],
+    ["a refused provider", ["login", "github-copilot"], `${KEY}\n`, /does not sign in to github-copilot/],
+    ["a provider with no API key sign-in", ["login", "openai-codex"], `${KEY}\n`, /openai-codex has no API key sign-in/],
+    ["no such provider", ["login", "no-such-provider"], `${KEY}\n`, /no provider has that name/],
+  ];
+  for (const [what, args, input, message] of refusals) {
+    const run = await usher(t, args, input, undefined, undefined, { emptyPiDir: true });
+    assert.equal(run.code, 1, `${what}: ${run.output}`);
+    assert.match(run.output, message, what);
+    assert.deepEqual(fs.readdirSync(run.piDir), [], `${what}: the directory is left empty`);
+  }
+  assert.equal(probe.ran(), false, "the command never ran");
 });
 
 test("a key on the command line is refused, not echoed and not stored", async (t) => {

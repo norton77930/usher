@@ -115,7 +115,9 @@ test("a Claude Pro/Max, Codex CLI or GitHub Copilot login in Pi's auth.json is n
       const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
       assert.equal(failed?.code, -32603);
       assert.match(failed!.message, /No model is usable/);
-      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Add an API key/.exec(failed!.message) ?? [];
+      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Replace/.exec(failed!.message) ?? [];
+      // Only the Claude entry has an Usher sign-in that replaces it (#54): its command alone is named.
+      assert.match(failed!.message, /\. Replace the stored sign-in with `usher login anthropic --replace`, or add an API key /);
       assert.match(refused, /anthropic \(a Claude Pro\/Max sign-in/);
       assert.match(refused, /openai-codex \(a Codex CLI sign-in/);
       assert.match(refused, /github-copilot \(GitHub Copilot requests present Visual Studio Code/);
@@ -144,7 +146,9 @@ test("a Claude Pro/Max token in the environment or stored as an API key is never
       const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
       assert.equal(failed?.code, -32603);
       assert.match(failed!.message, /No model is usable/);
-      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Add an API key/.exec(failed!.message) ?? [];
+      const [, refused = ""] = /Usher does not use these sign-ins: (.*?)\. Replace/.exec(failed!.message) ?? [];
+      // The stored token is replaced by `usher login anthropic --replace` (#54); the environment's are not stored.
+      assert.match(failed!.message, /\. Replace the stored sign-in with `usher login anthropic --replace`, or add an API key /);
       assert.match(refused, /anthropic \(a Claude Pro\/Max token stored as an API key/);
       assert.match(refused, /anthropic \(a Claude Pro\/Max token in ANTHROPIC_OAUTH_TOKEN/);
       assert.match(refused, /anthropic \(a Claude Pro\/Max token in ANTHROPIC_AUTH_TOKEN/);
@@ -277,7 +281,7 @@ test("a new session's default model comes from Usher's table: the first provider
   }
 });
 
-test("the per-model credential error says what Usher does not use, the same way for a stored sign-in and for ANTHROPIC_OAUTH_TOKEN, and carries no value", async () => {
+test("the per-model credential error says what Usher does not use, for a stored sign-in and for ANTHROPIC_OAUTH_TOKEN, advises the command that would succeed, and carries no value", async () => {
   // The branch for a session whose model's provider has no credential Usher uses (not "No model is
   // usable"): reached in process, with Usher's model runtime over a temporary Pi directory.
   const token = "sk-ant-oat01-usher-wording-check-4d7a90c3e1";
@@ -290,9 +294,11 @@ test("the per-model credential error says what Usher does not use, the same way 
     assert.ok(model, "an Anthropic model is in the catalog");
     return credentialProblem(runtime, model, await credentials.refusedSignIns());
   };
-  const sentence = (what: string) =>
-    `No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use ${what}, ${reason}; an API key is needed. ` +
-    "Add an API key for anthropic with `usher login <provider>` (or Sign in with ChatGPT: `usher login openai-chatgpt`), or choose another model.";
+  // A stored sign-in is left in place by `usher login anthropic` without --replace (#54); a token in
+  // the environment is not stored, so adding a key is what succeeds.
+  const sentence = (what: string, advice: string) =>
+    `No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use ${what}, ${reason}; an API key is needed. ${advice}, or choose another model.`;
+  const add = "Add an API key for anthropic with `usher login <provider>` (or Sign in with ChatGPT: `usher login openai-chatgpt`)";
   try {
     process.env.PI_CODING_AGENT_DIR = piDir;
     delete process.env.ANTHROPIC_OAUTH_TOKEN;
@@ -300,13 +306,13 @@ test("the per-model credential error says what Usher does not use, the same way 
     // Stored: a Claude Pro/Max sign-in in Pi's auth file.
     fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "oauth", access: token, refresh: `${token}-r`, expires: IN_A_DAY } }));
     const stored = await problem();
-    assert.equal(stored, sentence("a Claude Pro/Max sign-in"));
+    assert.equal(stored, sentence("a Claude Pro/Max sign-in", "Replace it with `usher login anthropic --replace`"));
 
     // Environment: only ANTHROPIC_OAUTH_TOKEN, nothing stored.
     fs.writeFileSync(path.join(piDir, "auth.json"), "{}");
     process.env.ANTHROPIC_OAUTH_TOKEN = token;
     const fromEnv = await problem();
-    assert.equal(fromEnv, sentence("a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN"));
+    assert.equal(fromEnv, sentence("a Claude Pro/Max token in ANTHROPIC_OAUTH_TOKEN", add));
 
     for (const message of [stored, fromEnv]) assert.ok(!message?.includes(token), "no token in the error");
   } finally {

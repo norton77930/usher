@@ -171,6 +171,21 @@ test("/login over a key stored as a command is refused and says to run usher log
   assert.deepEqual(fs.readFileSync(authFile), before, "the auth file is unchanged");
 });
 
+test("/login → Sign in with ChatGPT over a key stored as a command for openai advises usher login openai-chatgpt --replace", async () => {
+  const authFile = path.join(piDir, "auth.json");
+  fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "!echo usher-test-not-run" } }));
+  const before = fs.readFileSync(authFile);
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  await assert.rejects(runtime.login("openai", "oauth", interaction()), (error: Error) => {
+    assert.match(error.message, /belongs to another tool/);
+    assert.match(error.message, /To replace it, run `usher login openai-chatgpt --replace`\./);
+    assert.doesNotMatch(error.message, /usher login openai --replace/);
+    return true;
+  });
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(fs.readFileSync(authFile), before, "the auth file is unchanged");
+});
+
 test("Sign in with ChatGPT from inside the interface presents what usher login presents: Usher's name and Usher's device id", async () => {
   // Usher's device id file, as `usher login openai-chatgpt` left it.
   const usherId = "0f8e5d2c-4b7a-4c1e-9d3f-2a6b8c0e1f47";
@@ -258,6 +273,65 @@ test("a prompt in a session with no model, whose only key is stored as a command
     assert.match(error.message, /^No model is usable/);
     assert.match(error.message, /Replace the stored command with `usher login anthropic --replace`/);
     assert.ok(!error.message.includes("usher-test-not-run"), "the value is not echoed");
+    return true;
+  });
+});
+
+const CLAUDE_SIGN_IN = { type: "oauth", access: "sk-ant-oat01-usher-test-not-a-token", refresh: "fake-refresh", expires: IN_A_DAY };
+
+test("a prompt to anthropic over a stored Claude Pro/Max sign-in names the command that replaces it, not /login or usher login <provider>", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: CLAUDE_SIGN_IN }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const { session, cwd } = await sessionOn(models);
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /Usher does not use a Claude Pro\/Max sign-in/);
+    assert.match(error.message, /Replace it with `usher login anthropic --replace`/);
+    assert.doesNotMatch(error.message, /\/login or|usher login <provider>/);
+    assert.ok(!error.message.includes(CLAUDE_SIGN_IN.access), "the token is not echoed");
+    return true;
+  });
+});
+
+test("a prompt to a provider whose stored sign-in no Usher sign-in can replace names no command", async (t) => {
+  fs.writeFileSync(
+    path.join(piDir, "auth.json"),
+    JSON.stringify({ "openai-codex": { type: "oauth", access: "fake-codex-access", refresh: "fake-codex-refresh", expires: IN_A_DAY, accountId: "acct" } }),
+  );
+  const models = await openUsherModels({ signInsFromInside: true });
+  const cwd = tempDir("inside-cwd");
+  const model = models.runtime.getModels("openai-codex")[0];
+  assert.ok(model, "openai-codex has a model");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model }, { bind: false });
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /Usher does not use a Codex CLI sign-in/);
+    assert.doesNotMatch(error.message, /\/login or|usher login <provider>|usher login openai-codex/);
+    return true;
+  });
+});
+
+test("a prompt in a session with no model, over a stored Claude Pro/Max sign-in, names the command that replaces it", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: CLAUDE_SIGN_IN }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const cwd = tempDir("inside-cwd");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model: undefined }, { bind: false });
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /^No model is usable/);
+    assert.match(error.message, /Replace the stored sign-in with `usher login anthropic --replace`/);
     return true;
   });
 });
