@@ -60,7 +60,7 @@ export function usherDeviceId(): string {
   return id;
 }
 
-/** What an OAuth sign-in started by Usher presents: Usher's name and Usher's device id. */
+/** What Sign in with ChatGPT presents when Usher starts it: Usher's name and Usher's device id. */
 export const USHER_SIGN_IN_IDENTITY: Readonly<LoginOptions> = { agentName: USHER_AGENT_NAME, getDeviceId: usherDeviceId };
 
 /** Providers Usher uses with no credential at all, and why. */
