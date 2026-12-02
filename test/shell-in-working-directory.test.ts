@@ -10,7 +10,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getPowerShellConfig } from "@earendil-works/pi-coding-agent";
-import { tempDir } from "./harness.ts";
+import { linkFolder, shortPath, tempDir } from "./harness.ts";
 
 const SHELL_ENV = pathToFileURL(fileURLToPath(new URL("../src/shell-env.ts", import.meta.url))).href;
 const TERMINAL = pathToFileURL(fileURLToPath(new URL("../src/terminal.ts", import.meta.url))).href;
@@ -59,6 +59,27 @@ for (const name of ["pwsh.exe", "powershell.exe"]) {
     assert.match(seen, new RegExp(`^error: Usher does not run a shell found in the working directory: .*\\\\${name.replace(".", "\\.")}$`, "i"));
   });
 }
+
+test("a PowerShell in the working directory is refused when the working directory is named by a junction or its 8.3 short name", windows, (t) => {
+  const dir = tempDir("shell-in-linked-cwd");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const real = path.join(dir, "real folder");
+  fs.mkdirSync(real);
+  // The name Pi looks for: pwsh.exe when PowerShell 7 is installed, else powershell.exe.
+  const name = path.basename(getPowerShellConfig().shell);
+  fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(real, name));
+  const junction = path.join(dir, "junction");
+  linkFolder(real, junction);
+  const refused = new RegExp(`^error: Usher does not run a shell found in the working directory: .*\\\\${name.replace(".", "\\.")}$`, "i");
+
+  assert.match(powershellCallIn(junction), refused, "through the junction");
+  const short = shortPath(real);
+  if (short.toLowerCase() === real.toLowerCase()) {
+    t.diagnostic("no 8.3 short name differs from the long name here: only the junction was checked");
+    return;
+  }
+  assert.match(powershellCallIn(short), refused, "through the 8.3 short name");
+});
 
 /**
  * Run `script` in a child process in `dir` as Pi would find bash without Git Bash in Program

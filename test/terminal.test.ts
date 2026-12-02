@@ -1,7 +1,7 @@
 // The terminal interface (`usher code`'s terminal.ts) on a scripted terminal with a scripted model,
 // run as its own process (terminal-fixture.ts) in temporary directories, never the user's.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { codingProfile } from "../src/profile.ts";
 import { newSessionDir, workingDirectoryKey } from "../src/session-store.ts";
 import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher, quitAsUsher, settingsWithoutInstallTelemetry } from "../src/terminal.ts";
-import { tempDir } from "./harness.ts";
+import { shortPath, tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
 
@@ -60,12 +60,6 @@ test("on Windows, a session whose file names the working directory by its long n
   const named = SessionManager.open(made.getSessionFile()!, store, here);
   assert.equal(inWorkingDirectory(SessionManager, named, short), named);
 });
-
-/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
-function shortPath(p: string): string {
-  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
-  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
-}
 
 test("the terminal interface holds an edit at a menu, rejects and allows it, and follows mode changes by /mode and the shortcut", { timeout: 180_000 }, async (t) => {
   const base = tempDir("terminal");

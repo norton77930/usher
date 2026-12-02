@@ -196,6 +196,25 @@ export function watchChildren(): void {
   }) as typeof spawn;
 }
 
+/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
+export function shortPath(p: string): string {
+  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
+  return childProcess.spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
+}
+
+/**
+ * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
+ * need a privilege the test lacks, a junction (which Windows follows the same way).
+ */
+export function linkFolder(target: string, link: string): void {
+  try {
+    fs.symlinkSync(target, link, "dir");
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+    fs.symlinkSync(target, link, "junction");
+  }
+}
+
 /** Resolves when every process of `pids` has closed; `watchChildren()` must have seen it start. */
 export async function closed(pids: number[]): Promise<void> {
   await Promise.all(

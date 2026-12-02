@@ -3,14 +3,13 @@
 // working directory asks first; full auto does not ask. First the gate on its own (how a path is
 // judged), then the coding profile end to end through the in-memory harness.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { after, afterEach, test } from "node:test";
 import { createPermissionGate, type AskUser } from "../src/permission-gate.ts";
 import { codingProfile } from "../src/profile.ts";
-import { fauxAssistantMessage, fauxToolCall, startHarness, tempDir, type Harness } from "./harness.ts";
+import { fauxAssistantMessage, fauxToolCall, linkFolder, shortPath, startHarness, tempDir, type Harness } from "./harness.ts";
 
 // Pi's grep and find download ripgrep and fd when they are missing: keep the suite offline.
 process.env.PI_OFFLINE = "1";
@@ -49,19 +48,6 @@ async function decision(toolName: string, input: Record<string, unknown>, workin
   };
   await gate.decide({ id: "call-1", toolName, input }, { modeId, ask, cancelled: new AbortController().signal });
   return asked ? "ask" : "run";
-}
-
-/**
- * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
- * need a privilege the test lacks, a junction (which Windows follows the same way).
- */
-function linkFolder(target: string, link: string): void {
-  try {
-    fs.symlinkSync(target, link, "dir");
-  } catch (error) {
-    if (process.platform !== "win32") throw error;
-    fs.symlinkSync(target, link, "junction");
-  }
 }
 
 /** One call of each of Pi's file tools, at `folder` or at a file in it (`file`, or `editedFile` for edit). */
@@ -180,6 +166,32 @@ test("a path that cannot be resolved asks", async () => {
   assert.equal(await decision("read", { path: "bad\0name.txt" }, project), "ask");
   assert.equal(await decision("read", { path: 42 }, project), "ask");
   assert.equal(await decision("read", { path: "notes.txt" }, path.join(project, "missing-working-directory")), "ask");
+});
+
+test("a path through links that loop asks", async () => {
+  const { project } = layout();
+  linkFolder(path.join(project, "loop-b"), path.join(project, "loop-a"));
+  linkFolder(path.join(project, "loop-a"), path.join(project, "loop-b"));
+
+  assert.equal(await decision("read", { path: path.join("loop-a", "file.txt") }, project), "ask");
+  assert.equal(await decision("write", { path: path.join("loop-a", "file.txt"), content: "x" }, project, "auto-edit"), "ask");
+});
+
+test("a path inside the working directory whose lookup is denied (EACCES) asks, rather than being judged by its ancestor", async (t) => {
+  const { project } = layout();
+  const denied = path.join(project, "denied");
+  fs.mkdirSync(denied);
+  const lstat = fsp.lstat;
+  t.mock.method(fsp, "lstat", async (target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.resolve(String(target)).toLowerCase().startsWith(denied.toLowerCase())) {
+      throw Object.assign(new Error(`EACCES: permission denied, lstat '${target}'`), { code: "EACCES", syscall: "lstat", path: String(target) });
+    }
+    return (lstat as (...args: unknown[]) => Promise<fs.Stats>)(target, ...rest);
+  });
+
+  assert.equal(await decision("read", { path: path.join("denied", "file.txt") }, project), "ask");
+  assert.equal(await decision("write", { path: path.join("denied", "file.txt"), content: "x" }, project, "auto-edit"), "ask");
+  assert.equal(await decision("read", { path: "notes.txt" }, project), "run", "a path elsewhere in the folder still runs");
 });
 
 test("a working directory reached through a link: paths through the link and through its real path are inside", async () => {
@@ -645,9 +657,3 @@ test("a grep or find whose search root contains Usher's home asks in ask and aut
   assert.equal(await decisionGuarding("find", { pattern: "*" }, root, [path.join(root, "later", "usher")]), "ask");
   assert.equal(await decisionGuarding("find", { pattern: "*", path: "src" }, root, [path.join(root, "later", "usher")]), "run");
 });
-
-/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
-function shortPath(p: string): string {
-  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
-  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
-}
