@@ -103,7 +103,10 @@ function shipFiles(fromDir, toDir, files, bundled = new Set()) {
       return entry.isDirectory() ? listed(dir, file) : [file];
     });
   if (bundled.size > 0) {
-    const unknown = listed(fromDir).filter((file) => !files.includes(file) && !bundled.has(path.join(fromDir, file)) && !/\.d\.ts$|\.map$/.test(file));
+    // esbuild names the real path of what it bundled, so when node_modules is a link (a worktree
+    // sharing another checkout's packages) the same file is looked up by its real path too.
+    const wasBundled = (file) => bundled.has(file) || bundled.has(fs.realpathSync(file));
+    const unknown = listed(fromDir).filter((file) => !files.includes(file) && !wasBundled(path.join(fromDir, file)) && !/\.d\.ts$|\.map$/.test(file));
     if (unknown.length > 0) throw new Error(`${fromDir} holds files the bundle neither bundles nor ships: ${unknown.join(", ")}; add them to the lists in scripts/bundle.mjs`);
   }
   for (const file of files) {
