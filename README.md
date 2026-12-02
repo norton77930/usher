@@ -123,7 +123,7 @@ Every session starts in ask mode, `usher code --continue` too. There is no flag 
 
 A tool Usher does not know asks in ask and auto-edit. The terminal interface starts no MCP server in this version.
 
-Change the mode from inside: `/mode` shows a menu of the three, `/mode <id>` (for example `/mode auto-edit`) switches directly, and Alt+M moves to the next one. The footer shows the current mode, and the next tool call follows it. A session started from inside (`/new`, `/resume`, `/fork`) starts in ask mode again.
+Change the mode from inside: `/mode` shows a menu of the three, `/mode <id>` (for example `/mode auto-edit`) switches directly, and Alt+M moves between `ask` and `auto-edit` (and from `full-auto` back to `ask`). Alt+M never enters `full-auto`: reach it only by choosing it, with `/mode full-auto` or the `/mode` menu, which ask nothing more. The footer shows the current mode, and the next tool call follows it. A session started from inside (`/new`, `/resume`, `/fork`) starts in ask mode again.
 
 A permission request is a menu headed by the tool and what it will do: the file's path, or the whole command. Its entries:
 
