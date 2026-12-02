@@ -724,14 +724,15 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
     // Usher's wording as it is: session/new goes through redactingErrors with no redaction, which
     // still names an auth file that cannot be read.
-    .onRequest("session/new", ({ params }) =>
+    // Cancelling the request (`$/cancel_request`) stops its Sign-in reads (`signal`).
+    .onRequest("session/new", ({ params, signal }) =>
       redactingErrors(NO_REDACTION, async () => {
         const runtime = await modelRuntime();
-        const model = options.model ?? (await defaultModel(runtime));
+        const model = options.model ?? (await defaultModel(runtime, { signal }));
         const store = await newSessionStore(options, params.cwd);
         let session: UsherSession;
         try {
-          session = await startSession(params.cwd, params.mcpServers, store, model);
+          session = await startSession(params.cwd, params.mcpServers, store, model, signal);
         } catch (error) {
           // The client never learns this id: leave no session file behind.
           fs.rmSync(store.getSessionFile()!, { force: true });
@@ -958,16 +959,17 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   /**
    * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
    * session table. On failure, or when the connection closes first, nothing is left running:
-   * no Pi session, no MCP server process.
+   * no Pi session, no MCP server process. `signal` aborts the Sign-in read of the model offer.
    */
   function startSession(
     cwd: string,
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
+    signal?: AbortSignal,
   ): Promise<UsherSession> {
     if (connectionClosed) return Promise.reject(internalError("The connection closed before the session could start."));
-    return tracked(buildSession(cwd, mcpServers, store, model));
+    return tracked(buildSession(cwd, mcpServers, store, model, signal));
   }
 
   async function buildSession(
@@ -975,6 +977,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<UsherSession> {
     const runtime = await modelRuntime();
     // Before anything is started that would have to be stopped if this failed.
@@ -993,7 +996,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     let offer: ModelOffer;
     try {
       await Promise.race([mcp.ready(), whenConnectionClosed]);
-      offer = await offerModels(runtime, pi.model);
+      offer = await offerModels(runtime, pi.model, { signal });
       if (connectionClosed) await whenConnectionClosed;
     } catch (error) {
       // No half-built session: stop it and its MCP server processes.

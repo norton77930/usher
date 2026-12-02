@@ -63,9 +63,9 @@ export const DEFAULT_MODELS: readonly { provider: string; id: string }[] = [
   { provider: "google", id: "gemini-4-argon" },
 ];
 
-/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks). */
-export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | undefined> {
-  const available = await runtime.getAvailable();
+/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks); `signal` aborts the Sign-in read. */
+export async function defaultModel(runtime: ModelRuntime, options: { signal?: AbortSignal } = {}): Promise<Model<Api> | undefined> {
+  const available = await runtime.getAvailable(undefined, { signal: options.signal });
   for (const entry of DEFAULT_MODELS) {
     const model = available.find((m) => m.provider === entry.provider && m.id === entry.id);
     if (model) return model;
