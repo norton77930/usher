@@ -1,6 +1,7 @@
 // Test harness shared by every Usher test: an ACP client from the same SDK, connected
 // in memory to the Usher adapter, with a scripted stand-in model (Pi's faux provider).
 // No network, no credential, and every Pi directory points at a fresh temporary folder.
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -173,6 +174,37 @@ export async function within<T>(what: string, promise: Promise<T>, ms = 10_000):
   } finally {
     clearTimeout(timer);
   }
+}
+
+const closedByPid = new Map<number, Promise<void>>();
+let watchingChildren = false;
+
+/**
+ * Start recording every process this test process spawns (the MCP servers Usher starts), so a test
+ * can await a killed one's `close` event instead of polling for its pid. Call it once, before the
+ * first spawn; the test's own timeout is the only limit on the wait.
+ */
+export function watchChildren(): void {
+  if (watchingChildren) return;
+  watchingChildren = true;
+  const spawn = childProcess.spawn;
+  // cross-spawn (MCP clients) looks `spawn` up on the module at each call, so this sees its children.
+  childProcess.spawn = ((...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    if (child.pid !== undefined) closedByPid.set(child.pid, new Promise<void>((resolve) => child.on("close", () => resolve())));
+    return child;
+  }) as typeof spawn;
+}
+
+/** Resolves when every process of `pids` has closed; `watchChildren()` must have seen it start. */
+export async function closed(pids: number[]): Promise<void> {
+  await Promise.all(
+    pids.map((pid) => {
+      const done = closedByPid.get(pid);
+      if (!done) throw new Error(`process ${pid} was not spawned under watchChildren()`);
+      return done;
+    }),
+  );
 }
 
 /** Whether a process with this id is still running. */
