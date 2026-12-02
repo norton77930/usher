@@ -28,7 +28,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
-import type { RefusedSignIn } from "./sign-ins.ts";
+import { authFileReadError, type RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
 import {
   createPermissionGate,
@@ -67,9 +67,10 @@ export interface AdapterOptions {
   modelRuntime: ModelRuntime | (() => Promise<ModelRuntime>);
   /**
    * The stored sign-ins the model runtime does not use (sign-ins.ts), named in the error a prompt
-   * gets for lack of a credential. Unset: none.
+   * gets for lack of a credential. Unset: none. `signal` aborts when the turn is cancelled; the
+   * read then stops waiting and rejects.
    */
-  refusedSignIns?: () => Promise<readonly RefusedSignIn[]>;
+  refusedSignIns?: (options?: { signal?: AbortSignal }) => Promise<readonly RefusedSignIn[]>;
   /**
    * Model for new sessions. Unset: Usher's default table (model-options.ts DEFAULT_MODELS), else
    * Pi picks a default among models with a credential.
@@ -765,6 +766,10 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
         session.turn = turn;
         try {
           return await runTurn(session, turn.signal, params.prompt, client);
+        } catch (error) {
+          // Pi's auth file cannot be read: say which file and why (never anything it holds).
+          const unreadable = authFileReadError(error);
+          throw unreadable ? internalError(unreadable.message) : error;
         } finally {
           if (session.turn === turn) session.turn = undefined;
         }
@@ -813,8 +818,16 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     prompt: acp.ContentBlock[],
     client: acp.AgentContext,
   ): Promise<acp.PromptResponse> {
-    await announceModelChanges(session, client);
-    const problem = await credentialProblem(await modelRuntime(), session.pi.model, (await options.refusedSignIns?.()) ?? []);
+    let refused: readonly RefusedSignIn[];
+    try {
+      await announceModelChanges(session, client, cancelled);
+      refused = (await options.refusedSignIns?.({ signal: cancelled })) ?? [];
+    } catch (error) {
+      // Cancelled while a credential read waited (on Pi's auth-file lock, say).
+      if (cancelled.aborted) return { stopReason: "cancelled" };
+      throw error;
+    }
+    const problem = await credentialProblem(await modelRuntime(), session.pi.model, refused);
     if (problem) throw internalError(problem);
     const { text, images } = promptContent(prompt);
     // Pi does not refuse this itself: it would send the request with the picture replaced by a note.
@@ -1041,8 +1054,8 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
    * own store). Tell the client when the offer differs from the one it last saw; a change the
    * client asked for itself is answered in that response and never announced here.
    */
-  async function announceModelChanges(session: UsherSession, client: acp.AgentContext): Promise<void> {
-    const offer = await offerModels(await modelRuntime(), session.pi.model);
+  async function announceModelChanges(session: UsherSession, client: acp.AgentContext, signal?: AbortSignal): Promise<void> {
+    const offer = await offerModels(await modelRuntime(), session.pi.model, { signal });
     const changed = JSON.stringify(offer.configOptions) !== JSON.stringify(session.offer.configOptions);
     session.offer = offer;
     if (changed) {

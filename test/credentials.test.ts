@@ -233,6 +233,31 @@ test("an auth file that cannot be stat'ed fails session/new with an error naming
   }
 });
 
+test("an auth file that becomes unreadable fails session/prompt with a message naming the file and the error code", async () => {
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: SECRET } });
+  const authFile = path.join(piDir, "auth.json");
+  const trigger = path.join(piDir, "deny-now");
+  const cwd = tempDir("cred-cwd-denied-prompt");
+  try {
+    const run = await withBin(
+      { PI_CODING_AGENT_DIR: piDir, USHER_TEST_DENIED: "stat", USHER_TEST_DENIED_WHILE: trigger },
+      async (call) => {
+        const { sessionId } = (await call("session/new", { cwd, mcpServers: [] })).result;
+        fs.writeFileSync(trigger, "");
+        const failed = (await call("session/prompt", { sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
+        assert.ok(failed, "session/prompt fails");
+        assert.ok(failed.message.includes(authFile), `the message names the file: ${failed.message}`);
+        assert.match(failed.message, /\bEACCES\b/);
+        assert.equal(failed.data?.message, failed.message);
+      },
+      new URL("./auth-file-denied.ts", import.meta.url).href,
+    );
+    assert.ok(!run.all().includes(SECRET), "nothing from the file");
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a new session's default model comes from Usher's table: the first provider with a key, in a fixed order", async () => {
   const cwd = tempDir("cred-cwd-6");
   const current = async (env: Record<string, string>) => {

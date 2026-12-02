@@ -29,10 +29,13 @@ export interface ModelOffer {
   models: Map<string, Model<Api>>;
 }
 
-/** The models that can be used right now (those with a credential), as the model option. */
-export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api> | undefined): Promise<ModelOffer> {
+/**
+ * The models that can be used right now (those with a credential), as the model option. `signal`:
+ * stops the credential reads (a wait on Pi's auth-file lock) when it aborts, rejecting.
+ */
+export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api> | undefined, options: { signal?: AbortSignal } = {}): Promise<ModelOffer> {
   const current = chosenModel(sessionModel);
-  const available = await runtime.getAvailable();
+  const available = await runtime.getAvailable(undefined, { signal: options.signal });
   const models = new Map(available.map((model) => [modelValue(model), model]));
   // Without a usable model, or in a session that has none, there is nothing to choose between.
   if (models.size === 0 || !current) return { configOptions: [], models };

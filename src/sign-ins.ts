@@ -261,9 +261,16 @@ export class UsherCredentialStore implements CredentialStore {
     return this.visible(providerId, await this.inner.read(providerId, options), false);
   }
 
+  /** Reads answered from one load of the file (the inner store's `snapshot`, when it has one). */
+  private async snapshot(options?: AuthOperationOptions): Promise<CredentialReads> {
+    return hasSnapshots(this.inner) ? await this.inner.snapshot(options) : this.inner;
+  }
+
+  /** The entries Usher uses, from one snapshot (one wait on Pi's lock at most). */
   async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
-    const entries = await this.inner.list(options);
-    const refusals = await Promise.all(entries.map((entry) => this.refusal(entry, options)));
+    const reads = await this.snapshot(options);
+    const entries = await reads.list(options);
+    const refusals = await Promise.all(entries.map((entry) => this.refusal(entry, options, reads)));
     return entries.filter((_, index) => refusals[index] === undefined);
   }
 
@@ -275,10 +282,11 @@ export class UsherCredentialStore implements CredentialStore {
     this.replaceable.add(providerId);
   }
 
-  /** Why the credential stored for `providerId` is not used, or undefined (none, or one Usher uses). */
+  /** Why the credential stored for `providerId` is not used, or undefined (none, or one Usher uses); from one snapshot. */
   async storedRefusal(providerId: string, options?: AuthOperationOptions): Promise<string | undefined> {
-    const entry = (await this.inner.list(options)).find((candidate) => candidate.providerId === providerId);
-    return entry ? (await this.refusal(entry, options))?.reason : undefined;
+    const reads = await this.snapshot(options);
+    const entry = (await reads.list(options)).find((candidate) => candidate.providerId === providerId);
+    return entry ? (await this.refusal(entry, options, reads))?.reason : undefined;
   }
 
   /**
@@ -332,7 +340,7 @@ export class UsherCredentialStore implements CredentialStore {
    * waits on Pi's lock at most once; a call whose `options.signal` aborts stops waiting.
    */
   async refusedSignIns(options?: AuthOperationOptions): Promise<RefusedSignIn[]> {
-    const reads = hasSnapshots(this.inner) ? await this.inner.snapshot(options) : this.inner;
+    const reads = await this.snapshot(options);
     const entries = await reads.list(options);
     const noted = new Set([...this.refusedElsewhere.values()].map((refused) => refused.providerId));
     const [reasons] = await Promise.all([

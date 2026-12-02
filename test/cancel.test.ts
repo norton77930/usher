@@ -231,6 +231,25 @@ test("session/cancel right behind session/prompt ends that turn as cancelled bef
   assert.equal((await h.prompt(sessionId, "Hi")).stopReason, "end_turn");
 });
 
+test("session/cancel while the turn's Sign-in read waits (on Pi's auth-file lock) ends the turn as cancelled at once", async () => {
+  let reading = false;
+  // A read that settles only when its signal aborts, as one waiting on a lock another holder keeps.
+  h = await startHarness({
+    refusedSignIns: (options) =>
+      new Promise((_, reject) => {
+        reading = true;
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+      }),
+  });
+  const { sessionId } = await h.newSession();
+
+  const prompt = h.prompt(sessionId, "Hello");
+  await waitUntil("the Sign-in read to start", () => reading);
+  await h.cancel(sessionId);
+
+  assert.equal((await within("the cancelled prompt", prompt, PROMPTLY_MS)).stopReason, "cancelled");
+});
+
 test("session/cancel with no turn running, for an unknown session, or after a turn ended answers nothing and does not cancel the next turn", async () => {
   h = await startHarness();
   const { sessionId } = await h.newSession();

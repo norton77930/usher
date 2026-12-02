@@ -149,6 +149,33 @@ test("a bin process killed between turns loses nothing: a new process replays ev
   assert.equal(await second.close(), 0, `stderr:\n${second.stderr()}`);
 });
 
+// Pi waits up to 30 s on a held auth-file lock before it gives up or takes the lock over; a
+// cancelled turn must not wait for that.
+test("session/cancel answers a prompt at once while its credential reads wait on the auth file's lock", async (t) => {
+  const home = tempDir("cancel-lock-home");
+  const cwd = tempDir("cancel-lock-cwd");
+  t.after(() => {
+    for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const authFile = path.join(home, "pi-agent", "auth.json");
+  fs.mkdirSync(path.dirname(authFile), { recursive: true });
+  fs.writeFileSync(authFile, "{}");
+
+  const usher = startUsher(t, home);
+  await usher.call("initialize", HALLPASS_INITIALIZE);
+  const { sessionId } = (await usher.call("session/new", { cwd, mcpServers: [] })).result;
+  // Another holder of Pi's lock, and a changed file, so the next read must wait on the lock.
+  fs.mkdirSync(`${authFile}.lock`);
+  fs.writeFileSync(authFile, "{    }");
+
+  const prompt = usher.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "Hello" }] });
+  usher.notify("session/cancel", { sessionId });
+  const answer = await within("the cancelled prompt's answer while the lock is still held", prompt, 15_000);
+  assert.equal(answer.result?.stopReason, "cancelled", JSON.stringify(answer.error));
+  fs.rmdirSync(`${authFile}.lock`);
+  assert.equal(await usher.close(), 0, `stderr:\n${usher.stderr()}`);
+});
+
 // A timed-out test's body keeps running after its after-hooks; a bin it leaves running holds the
 // test file's process open, and the suite then hangs instead of failing.
 test("a bin test that times out leaves no bin running, not even one its abandoned body starts later", { timeout: 120_000 }, async (t) => {

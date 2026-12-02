@@ -224,6 +224,21 @@ test("one refused-Sign-in call waits on Pi's lock at most once, even when the au
   assert.equal(counted.waits, 1, "one load of the changed file, under one lock wait");
 });
 
+for (const [what, call] of [
+  ["a list", (credentials: UsherCredentialStore) => credentials.list()],
+  ["a stored-refusal check", (credentials: UsherCredentialStore) => credentials.storedRefusal("openai")],
+] as const) {
+  test(`${what} waits on Pi's lock at most once, even when the auth file changes between its reads`, async (t) => {
+    const { credentials, authFile } = await bareAuthFileStore(t, { openai: FAKE_KEY, google: { type: "api_key", key: "fake-google-key-1234" } });
+    let writes = 0;
+    const write = () => fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: `fake-openai-key-${"5".repeat(++writes)}` } }));
+    write();
+    const counted = await lockWaits(t, write);
+    await call(credentials);
+    assert.equal(counted.waits, 1, "one load of the changed file, under one lock wait");
+  });
+}
+
 test("reads that arrive together share one load of the auth file: a list, a read and a refused-Sign-in call", async (t) => {
   const { credentials, authFile } = await bareAuthFileStore(t, { openai: FAKE_KEY });
   fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "fake-openai-key-5678" } }));

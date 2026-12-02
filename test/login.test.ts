@@ -20,7 +20,8 @@ interface Run {
 /**
  * Run `usher <args>` with `input` piped to stdin, in fresh temp directories, until it exits or
  * `until(output)` holds (then it is killed). The Pi agent directory is kept for the test to read;
- * with `auth`, Pi's auth file holds it before the run.
+ * with `auth`, Pi's auth file holds it before the run. `extra`: environment added, and a module
+ * preloaded into the bin.
  */
 async function usher(
   t: { after: (fn: () => void) => void },
@@ -28,6 +29,7 @@ async function usher(
   input: string,
   until?: (output: string) => boolean,
   auth?: Record<string, unknown> | string,
+  extra: { env?: Record<string, string>; preload?: string } = {},
 ): Promise<Run> {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("login-home");
@@ -37,9 +39,9 @@ async function usher(
     fs.mkdirSync(piDir, { recursive: true });
     fs.writeFileSync(path.join(piDir, "auth.json"), typeof auth === "string" ? auth : JSON.stringify(auth));
   }
-  const child = spawn(process.execPath, [BIN, ...args], {
+  const child = spawn(process.execPath, [...(extra.preload ? ["--import", extra.preload] : []), BIN, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: piDir, USHER_HOME: path.join(home, "usher") },
+    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: piDir, USHER_HOME: path.join(home, "usher"), ...extra.env },
   });
   let output = "";
   const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
@@ -151,6 +153,19 @@ test("with a damaged auth file, usher login fails saying so and quotes nothing f
   assert.match(run.output, /auth file/);
   for (let i = 0; i + 6 <= fake.length; i++) assert.ok(!run.output.includes(fake.slice(i, i + 6)), "no part of the file in the output");
   assert.ok(!run.output.includes(KEY));
+});
+
+test("with an auth file that cannot be read, usher login names the file and the error code, and quotes nothing from it", async (t) => {
+  const auth = JSON.stringify({ anthropic: { type: "api_key", key: KEY } });
+  const run = await usher(t, ["login", "anthropic"], "fake-anthropic-key-5678\n", undefined, auth, {
+    env: { USHER_TEST_DENIED: "stat" },
+    preload: new URL("./auth-file-denied.ts", import.meta.url).href,
+  });
+  assert.equal(run.code, 1, run.output);
+  assert.ok(run.output.includes(path.join(run.piDir, "auth.json")), `the file is named: ${run.output}`);
+  assert.match(run.output, /\bEACCES\b/);
+  assert.doesNotMatch(run.output, /failed unexpectedly/);
+  assert.ok(!run.output.includes(KEY) && !run.output.includes("fake-anthropic-key-5678"), "no credential printed");
 });
 
 test("a key on the command line is refused, not echoed and not stored", async (t) => {
