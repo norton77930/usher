@@ -461,10 +461,10 @@ export function setPiAgentDir(agentDir: string): void {
 
 /**
  * The session `offered` to the interface, run in the working directory `cwd`. Pi offers each
- * session it opens (/resume, /import, /fork of a part of the conversation) in the directory its
+ * session it opens (/resume, /import, /fork of a part of the session) in the directory its
  * file's header names, which may be another directory's: such a session, by the path rule
  * (path-rule.ts sameDirectory), is opened again from its file with `cwd` in place of that
- * directory, its file and conversation unchanged. A branch not written yet (it holds no message)
+ * directory, its file and messages unchanged. A branch not written yet (it holds no message)
  * starts empty at its file's place. Pi asks before a session whose header names a directory that
  * no longer exists is opened, offering to continue or fork it in the working directory.
  */

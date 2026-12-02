@@ -11,13 +11,17 @@ import {
   fauxToolCall,
   HELD_MCP_START_LIMIT_MS,
   holdTimer,
+  closed,
   isRunning,
   startHarness,
   tempDir,
   toolsOffered,
   waitUntil,
   type Harness,
+  watchChildren,
 } from "./harness.ts";
+
+watchChildren();
 
 const open: Harness[] = [];
 const dirs: string[] = [];
@@ -270,16 +274,6 @@ test("a loaded session whose last model is no longer offered starts on the defau
   assert.equal(currentModel(loaded.configOptions), "faux/faux-1");
 });
 
-/** Wait until no process of `pids` runs, up to `ms`; returns the ones still running. */
-async function waitForExit(pids: number[], ms = 5000): Promise<number[]> {
-  const until = Date.now() + ms;
-  for (;;) {
-    const alive = pids.filter(isRunning);
-    if (alive.length === 0 || Date.now() > until) return alive;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
-
 test("loading a session that is open in this process replaces it: the old one and its MCP servers stop", async () => {
   const shared = sharedDirs();
   const h = await usher(shared);
@@ -291,13 +285,13 @@ test("loading a session that is open in this process replaces it: the old one an
   const b = fakeMcpServer({ name: "b" });
   await h.loadSession(sessionId, { mcpServers: [b.entry] });
   assert.deepEqual(transcript(h.updatesFor(sessionId, "user_message_chunk")), ["user:One"]);
-  assert.deepEqual(await waitForExit(a.starts().map((s) => s.pid)), [], "the replaced session's MCP server stopped");
+  await closed(a.starts().map((s) => s.pid));
 
   // Two loads at once: they run one after the other, and only the last one stays open.
   const c = fakeMcpServer({ name: "c" });
   const d = fakeMcpServer({ name: "d" });
   await Promise.all([h.loadSession(sessionId, { mcpServers: [c.entry] }), h.loadSession(sessionId, { mcpServers: [d.entry] })]);
-  assert.deepEqual(await waitForExit([...b.starts(), ...c.starts()].map((s) => s.pid)), []);
+  await closed([...b.starts(), ...c.starts()].map((s) => s.pid));
   assert.ok(isRunning(d.starts()[0].pid), "the last loaded session's MCP server runs");
 
   h.faux.setResponses([fauxAssistantMessage("Reply two.")]);
@@ -380,7 +374,7 @@ test("session/load fails naming an MCP server that cannot start, leaves no proce
   });
   const pids = [...good.starts(), ...silent.starts()].map((s) => s.pid);
   assert.equal(pids.length, 2);
-  assert.deepEqual(await waitForExit(pids), [], "no MCP server process left behind");
+  await closed(pids);
   await assert.rejects(second.prompt(sessionId, "Hello"), (error: any) => error.code === -32002, "no half-built session");
 
   await second.loadSession(sessionId);
