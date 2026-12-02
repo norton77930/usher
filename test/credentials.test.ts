@@ -318,3 +318,33 @@ test("the per-model credential error for a key stored as a command says to repla
     fs.rmSync(piDir, { recursive: true, force: true });
   }
 });
+
+test("the per-model credential error for a key stored as a command, at a provider `usher login` refuses, names no --replace", async () => {
+  // "usher-custom" is a provider an extension could register: it has no API key sign-in, so
+  // `usher login usher-custom --replace` would fail.
+  const piDir = piDirWith({ "usher-custom": { type: "api_key", key: "!echo usher-test-not-run" } });
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    const { runtime, credentials } = await openUsherModels();
+    runtime.registerProvider("usher-custom", {
+      baseUrl: "http://127.0.0.1:9/v1",
+      models: [{ id: "stub", name: "Stub", api: "openai-completions", input: ["text"], reasoning: false, contextWindow: 100_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    });
+    const registered = runtime.getProvider("usher-custom")!;
+    const { login: _login, ...apiKey } = registered.auth.apiKey!;
+    runtime.registerNativeProvider({ ...registered, auth: { ...registered.auth, apiKey } });
+    assert.equal(runtime.getProvider("usher-custom")?.auth.apiKey?.login, undefined, "no API key sign-in");
+    const model = runtime.getModel("usher-custom", "stub");
+    assert.ok(model);
+    const problem = await credentialProblem(runtime, model, await credentials.refusedSignIns());
+    assert.match(problem ?? "", /Usher does not use an API key stored as a command/);
+    assert.doesNotMatch(problem ?? "", /--replace|usher login usher-custom/);
+    assert.match(problem ?? "", /Replace the stored command in Pi's auth file \(auth\.json in Pi's agent directory\) with the key itself, or choose another model\.$/);
+    assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});

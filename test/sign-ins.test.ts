@@ -5,17 +5,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { InMemoryCredentialStore, type Credential } from "@earendil-works/pi-ai";
-import { piAuthStorageModule } from "../src/pi-internals.ts";
-import { credentialRefusal, openUsherModels, signInRefusal, UsherCredentialStore } from "../src/sign-ins.ts";
+import { piAuthStorageModule, piConfigValueModule } from "../src/pi-internals.ts";
+import { COMMAND_KEY_REASON, credentialRefusal, openUsherModels, signInRefusal, UsherCredentialStore } from "../src/sign-ins.ts";
 import { tempDir } from "./harness.ts";
 
+/** Pi's test of a key stored as a command, which Usher's store is given. */
+const { isCommandConfigValue: isCommand } = await piConfigValueModule();
 const IN_AN_HOUR = Date.now() + 3600_000;
 const oauth = (access: string): Credential => ({ type: "oauth", access, refresh: `${access}-refresh`, expires: IN_AN_HOUR });
 
 async function storeWith(entries: Record<string, Credential>) {
   const inner = new InMemoryCredentialStore();
   for (const [providerId, credential] of Object.entries(entries)) await inner.modify(providerId, async () => credential);
-  return { inner, store: new UsherCredentialStore(inner) };
+  return { inner, store: new UsherCredentialStore(inner, { isCommand }) };
 }
 
 test("API keys, and OpenAI's Sign in with ChatGPT, are used; other subscription sign-ins and GitHub Copilot are refused", () => {
@@ -50,8 +52,8 @@ test("the store hides refused credentials from read and list, and names them onl
 
 test("an API key that is a Claude Pro/Max token is hidden like a Claude sign-in, and is never stored", async () => {
   const token = "sk-ant-oat01-fake-key-9999";
-  assert.match(credentialRefusal("anthropic", { type: "api_key", key: token }) ?? "", /Claude Pro\/Max token stored as an API key/);
-  assert.equal(credentialRefusal("anthropic", { type: "api_key", key: "sk-ant-api03-fake" }), undefined);
+  assert.match(credentialRefusal("anthropic", { type: "api_key", key: token }, isCommand) ?? "", /Claude Pro\/Max token stored as an API key/);
+  assert.equal(credentialRefusal("anthropic", { type: "api_key", key: "sk-ant-api03-fake" }, isCommand), undefined);
   const { inner, store } = await storeWith({ anthropic: { type: "api_key", key: token }, google: { type: "api_key", key: "fake-google-key" } });
   assert.equal(await store.read("anthropic"), undefined);
   assert.deepEqual((await store.list()).map((e) => e.providerId), ["google"]);
@@ -93,7 +95,6 @@ test("a write of a refused kind fails and stores nothing; an API key replaces a 
   assert.equal(await store.storedRefusal("anthropic"), undefined);
 });
 
-const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not run";
 
 /**
  * Usher's store over a Pi auth file in a temporary agent directory holding `openai` as `key`, and a
@@ -121,7 +122,7 @@ test("an API key stored as a command is refused with a reason and never run, on 
   const { credentials, authFile, ran } = await authFileStore(t, (command) => command);
   const credential = await credentials.read("openai");
   assert.deepEqual(credential, { type: "api_key", key: undefined }, "left unresolved, as a failing command leaves it");
-  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", reason: COMMAND_KEY_REASON }]);
+  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", kind: "command-key", reason: COMMAND_KEY_REASON }]);
   assert.equal(ran(), false, "the command never ran");
 
   // The probe shows a run: Pi's own store runs the command to read the key.
@@ -135,7 +136,7 @@ test("a damaged auth file does not let a command key stored before it run (Pi's 
   assert.equal((await credentials.read("openai"))?.key, undefined);
   fs.writeFileSync(authFile, "{");
   assert.equal((await credentials.read("openai"))?.key, undefined);
-  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", reason: COMMAND_KEY_REASON }]);
+  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", kind: "command-key", reason: COMMAND_KEY_REASON }]);
   assert.equal(ran(), false, "the command never ran");
 });
 
@@ -178,8 +179,8 @@ test("a read after Usher's own write sees what was written", async (t) => {
 });
 
 test("a value starting with ! is refused as a key stored as a command, and never stored", async () => {
-  assert.equal(credentialRefusal("openai", { type: "api_key", key: "!fake-command" }), COMMAND_KEY_REASON);
-  assert.equal(credentialRefusal("openai", { type: "api_key", key: "fake-key-with-!-inside" }), undefined);
+  assert.equal(credentialRefusal("openai", { type: "api_key", key: "!fake-command" }, isCommand), COMMAND_KEY_REASON);
+  assert.equal(credentialRefusal("openai", { type: "api_key", key: "fake-key-with-!-inside" }, isCommand), undefined);
   const { inner, store } = await storeWith({});
   await assert.rejects(store.modify("openai", async () => ({ type: "api_key", key: "!fake-command" })), (error: Error) => {
     assert.match(error.message, new RegExp(COMMAND_KEY_REASON));
@@ -218,7 +219,7 @@ for (const readOnly of [false, true]) {
   test(`${how}: a key stored as a command is left unresolved, refused and never run`, async (t) => {
     const { credentials, ran } = await authFileStore(t, (command) => command, { readOnly });
     assert.equal((await credentials.read("openai"))?.key, undefined);
-    assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", reason: COMMAND_KEY_REASON }]);
+    assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", kind: "command-key", reason: COMMAND_KEY_REASON }]);
     assert.equal(await credentials.storedRefusal("openai"), COMMAND_KEY_REASON);
     assert.equal(ran(), false);
   });
@@ -235,7 +236,7 @@ test("Pi's $! escape typed as a key is stored as typed, and read back as the lit
 test("a key stored as a command is not replaced unless allowed, and its refusal ends once it is replaced or removed", async (t) => {
   const { credentials, authFile } = await authFileStore(t, (command) => command);
   assert.equal((await credentials.read("openai"))?.key, undefined);
-  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", reason: COMMAND_KEY_REASON }]);
+  assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", kind: "command-key", reason: COMMAND_KEY_REASON }]);
   assert.equal(await credentials.storedRefusal("openai"), COMMAND_KEY_REASON);
   const before = fs.readFileSync(authFile);
   await assert.rejects(

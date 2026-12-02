@@ -145,7 +145,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
  * points at its own /login and documentation. When Usher knows why (the only key is stored as a
  * command, which Usher does not run, or no key exists), `session`'s prompt fails with Usher's
  * reason (model-options.ts credentialProblem, which also says how to replace a key stored as a
- * command) instead. Only Pi's own error is replaced, and only after Pi raised it: commands an
+ * command, and names /login beside `usher login`) instead. Only Pi's own error is replaced, and only after Pi raised it: commands an
  * extension handles (such as /mode) never reach Pi's key check, so they are never held up. Any
  * other error is left as it is.
  */
@@ -164,7 +164,7 @@ export function explainMissingKey(
       // Usher's reason replaces Pi's only when it is worked out; otherwise Pi's error stands.
       let problem: string | undefined;
       try {
-        problem = await credentialProblem(runtime, session.model, await credentials.refusedSignIns());
+        problem = await credentialProblem(runtime, session.model, await credentials.refusedSignIns(), { fromInside: true });
       } catch {
         throw error;
       }

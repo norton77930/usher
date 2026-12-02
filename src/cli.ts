@@ -11,6 +11,8 @@ import {
   isAuthFileError,
   openUsherModels,
   providerRefusal,
+  REPLACE_OPTION,
+  replaceCommand,
   signInRefusal,
   type StoredCommandKey,
   storedCommandKeys,
@@ -28,14 +30,12 @@ export const USAGE = `Usage:
   usher login <provider> --replace   also replace a sign-in of <provider> that Usher does not use
 `;
 
-const REPLACE = "--replace";
-
 /** Run the command in `args` (the bin's arguments); resolves with the exit code. */
 export async function runCommand(args: readonly string[]): Promise<number> {
   if (args[0] === "code") return code(args.slice(1));
   if (args[0] === "status" && args.length === 2 && args[1] === "--json") return status();
-  if (args[0] === "login" && args.length === 2 && args[1] !== REPLACE) return login(args[1], false);
-  if (args[0] === "login" && args.length === 3 && args[2] === REPLACE && args[1] !== REPLACE) return login(args[1], true);
+  if (args[0] === "login" && args.length === 2 && args[1] !== REPLACE_OPTION) return login(args[1], false);
+  if (args[0] === "login" && args.length === 3 && args[2] === REPLACE_OPTION && args[1] !== REPLACE_OPTION) return login(args[1], true);
   // Never echo the arguments: a key typed on the command line would be printed again.
   process.stderr.write(USAGE);
   return 2;
@@ -88,9 +88,11 @@ async function status(): Promise<number> {
   let answer: string;
   let commandKeys: StoredCommandKey[];
   try {
-    answer = JSON.stringify(await usherStatus());
+    // One read-only opening of the auth file serves both.
+    const models = await openUsherModels({ readOnly: true });
+    answer = JSON.stringify(await usherStatus(models));
     // Such a key is not usable; why is said on stderr, so the JSON keeps its shape.
-    commandKeys = await storedCommandKeys();
+    commandKeys = await storedCommandKeys(models);
   } catch (error) {
     // One fixed line, never the error's text: Pi's messages can quote the auth file.
     say(`usher: ${isAuthFileError(error) ? new AuthFileError().message : "the status could not be determined"}; no status was printed.`);
@@ -100,7 +102,7 @@ async function status(): Promise<number> {
   process.stdout.write(`${answer}\n`);
   // The advice only where `usher login` would accept the provider; a custom Pi provider gets the reason alone.
   for (const refused of commandKeys) {
-    const advice = refused.replaceable ? ` To replace it, run \`usher login ${refused.providerId} ${REPLACE}\`.` : "";
+    const advice = refused.replace ? ` To replace it, run ${refused.replace}.` : "";
     say(`usher: Usher does not use the sign-in stored for ${refused.providerId}: ${refused.reason}.${advice}`);
   }
   return 0;
@@ -129,9 +131,11 @@ async function login(name: string, replace: boolean): Promise<number> {
   // does not use belongs to them and is replaced only when asked.
   const held = await credentials.storedRefusal(providerId);
   if (held && !replace) {
+    // The checks above leave only sign-ins `usher login` accepts, so the command is always there.
+    const command = replaceCommand(runtime, providerId, name);
     say(
       `usher: Pi's auth file holds ${held} for ${providerId}. That sign-in belongs to another tool, and Usher will not replace it. ` +
-        `Run \`usher login ${name} ${REPLACE}\` to replace it, or set ${providerId}'s API key environment variable instead.`,
+        `${command ? `Run ${command} to replace it, or set` : "Set"} ${providerId}'s API key environment variable instead.`,
     );
     return 1;
   }

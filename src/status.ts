@@ -5,7 +5,7 @@
 // no lock, no file created, and a key stored as a command (`!…`) is neither run nor counted: it is
 // a sign-in Usher does not use, so its provider is not usable (cli.ts says why). Provider ids only,
 // never a credential value.
-import { openUsherModels } from "./sign-ins.ts";
+import type { UsherModels } from "./sign-ins.ts";
 
 /** What `usher status --json` prints. `version` changes only with an incompatible shape. */
 export interface UsherStatus {
@@ -14,10 +14,10 @@ export interface UsherStatus {
   providers: { id: string; usable: boolean }[];
 }
 
-export async function usherStatus(): Promise<UsherStatus> {
+/** The status from `models`, opened read-only with the start-up availability pass (`openUsherModels({ readOnly: true })`). */
+export async function usherStatus({ runtime }: UsherModels): Promise<UsherStatus> {
   // The start-up availability pass is offline (sign-ins.ts) and runs after refused providers
   // are blocked, so its snapshot is the answer.
-  const { runtime } = await openUsherModels({ readOnly: true });
   const usable = new Set(runtime.getAvailableSnapshot().map((model) => model.provider));
   const providers = runtime
     .getProviders()

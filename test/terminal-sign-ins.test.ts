@@ -294,6 +294,7 @@ test("a missing key with nothing stored keeps the reason Usher gives,and an erro
   explainMissingKey(session, models.runtime, models.credentials);
   await assert.rejects(session.prompt("Hi"), (error: Error) => {
     assert.match(error.message, /No API key or login found for provider anthropic/);
+    assert.match(error.message, /Add an API key for anthropic with \/login or `usher login <provider>`/, "inside usher code, /login signs in too");
     assert.doesNotMatch(error.message, /--replace/, "nothing stored, nothing to replace");
     return true;
   });
