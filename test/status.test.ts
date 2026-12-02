@@ -17,8 +17,8 @@ interface Status {
   providers: { id: string; usable: boolean }[];
 }
 
-/** Run `usher <args>` with Pi's auth file holding `auth` (none: no file), in temp directories. */
-async function usher(t: { after: (fn: () => void) => void }, args: string[], auth?: Record<string, unknown>, env: Record<string, string> = {}) {
+/** Run `usher <args>` with Pi's auth file holding `auth` (none: no file), in temp directories; `preload` loaded first. */
+async function usher(t: { after: (fn: () => void) => void }, args: string[], auth?: Record<string, unknown>, env: Record<string, string> = {}, preload?: string) {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("status-home");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -27,7 +27,7 @@ async function usher(t: { after: (fn: () => void) => void }, args: string[], aut
     fs.mkdirSync(piDir, { recursive: true });
     fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify(auth));
   }
-  const child = spawn(process.execPath, [BIN, ...args], {
+  const child = spawn(process.execPath, [...(preload ? ["--import", preload] : []), BIN, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: piDir, USHER_HOME: path.join(home, "usher"), ...env },
   });
@@ -163,6 +163,24 @@ test("a damaged auth file makes status exit 1 with one line that quotes nothing 
   assert.equal(run.stderr.trim().split("\n").length, 1, run.stderr);
   assert.match(run.stderr, /auth file/);
   for (let i = 0; i + 6 <= fake.length; i++) assert.ok(!run.stderr.includes(fake.slice(i, i + 6)), "no part of the file in the output");
+});
+
+test("an auth file that cannot be read makes status exit 1 with the reason, naming the file and the error code, and quoting nothing from it", async (t) => {
+  const home = tempDir("status-denied");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const piDir = path.join(home, "pi-agent");
+  fs.mkdirSync(piDir, { recursive: true });
+  const authFile = path.join(piDir, "auth.json");
+  fs.writeFileSync(authFile, JSON.stringify({ anthropic: { type: "api_key", key: KEY } }));
+  const run = await usher(t, ["status", "--json"], undefined, { PI_CODING_AGENT_DIR: piDir }, new URL("./auth-file-denied.ts", import.meta.url).href);
+  assert.equal(run.code, 1, run.stderr);
+  assert.equal(run.stdout, "", "no status was printed");
+  assert.equal(run.stderr.trim().split("\n").length, 1, run.stderr);
+  assert.match(run.stderr, /the status could not be determined/);
+  assert.ok(run.stderr.includes(authFile), `the file is named: ${run.stderr}`);
+  assert.match(run.stderr, /\bEACCES\b/);
+  assert.doesNotMatch(run.stderr, /damaged|usable/);
+  assert.ok(!run.stderr.includes(KEY), "nothing from the file");
 });
 
 test("status with other arguments prints the usage on stderr and exits 2", async (t) => {
