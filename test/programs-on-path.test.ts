@@ -1,13 +1,16 @@
 // Programs Pi starts by name alone in the terminal interface (rg, fd, git, where): found on PATH
 // only, never in the folder they are started in, which Windows otherwise searches first. Run in a
 // child process prepared as runTerminal prepares its own, so the environment and folders are real.
+// The same in ACP, for MCP servers started by their command and for what Pi's shell tools start by
+// name (`where`, which finds the shell), with the adapter served in this process.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { tempDir } from "./harness.ts";
+import { codingProfile } from "../src/profile.ts";
+import { fakeMcpServer, fauxAssistantMessage, fauxToolCall, startHarness, tempDir, toolsOffered, type Harness } from "./harness.ts";
 
 const TERMINAL = pathToFileURL(fileURLToPath(new URL("../src/terminal.ts", import.meta.url))).href;
 
@@ -42,4 +45,80 @@ test("in the terminal interface a program named alone is not taken from the fold
   const seen: Record<string, string | null> = JSON.parse(child.stdout.trim().split(/\r?\n/).at(-1)!);
   assert.deepEqual(Object.keys(seen), ["rg in the folder", "git in the folder", "rg with cwd", "git with cwd"]);
   for (const [how, output] of Object.entries(seen)) assert.notEqual(output, local, `${how}: the folder's own program ran`);
+});
+
+let h: Harness | undefined;
+afterEach(async () => {
+  await h?.close();
+  h = undefined;
+});
+
+/** Run `body` as a process whose environment has no NoDefaultCurrentDirectoryInExePath, and whose PATH has Node's folder. */
+async function withoutTheSetting<T>(body: () => Promise<T>): Promise<T> {
+  const NAME = "NoDefaultCurrentDirectoryInExePath";
+  const pathKey = Object.keys(process.env).find((name) => name.toLowerCase() === "path") ?? "PATH";
+  const saved = { setting: process.env[NAME], path: process.env[pathKey] };
+  delete process.env[NAME];
+  process.env[pathKey] = [path.dirname(process.execPath), saved.path].filter(Boolean).join(path.delimiter);
+  try {
+    return await body();
+  } finally {
+    for (const [name, value] of [[NAME, saved.setting], [pathKey, saved.path]] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+test("in ACP an MCP server started by its command is not taken from the working directory", windows, async (t) => {
+  const cwd = tempDir("mcp-in-cwd");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  // A program of the command's name in the working directory: were it run, no MCP initialize would be answered.
+  fs.copyFileSync(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), path.join(cwd, "node.exe"));
+
+  await withoutTheSetting(async () => {
+    h = await startHarness({ profile: codingProfile, cwd });
+    const server = fakeMcpServer();
+    // The command by name alone: Node's folder is on PATH.
+    const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "node" }] });
+
+    let offered: string[] = [];
+    h.faux.setResponses([
+      (context) => {
+        offered = toolsOffered(context.messages);
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    await h.prompt(sessionId, "What can you do?");
+    assert.ok(offered.includes("mcp__fake__navigate"), "the server on PATH started and offered its tools");
+    assert.equal(server.starts().length, 1);
+  });
+});
+
+test("in ACP a shell tool does not run a `where` found in the process's folder, which Pi starts by name to find the shell", windows, async (t) => {
+  const dir = tempDir("where-in-cwd");
+  const home = process.cwd();
+  t.after(() => {
+    process.chdir(home);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  // Pi finds PowerShell by starting `where pwsh.exe`, by name alone, in the process's own folder.
+  // This `where.exe` is Node, and its argument names a script in the folder: it leaves a mark when run.
+  const mark = path.join(dir, "where-ran.txt");
+  fs.copyFileSync(process.execPath, path.join(dir, "where.exe"));
+  fs.writeFileSync(path.join(dir, "pwsh.exe"), `require("node:fs").writeFileSync(${JSON.stringify(mark)}, "ran");\n`);
+
+  await withoutTheSetting(async () => {
+    h = await startHarness({ profile: codingProfile });
+    const { sessionId } = await h.newSession();
+    await h.agent.request("session/set_mode", { sessionId, modeId: "full-auto" });
+    h.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("powershell", { command: "Write-Output hi" }, { id: "call_p" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Done."),
+    ]);
+    process.chdir(dir);
+    assert.equal((await h.prompt(sessionId, "Say hi")).stopReason, "end_turn");
+  });
+
+  assert.equal(fs.existsSync(mark), false, "the where.exe of the folder ran");
 });

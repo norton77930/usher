@@ -40,7 +40,7 @@ import {
   type ToolDecision,
 } from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
-import { shellTools } from "./shell-env.ts";
+import { findProgramsOnPathOnly, shellTools } from "./shell-env.ts";
 import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
 import { usherHome } from "./paths.ts";
@@ -666,8 +666,13 @@ function stopReasonOf(last: AssistantMessage | undefined, redact: Redact): acp.S
 /** The ACP connection, plus `stopped`: settles after it closed and every session (and its MCP servers) stopped. */
 export type UsherConnection = acp.AgentConnection & { stopped: Promise<void> };
 
-/** Serve ACP on `stream` until the connection closes. */
+/**
+ * Serve ACP on `stream` until the connection closes. On Windows the process looks for a program it
+ * starts by name on PATH only, not in the folder it is started in (Pi's shell tools find the shell
+ * with `where`, and MCP servers start by their command): see findProgramsOnPathOnly.
+ */
 export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConnection {
+  findProgramsOnPathOnly();
   const { profile } = options;
   const sessions = new Map<string, UsherSession>();
 
