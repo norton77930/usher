@@ -19,12 +19,12 @@ interface Reply {
   error?: { code: number; message: string; data?: { message?: string } };
 }
 
-/** Run the bin entry with `env` added on top of this process's (already credential-free) env. */
-async function withBin(env: Record<string, string>, run: (call: (method: string, params: unknown) => Promise<Reply>) => Promise<void>) {
+/** Run the bin entry with `env` added on top of this process's (already credential-free) env, and `preload` loaded first. */
+async function withBin(env: Record<string, string>, run: (call: (method: string, params: unknown) => Promise<Reply>) => Promise<void>, preload?: string) {
   assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
   const home = tempDir("cred-home");
   const cwd = tempDir("cred-cwd");
-  const child = spawn(process.execPath, [BIN], {
+  const child = spawn(process.execPath, [...(preload ? ["--import", preload] : []), BIN], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher"), ...env },
   });
@@ -207,6 +207,29 @@ test("with no credential at all, session/new succeeds with no model option and t
     assert.ok(!run.all().includes(SECRET));
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("an auth file that cannot be stat'ed fails session/new with an error naming the file and the error code, not as no usable provider", async () => {
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: SECRET } });
+  const authFile = path.join(piDir, "auth.json");
+  const cwd = tempDir("cred-cwd-denied");
+  try {
+    // Only the stat fails: Pi's own read of the file would still succeed.
+    const run = await withBin(
+      { PI_CODING_AGENT_DIR: piDir, USHER_TEST_DENIED: "stat" },
+      async (call) => {
+        const failed = (await call("session/new", { cwd, mcpServers: [] })).error;
+        assert.ok(failed, "session/new fails");
+        assert.ok(failed.message.includes(authFile), `the file is named: ${failed.message}`);
+        assert.match(failed.message, /\bEACCES\b/);
+        assert.doesNotMatch(failed.message, /No model is usable|API key or login/);
+      },
+      new URL("./auth-file-denied.ts", import.meta.url).href,
+    );
+    assert.ok(!run.all().includes(SECRET), "nothing from the file");
+  } finally {
+    for (const dir of [piDir, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
