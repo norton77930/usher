@@ -8,7 +8,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import { serveAcp } from "./adapter.ts";
 import { usherHome } from "./paths.ts";
 import { browserProfile } from "./profile.ts";
-import { openUsherModels, type UsherModels } from "./sign-ins.ts";
+import { authFileReadError, openUsherModels, type UsherModels } from "./sign-ins.ts";
 
 // Anything that would print to stdout through console goes to stderr instead.
 console.log = console.info = console.debug = console.error;
@@ -17,8 +17,10 @@ const args = process.argv.slice(2);
 if (args.length > 0) {
   const { runCommand } = await import("./cli.ts");
   // An unexpected failure is one fixed line: the error's text (and its cause) could quote a file.
-  const code = await runCommand(args).catch(() => {
-    process.stderr.write("usher: the command failed unexpectedly.\n");
+  // Pi's auth file that cannot be read is named with the system's code, and nothing it holds.
+  const code = await runCommand(args).catch((error: unknown) => {
+    const unreadable = authFileReadError(error);
+    process.stderr.write(unreadable ? `usher: ${unreadable.message}.\n` : "usher: the command failed unexpectedly.\n");
     return 1;
   });
   process.exit(code);
@@ -36,7 +38,7 @@ const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(p
 const connection = serveAcp(stream, {
   profile: browserProfile,
   modelRuntime: async () => (await usherModels()).runtime,
-  refusedSignIns: async () => (await usherModels()).credentials.refusedSignIns(),
+  refusedSignIns: async (options) => (await usherModels()).credentials.refusedSignIns(options),
   // Usher's own Pi agent directory, so nothing is picked up from the user's ~/.pi/agent.
   agentDir: path.join(usherHome(), "pi-agent"),
 });

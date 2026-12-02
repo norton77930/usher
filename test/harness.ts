@@ -267,6 +267,8 @@ export interface HarnessOptions {
    * or fail it.
    */
   modelRuntime?: (runtime: ModelRuntime) => Promise<ModelRuntime>;
+  /** The stored Sign-ins Usher does not use, as the bin reads them (passed to the adapter). Unset: none. */
+  refusedSignIns?: AdapterOptions["refusedSignIns"];
 }
 
 export interface Harness {
@@ -390,6 +392,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     mcp: options.mcp,
     retry: options.retry,
     compaction: options.compaction,
+    refusedSignIns: options.refusedSignIns,
   });
 
   const updates: acp.SessionNotification[] = [];

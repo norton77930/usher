@@ -78,6 +78,26 @@ test("a refused credential is never handed to Pi's write path (a refresh sees no
   assert.deepEqual(await inner.read("anthropic"), stored, "the stored credential is left alone");
 });
 
+test("deleting a Sign-in Usher does not use throws and leaves the entry, as a write does; one Usher uses is deleted", async () => {
+  const claude = oauth("sk-ant-oat01-fake-access-5555");
+  const { inner, store } = await storeWith({ anthropic: claude, google: { type: "api_key", key: "fake-google-key-6666" } });
+  await assert.rejects(store.delete("anthropic"), (error: Error) => {
+    assert.match(error.message, /Usher does not remove the sign-in stored for anthropic \(a Claude Pro\/Max sign-in.*\): it belongs to another tool/);
+    assert.ok(!error.message.includes("fake"), "no credential value in the message");
+    return true;
+  });
+  assert.deepEqual(await inner.read("anthropic"), claude, "the entry stays");
+  await store.delete("google");
+  assert.equal(await inner.read("google"), undefined);
+});
+
+test("deleting a key stored as a command in Pi's auth file throws, and the file keeps it", async (t) => {
+  const { credentials, authFile } = await authFileStore(t, (command) => command);
+  const before = fs.readFileSync(authFile);
+  await assert.rejects(credentials.delete("openai"), /Usher does not remove the sign-in stored for openai \(an API key stored as a command, which Usher does not run\)/);
+  assert.deepEqual(fs.readFileSync(authFile), before, "read back byte for byte unchanged");
+});
+
 test("a write of a refused kind fails and stores nothing; an API key replaces a refused sign-in only when allowed", async () => {
   const claude = oauth("sk-ant-oat01-fake-access-6666");
   const { inner, store } = await storeWith({ anthropic: claude });
@@ -115,8 +135,8 @@ async function authFileStore(t: TestContext, key: (probe: string) => string, opt
   const authFile = path.join(agentDir, "auth.json");
   fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: key(`!node "${probe.replaceAll("\\", "/")}"`) } }));
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  const { credentials } = await openUsherModels({ refreshOnCreate: false, readOnly: options.readOnly });
-  return { credentials, authFile, ran: () => fs.existsSync(ran) };
+  const { credentials, runtime } = await openUsherModels({ refreshOnCreate: false, readOnly: options.readOnly });
+  return { credentials, runtime, authFile, ran: () => fs.existsSync(ran) };
 }
 
 test("an API key stored as a command is refused with a reason and never run, on every platform", async (t) => {
@@ -224,6 +244,21 @@ test("one refused-Sign-in call waits on Pi's lock at most once, even when the au
   assert.equal(counted.waits, 1, "one load of the changed file, under one lock wait");
 });
 
+for (const [what, call] of [
+  ["a list", (credentials: UsherCredentialStore) => credentials.list()],
+  ["a stored-refusal check", (credentials: UsherCredentialStore) => credentials.storedRefusal("openai")],
+] as const) {
+  test(`${what} waits on Pi's lock at most once, even when the auth file changes between its reads`, async (t) => {
+    const { credentials, authFile } = await bareAuthFileStore(t, { openai: FAKE_KEY, google: { type: "api_key", key: "fake-google-key-1234" } });
+    let writes = 0;
+    const write = () => fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: `fake-openai-key-${"5".repeat(++writes)}` } }));
+    write();
+    const counted = await lockWaits(t, write);
+    await call(credentials);
+    assert.equal(counted.waits, 1, "one load of the changed file, under one lock wait");
+  });
+}
+
 test("reads that arrive together share one load of the auth file: a list, a read and a refused-Sign-in call", async (t) => {
   const { credentials, authFile } = await bareAuthFileStore(t, { openai: FAKE_KEY });
   fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "fake-openai-key-5678" } }));
@@ -325,13 +360,17 @@ test("a value starting with ! is refused as a key stored as a command, and never
 for (const readOnly of [false, true]) {
   const how = readOnly ? "read-only (usher status)" : "writable";
 
-  test(`${how}: a key Pi's $! escape makes a literal starting with ! is a key, not a command`, async (t) => {
-    const { credentials, ran } = await authFileStore(t, () => "$!fake-key-1234", { readOnly });
-    assert.deepEqual(await credentials.read("openai"), { type: "api_key", key: "!fake-key-1234" });
+  test(`${how}: a key Pi's $! escape makes a literal starting with ! is a key, not a command, and is never run downstream`, async (t) => {
+    // The literal is the probe's command: run anywhere, it would leave `ran` behind.
+    const { credentials, runtime, ran } = await authFileStore(t, (command) => `$${command}`, { readOnly });
+    const literal = ((await credentials.read("openai")) as { key?: string } | undefined)?.key;
+    assert.match(literal ?? "", /^!node "/, "the literal, as Pi's escape makes it");
     assert.deepEqual(await credentials.refusedSignIns(), []);
     assert.equal(await credentials.storedRefusal("openai"), undefined);
     assert.deepEqual(await credentials.list(), [{ providerId: "openai", type: "api_key" }]);
-    assert.equal(ran(), false);
+    // Pi's model runtime resolves the key as a request would.
+    assert.ok((await runtime.checkAuth("openai")) !== undefined, "openai has a usable key");
+    assert.equal(ran(), false, "the literal was never run");
   });
 
   test(`${how}: an environment variable whose value starts with ! is a key, not a command`, async (t) => {

@@ -387,30 +387,56 @@ export function leaveAsUsher(
 /** The members of Pi 1.5.2's InteractiveMode (private there) that settingsWithoutInstallTelemetry reaches. */
 interface PiSettings {
   showSettingsSelector(): void;
+  showSelector(create: (done: () => void) => { component: object; dispose?: () => void }): void;
   editorContainer: { children: object[] };
 }
+
+/** The items of the settings list `selector` shows (Pi's list filters a copy only once the user searches). */
+function settingsItems(selector: object | undefined): unknown[] | undefined {
+  const items = typeof (selector as { getSettingsList?: unknown } | undefined)?.getSettingsList === "function"
+    ? (selector as { getSettingsList(): { items?: unknown } }).getSettingsList().items
+    : undefined;
+  return Array.isArray(items) ? items : undefined;
+}
+
+const INSTALL_TELEMETRY_ID = "install-telemetry";
 
 /**
  * Pi's /settings has an "Install telemetry" toggle. Usher keeps install telemetry off whatever the
  * session's settings say (adapter.ts createPiSession; only PI_TELEMETRY changes it), and Pi's
  * version ping is off with PI_OFFLINE, so the toggle would change nothing while its list showed it
- * on: it is taken out of the list each time /settings opens. Throws, at start-up, when a member
- * reached is missing, and when /settings opens without the toggle where Usher expects it.
+ * on: it is taken out of the list each time /settings opens. Throws at start-up, before anything is
+ * shown, when a member reached is missing or Pi's settings list has no toggle where Usher expects
+ * it: the selector /settings would show is built once by Pi's own code and looked at, not shown.
  */
 export function settingsWithoutInstallTelemetry(mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>): void {
   const pi = mode as unknown as PiSettings;
-  if (typeof pi.showSettingsSelector !== "function") throw new Error("Pi's InteractiveMode.showSettingsSelector was not found where Usher expects it.");
+  for (const member of ["showSettingsSelector", "showSelector"] as const) {
+    if (typeof pi[member] !== "function") throw new Error(`Pi's InteractiveMode.${member} was not found where Usher expects it.`);
+  }
   if (!Array.isArray(pi.editorContainer?.children)) throw new Error("Pi's InteractiveMode.editorContainer.children was not found where Usher expects it.");
   const showSettingsSelector = pi.showSettingsSelector.bind(mode);
+  const showSelector = pi.showSelector;
+  let built: object | undefined;
+  pi.showSelector = (create) => {
+    const created = create(() => undefined);
+    built = created.component;
+    created.dispose?.();
+  };
+  try {
+    showSettingsSelector();
+  } finally {
+    pi.showSelector = showSelector;
+  }
+  if (!settingsItems(built)?.some((item) => (item as { id?: unknown } | null)?.id === INSTALL_TELEMETRY_ID)) {
+    throw new Error("Pi's Install telemetry setting was not found where Usher expects it.");
+  }
   pi.showSettingsSelector = () => {
     showSettingsSelector();
-    // The selector is the component shown in the editor's place; its list's items are those shown
-    // (Pi's list filters a copy only once the user searches, which has not happened yet).
-    const selector = pi.editorContainer.children.find((child) => typeof (child as { getSettingsList?: unknown }).getSettingsList === "function");
-    const items = (selector as { getSettingsList(): { items?: unknown } } | undefined)?.getSettingsList().items;
-    const index = Array.isArray(items) ? items.findIndex((item: { id?: unknown }) => item?.id === "install-telemetry") : -1;
-    if (index === -1) throw new Error("Pi's Install telemetry setting was not found where Usher expects it.");
-    (items as unknown[]).splice(index, 1);
+    // The selector is the component shown in the editor's place.
+    const items = settingsItems(pi.editorContainer.children.find((child) => settingsItems(child) !== undefined));
+    const index = items?.findIndex((item) => (item as { id?: unknown } | null)?.id === INSTALL_TELEMETRY_ID) ?? -1;
+    if (index !== -1) items!.splice(index, 1);
   };
 }
 
