@@ -32,6 +32,7 @@ import type {
   LoginOptions,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { samePath } from "./path-rule.ts";
 import { usherHome } from "./paths.ts";
 import { piAuthStorageModule, piConfigModule, piConfigValueModule, piModelRuntimeModule } from "./pi-internals.ts";
 
@@ -477,7 +478,7 @@ function readErrorOn(file: string, error: unknown): AuthFileReadError | undefine
   if (!(error instanceof Error)) return undefined;
   const { code, path: target } = error as NodeJS.ErrnoException;
   if (typeof code !== "string" || code === "ENOENT" || typeof target !== "string") return undefined;
-  return path.resolve(target) === path.resolve(file) ? new AuthFileReadError(file, code) : undefined;
+  return samePath(target, file) ? new AuthFileReadError(file, code) : undefined;
 }
 
 /**
@@ -547,8 +548,7 @@ async function piAuthStorage(authPath: string, readOnly: boolean, notes: Refusal
     // AuthStorage's delete (its parse of the file and its write), with `check` under the same hold of Pi's lock.
     deleteChecked: (providerId, check, options) =>
       backend.withLockAsync(async (current) => {
-        const text = (current ?? "").replace(/^﻿/, "");
-        const data = (text ? JSON.parse(text) : {}) as Record<string, Credential | undefined>;
+        const data = parseAuthFile(current);
         check(data[providerId]);
         delete data[providerId];
         return { result: undefined, next: JSON.stringify(data, null, 2) };
@@ -635,6 +635,18 @@ function withoutCommandKeys(
   };
 }
 
+/**
+ * The credentials of Pi's auth file, from its text `current` (undefined: no file), as Pi's
+ * AuthStorage parses it: a leading BOM dropped, no text holding none. Throws a SyntaxError (a
+ * damaged file) when the text is not a JSON object.
+ */
+function parseAuthFile(current: string | undefined): Record<string, Credential | undefined> {
+  const text = (current ?? "").replace(/^﻿/, "");
+  const parsed: unknown = text ? JSON.parse(text) : {};
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
+  return parsed as Record<string, Credential | undefined>;
+}
+
 /** The credentials Pi's auth file holds (`read`), and a way to have the next read load it again. */
 interface AuthFileReader {
   read(options?: AuthOperationOptions): Promise<Record<string, Credential | undefined>>;
@@ -690,10 +702,7 @@ function authFileReader(
         async (current) => {
           const revision = revisionOf();
           try {
-            const text = (current ?? "").replace(/^\uFEFF/, "");
-            const parsed: unknown = text ? JSON.parse(text) : {};
-            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
-            last = { revision, credentials: parsed as Record<string, Credential>, damaged: false };
+            last = { revision, credentials: parseAuthFile(current), damaged: false };
           } catch {
             last = { ...last, revision, damaged: true };
           }
