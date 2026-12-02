@@ -11,12 +11,16 @@ import {
   fakeMcpServer,
   HELD_MCP_START_LIMIT_MS,
   holdTimer,
+  closed,
   isRunning,
   startHarness,
   toolsOffered,
   waitUntil,
   type Harness,
+  watchChildren,
 } from "./harness.ts";
+
+watchChildren();
 
 let h: Harness;
 afterEach(async () => {
@@ -200,16 +204,6 @@ test("a failing tool is reported failed, the model receives the failure, and the
   assert.deepEqual(server.calls(), [{ tool: "find_missing", arguments: { selector: "#nope" } }]);
 });
 
-/** Wait until no process of `pids` runs, up to `ms`. */
-async function waitForExit(pids: number[], ms = 5000): Promise<number[]> {
-  const until = Date.now() + ms;
-  for (;;) {
-    const alive = pids.filter(isRunning);
-    if (alive.length === 0 || Date.now() > until) return alive;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-}
-
 function assertNamesServer(error: { code: number; message: string; data: { message: string } }, pattern: RegExp) {
   assert.equal(error.code, -32603);
   assert.match(error.message, pattern);
@@ -367,7 +361,7 @@ test("session/new fails naming the server when it never answers initialize, and 
   );
   const pids = [...good.starts(), ...silent.starts()].map((s) => s.pid);
   assert.equal(pids.length, 2);
-  assert.deepEqual(await waitForExit(pids), [], "no MCP server process left behind");
+  await closed(pids);
 });
 
 test("MCP servers inherit the agent's environment plus the entry's env, and stop when the connection closes", async () => {
@@ -380,7 +374,7 @@ test("MCP servers inherit the agent's environment plus the entry's env, and stop
 
   await h.close();
 
-  assert.deepEqual(await waitForExit([start.pid]), [], "MCP server stopped");
+  await closed([start.pid]);
 });
 
 /**
