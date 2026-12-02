@@ -98,7 +98,7 @@ async function status(): Promise<number> {
   }
   // Written directly: the bin sends console output to stderr.
   process.stdout.write(`${answer}\n`);
-  for (const refused of commandKeys) say(`usher: Usher does not use the sign-in stored for ${refused.providerId}: ${refused.reason}.`);
+  for (const refused of commandKeys) say(`usher: Usher does not use the sign-in stored for ${refused.providerId}: ${refused.reason}. To replace it, run \`usher login ${refused.providerId} ${REPLACE}\`.`);
   return 0;
 }
 

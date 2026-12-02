@@ -42,7 +42,7 @@ async function usher(
     env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: piDir, USHER_HOME: path.join(home, "usher") },
   });
   let output = "";
-  const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding("utf8").on("data", (d: string) => {
       output += d;

@@ -45,7 +45,7 @@ import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
 import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
-import { COMMAND_KEY_REASON, openUsherModels, type RefusedSignIn } from "./sign-ins.ts";
+import { openUsherModels, type RefusedSignIn } from "./sign-ins.ts";
 import { MODE_SHORTCUT, terminalControls, type HeaderFactory } from "./terminal-controls.ts";
 import { missingSearchTools, searchToolsNotice } from "./terminal-search-tools.ts";
 import { usherVersion } from "./version.ts";
@@ -141,10 +141,10 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
  * Pi answers a prompt to a model it finds no key for with "No API key found for <provider>", which
  * points at its own /login and documentation. When Usher knows why (the only key is stored as a
  * command, which Usher does not run, or no key exists), `session`'s prompt fails with Usher's
- * reason (model-options.ts credentialProblem) instead; for a key stored as a command it adds how to
- * replace it, as `usher login` needs --replace for a sign-in Usher does not use. Only Pi's own
- * error is replaced, and only after Pi raised it: commands an extension handles (such as /mode)
- * never reach Pi's key check, so they are never held up. Any other error is left as it is.
+ * reason (model-options.ts credentialProblem, which also says how to replace a key stored as a
+ * command) instead. Only Pi's own error is replaced, and only after Pi raised it: commands an
+ * extension handles (such as /mode) never reach Pi's key check, so they are never held up. Any
+ * other error is left as it is.
  */
 export function explainMissingKey(
   session: AgentSession,
@@ -161,8 +161,7 @@ export function explainMissingKey(
       const refused = await credentials.refusedSignIns();
       const problem = await credentialProblem(runtime, session.model, refused);
       if (!problem) throw error;
-      const stored = session.model && refused.some((r) => r.providerId === session.model!.provider && r.reason === COMMAND_KEY_REASON);
-      throw new Error(stored ? `${problem} To replace the stored command, run \`usher login ${session.model!.provider} --replace\`.` : problem);
+      throw new Error(problem);
     }
   };
 }

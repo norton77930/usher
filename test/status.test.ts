@@ -35,7 +35,7 @@ async function usher(t: { after: (fn: () => void) => void }, args: string[], aut
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   return { code, stdout, stderr };
 }
 
@@ -112,7 +112,7 @@ test("status runs no command stored as a key, shows it as not usable, and says w
   assert.deepEqual(usable(status), [], "a key stored as a command is not usable");
   assert.equal(status.providers.find((p) => p.id === "openai")?.usable, false);
   for (const provider of status.providers) assert.deepEqual(Object.keys(provider), ["id", "usable"], "the JSON shape is unchanged");
-  assert.match(run.stderr, /Usher does not use the sign-in stored for openai: an API key stored as a command, which Usher does not run\./);
+  assert.match(run.stderr, /Usher does not use the sign-in stored for openai: an API key stored as a command, which Usher does not run\. To replace it, run `usher login openai --replace`\./);
   assert.ok(!run.stderr.includes(script.replaceAll("\\", "/")), "the value is not printed");
 });
 

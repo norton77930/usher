@@ -74,7 +74,7 @@ test("the bin entry speaks ACP on stdio, logs to stderr only, and exits when std
       USHER_HOME: path.join(home, "usher"),
     },
   });
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  const exited = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
 
   let stdout = "";
   let stderr = "";
@@ -170,7 +170,7 @@ test("a bin test that times out leaves no bin running, not even one its abandone
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...env, USHER_FIXTURE_PIDS: pidFile },
   });
-  const exited = new Promise<number | null>((resolve) => fixture.on("exit", (code) => resolve(code)));
+  const exited = new Promise<number | null>((resolve) => fixture.on("close", (code) => resolve(code)));
   t.after(() => {
     fixture.kill("SIGKILL");
     for (const pid of bins()) if (alive(pid)) process.kill(pid, "SIGKILL");

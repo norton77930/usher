@@ -236,8 +236,9 @@ test("a prompt to a model whose only key is stored as a command shows Usher's re
   explainMissingKey(session, models.runtime, models.credentials);
   await assert.rejects(session.prompt("Hi"), (error: Error) => {
     assert.match(error.message, /an API key stored as a command, which Usher does not run/);
-    assert.match(error.message, /usher login anthropic --replace/);
-    assert.doesNotMatch(error.message, /No API key found|\/login|providers\.md/);
+    assert.match(error.message, /Replace the stored command with `usher login anthropic --replace`/);
+    assert.equal(error.message.match(/--replace/g)?.length, 1, "the advice is given once, by credentialProblem");
+    assert.doesNotMatch(error.message, /No API key found|\/login|providers\.md|Add an API key/);
     assert.ok(!error.message.includes("usher-test-not-run"), "the value is not echoed");
     return true;
   });

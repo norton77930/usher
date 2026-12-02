@@ -136,7 +136,7 @@ async function command(t: TestContext, bin: string, args: string[], input = "", 
   child.stdin.on("error", () => undefined);
   child.stdin.end(input);
   const timer = setTimeout(() => child.kill("SIGKILL"), BOUND_MS);
-  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   clearTimeout(timer);
   const authFile = path.join(piDir, "auth.json");
   return { code, stdout, stderr, stored: fs.existsSync(authFile) ? fs.readFileSync(authFile, "utf8") : undefined };
@@ -158,7 +158,7 @@ function acp(t: TestContext, bin: string, extraEnv: Record<string, string> = {},
   const { env } = home(t, undefined, extraEnv);
   const child = spawn(process.execPath, [...nodeArgs, bin], { stdio: ["pipe", "pipe", "pipe"], env });
   child.stdin.on("error", () => undefined);
-  const exited = new Promise<void>((resolve) => child.on("exit", () => resolve()));
+  const exited = new Promise<void>((resolve) => child.on("close", () => resolve()));
   stop = async () => {
     child.stdin.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
@@ -344,7 +344,7 @@ test("usher login openai-chatgpt starts Sign in with ChatGPT as Usher, from the 
     const { env } = home(t);
     const child = spawn(process.execPath, [bin, "login", "openai-chatgpt"], { stdio: ["pipe", "pipe", "pipe"], env });
     let output = "";
-    const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+    const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
     for (const stream of [child.stdout, child.stderr]) {
       stream.setEncoding("utf8").on("data", (d: string) => {
         output += d;
@@ -704,7 +704,7 @@ test("the packed package, installed globally into an empty prefix, holds Usher o
   child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
   const timer = setTimeout(() => child.kill("SIGKILL"), BOUND_MS);
-  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   clearTimeout(timer);
   assert.equal(code, 0, stderr);
   assert.ok(Array.isArray(JSON.parse(stdout).providers), stdout);

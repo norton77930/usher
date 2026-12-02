@@ -4,7 +4,7 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { CHATGPT_SIGN_IN, providerRefusal, signInRefusal, type RefusedSignIn } from "./sign-ins.ts";
+import { CHATGPT_SIGN_IN, COMMAND_KEY_REASON, providerRefusal, signInRefusal, type RefusedSignIn } from "./sign-ins.ts";
 
 /** The `configId` of the model option. */
 export const MODEL_CONFIG_ID = "model";
@@ -99,5 +99,8 @@ export async function credentialProblem(
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   const own = refused.find((r) => r.providerId === model.provider);
   const notUsed = own ? ` Usher does not use ${own.reason}; an API key is needed.` : "";
-  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} Add an API key for ${model.provider} ${login}, or choose another model.`;
+  // `usher login` leaves a key stored as a command in place unless --replace is given.
+  const stored = refused.some((r) => r.providerId === model.provider && r.reason === COMMAND_KEY_REASON);
+  const advice = stored ? `Replace the stored command with \`usher login ${model.provider} --replace\`` : `Add an API key for ${model.provider} ${login}`;
+  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice}, or choose another model.`;
 }

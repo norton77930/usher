@@ -53,7 +53,7 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   child.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
   t.after(() => child.kill("SIGKILL"));
-  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   assert.ok(fs.existsSync(report), `no report (exit ${code}); output:\n${output}`);
   const seen = JSON.parse(fs.readFileSync(report, "utf8"));
   assert.equal(seen.failed, undefined, `${seen.failed}\nscreen:\n${seen.screen}`);
@@ -97,7 +97,7 @@ test("leaving the terminal interface names no Pi command: the latest session get
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     t.after(() => child.kill("SIGKILL"));
-    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
     assert.equal(code, 0, `${run}: exit ${code}; stderr:\n${stderr}`);
     return stdout.replace(/\x1b\[[0-9;]*m/g, "");
   };
@@ -400,7 +400,7 @@ test("usher code --continue shows the latest conversation and continues it in as
     child.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
     t.after(() => child.kill("SIGKILL"));
-    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
     assert.ok(fs.existsSync(report), `no report from the ${run} run (exit ${code}); output:\n${output}`);
     const seen = JSON.parse(fs.readFileSync(report, "utf8"));
     assert.equal(seen.failed, undefined, `${run}: ${seen.failed}\nscreen:\n${seen.screen}`);

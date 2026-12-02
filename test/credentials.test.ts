@@ -56,7 +56,7 @@ async function withBin(env: Record<string, string>, run: (call: (method: string,
     return { cwd, stdout, stderr: () => stderr, all: () => stdout + stderr };
   } finally {
     child.stdin.end();
-    await new Promise((resolve) => child.on("exit", resolve));
+    await new Promise((resolve) => child.on("close", resolve));
     for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -266,6 +266,29 @@ test("the per-model credential error says what Usher does not use, the same way 
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("the per-model credential error for a key stored as a command says to replace it with --replace, not to add a key, and never echoes the command", async () => {
+  // The same text reaches ACP clients (adapter.ts runTurn) and the terminal (explainMissingKey).
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: "!echo usher-test-not-run" } });
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    const { runtime, credentials } = await openUsherModels();
+    const model = runtime.getModel("anthropic", "claude-sonnet-5-5");
+    assert.ok(model, "an Anthropic model is in the catalog");
+    const problem = await credentialProblem(runtime, model, await credentials.refusedSignIns());
+    assert.equal(
+      problem,
+      "No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use an API key stored as a command, which Usher does not run; an API key is needed. " +
+        "Replace the stored command with `usher login anthropic --replace`, or choose another model.",
+    );
+    assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
     fs.rmSync(piDir, { recursive: true, force: true });
   }
 });
