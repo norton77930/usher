@@ -13,6 +13,7 @@ import { getPowerShellConfig } from "@earendil-works/pi-coding-agent";
 import { tempDir } from "./harness.ts";
 
 const SHELL_ENV = pathToFileURL(fileURLToPath(new URL("../src/shell-env.ts", import.meta.url))).href;
+const TERMINAL = pathToFileURL(fileURLToPath(new URL("../src/terminal.ts", import.meta.url))).href;
 
 const windows = { skip: process.platform !== "win32" && "only Windows' `where` looks in its current directory before PATH" };
 
@@ -131,4 +132,74 @@ test("without Git Bash in Program Files, a bash.exe in the working directory is 
   const refused = /^error: Usher does not run a shell found in the working directory: .*\\bash\.exe$/i;
   assert.match(seen.tool, refused);
   assert.match(seen.user, refused);
+});
+
+const PI_VARIABLES = ["PI_OFFLINE", "PI_SKIP_VERSION_CHECK", "PI_CODING_AGENT_DIR"];
+const USHER_AGENT_DIR = "usher-agent-dir";
+
+/**
+ * Pi's three control variables as the terminal interface sets them (as runTerminal does), seen in
+ * Usher's own environment, by one call of Usher's shell tool and by one `!` command (`user`, an
+ * error's text when no bash was found). Run in a child process whose environment holds `before`'s
+ * variables, the ones the user had set when Usher started.
+ */
+function piVariablesSeen(before: Record<string, string>): { own: string; tool: string; user: string } {
+  const list = (variable: (name: string) => string) => PI_VARIABLES.map((name) => `${name}=[${variable(name)}]`).join(" ");
+  const bashEcho = `echo "${list((name) => "$" + name)}"`;
+  const onWindows = process.platform === "win32";
+  const toolCommand = onWindows ? `Write-Output "${list((name) => "$env:" + name)}"` : bashEcho;
+  const script = `
+    const { setPiStartUpVariables, setPiAgentDir } = await import(${JSON.stringify(TERMINAL)});
+    const { shellTools, userShellExtension } = await import(${JSON.stringify(SHELL_ENV)});
+    const runtime = { getProviders: () => [] };
+    setPiStartUpVariables();
+    setPiAgentDir(${JSON.stringify(USHER_AGENT_DIR)});
+    const seen = { own: ${JSON.stringify(PI_VARIABLES)}.map((name) => name + "=[" + process.env[name] + "]").join(" ") };
+    const tool = (await shellTools(process.cwd(), runtime, {})).find((tool) => tool.name === ${JSON.stringify(onWindows ? "powershell" : "bash")});
+    const result = await tool.execute("call", { command: ${JSON.stringify(toolCommand)} }, undefined, undefined, undefined);
+    seen.tool = result.content.map((part) => part.text).join("").trim();
+    let runner;
+    (await userShellExtension(runtime))({ on: (event, handler) => event === "user_bash" && (runner = handler) });
+    let output = "";
+    try {
+      await runner().operations.exec(${JSON.stringify(bashEcho)}, process.cwd(), { onData: (data) => (output += data) });
+      seen.user = output.trim();
+    } catch (error) {
+      seen.user = "error: " + error.message;
+    }
+    console.log(JSON.stringify(seen));
+  `;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !PI_VARIABLES.includes(name.toUpperCase())));
+  const dir = tempDir("pi-variables");
+  try {
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", script], {
+      cwd: dir,
+      env: { ...env, ...before },
+      encoding: "utf8",
+      timeout: 60_000,
+      killSignal: "SIGKILL",
+    });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout.trim().split(/\r?\n/).at(-1)!);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("shell commands do not see the Pi variables Usher sets, though Usher's own Pi does", () => {
+  const seen = piVariablesSeen({});
+
+  assert.equal(seen.own, `PI_OFFLINE=[1] PI_SKIP_VERSION_CHECK=[1] PI_CODING_AGENT_DIR=[${USHER_AGENT_DIR}]`);
+  const none = "PI_OFFLINE=[] PI_SKIP_VERSION_CHECK=[] PI_CODING_AGENT_DIR=[]";
+  assert.equal(seen.tool, none, "the shell tool");
+  if (!/No bash shell found/.test(seen.user)) assert.equal(seen.user, none, "a ! command");
+});
+
+test("shell commands get the Pi variables as the user had set them, though Usher's own Pi uses its own", () => {
+  const seen = piVariablesSeen({ PI_OFFLINE: "0", PI_SKIP_VERSION_CHECK: "no", PI_CODING_AGENT_DIR: "users-agent-dir" });
+
+  assert.equal(seen.own, `PI_OFFLINE=[1] PI_SKIP_VERSION_CHECK=[1] PI_CODING_AGENT_DIR=[${USHER_AGENT_DIR}]`);
+  const users = "PI_OFFLINE=[0] PI_SKIP_VERSION_CHECK=[no] PI_CODING_AGENT_DIR=[users-agent-dir]";
+  assert.equal(seen.tool, users, "the shell tool");
+  if (!/No bash shell found/.test(seen.user)) assert.equal(seen.user, users, "a ! command");
 });

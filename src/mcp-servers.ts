@@ -135,15 +135,65 @@ export const NOT_INHERITED = ["PI_PACKAGE_DIR"];
 
 /**
  * A server's environment: Usher's own, without NOT_INHERITED, with the entry's `env` over it (an
- * entry may still set any of NOT_INHERITED itself).
+ * entry may still set any of NOT_INHERITED itself). On Windows names are not case-sensitive: an
+ * entry's value replaces the key of any spelling, so the child gets one key per name and
+ * resolveCommand reads what the child will.
  */
-function serverEnv(entryEnv: readonly { name: string; value: string }[]): Record<string, string> {
+export function serverEnv(
+  entryEnv: readonly { name: string; value: string }[],
+  inherited: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(process.env)) {
+  for (const [name, value] of Object.entries(inherited)) {
     if (value !== undefined && !NOT_INHERITED.some((left) => left.toUpperCase() === name.toUpperCase())) env[name] = value;
   }
-  for (const { name, value } of entryEnv) env[name] = value;
+  for (const { name, value } of entryEnv) {
+    if (platform === "win32") {
+      for (const key of Object.keys(env)) if (key.toLowerCase() === name.toLowerCase()) delete env[key];
+    }
+    env[name] = value;
+  }
   return env;
+}
+
+/** Whether `file` is a file. A PATH entry that cannot be read (access denied, a drive not ready) holds none. */
+function isFile(file: string): boolean {
+  try {
+    return fs.statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The file a server's `command` names, when it is a name alone (no folder in it) on Windows: the
+ * first match on PATH only, a folder after folder and in each the name with each PATHEXT
+ * extension in turn (the order Windows uses), taken from `env` (the server's own). Pi starts a
+ * server with cross-spawn, which looks in the working directory before PATH, with every
+ * extension, and runs a file that begins with `#!` through the program that line names: so a
+ * script of that name in the working directory would be run. A command with a folder in it, and
+ * every command on other systems (cross-spawn looks on PATH only there), is returned as given.
+ * A PATH entry that is relative is taken from Usher's own folder. Undefined: nothing of that name
+ * is on PATH, and nothing is started in its place.
+ */
+export function resolveCommand(command: string, env: Record<string, string>, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== "win32" || command === "" || /[\\/:]/.test(command)) return command;
+  const value = (name: string) => env[Object.keys(env).find((key) => key.toLowerCase() === name) ?? ""];
+  const extensions = (value("pathext") || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean);
+  const own = extensions.some((extension) => command.toLowerCase().endsWith(extension.toLowerCase()));
+  const names = [...(own ? [command] : []), ...extensions.map((extension) => command + extension)];
+  const folders = (value("path") ?? "")
+    .split(";")
+    .map((folder) => folder.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  for (const folder of folders) {
+    for (const name of names) {
+      const file = path.resolve(folder, name);
+      if (isFile(file)) return file;
+    }
+  }
+  return undefined;
 }
 
 /** What replaces a redacted value in text that leaves Usher. */
@@ -223,7 +273,14 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
         `MCP server "${server.name}" uses an unsupported transport; only stdio servers are supported.`,
       );
     }
-    return server;
+    // Before anything is started: a command named alone comes from PATH only (resolveCommand).
+    const command = resolveCommand(server.command, serverEnv(server.env));
+    if (command === undefined) {
+      // The same failure, as the client sees it, as a command that cannot be started.
+      const message = `MCP server "${server.name}" failed to start: the command "${server.command}" was not found on PATH. Give its full path, or put its folder on PATH.`;
+      throw new acp.RequestError(-32603, message, { message });
+    }
+    return { ...server, command };
   });
 
   const handshakes = new Map(stdio.map((server) => [server.name, handshake()]));
