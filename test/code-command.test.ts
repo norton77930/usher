@@ -93,9 +93,9 @@ test("usher code --continue is taken, and without a terminal stops with the same
  * A temp directory whose entries the current user cannot list, restored in t.after so it can be removed.
  * Skips the test where that cannot be arranged (a POSIX root user is not stopped by the mode).
  */
-function unreadableDir(t: { after: (fn: () => void) => void; skip: (why: string) => void }): string | undefined {
+function unreadableDir(t: { after: (fn: () => void) => void; skip: (why: string) => void }, prefix = "unreadable"): string | undefined {
   // The child reports its working directory as the system names it (on macOS the temp directory is a link).
-  const dir = process.platform === "win32" ? tempDir("unreadable") : fs.realpathSync.native(tempDir("unreadable"));
+  const dir = process.platform === "win32" ? tempDir(prefix) : fs.realpathSync.native(tempDir(prefix));
   if (process.platform === "win32") {
     const user = os.userInfo().username;
     execFileSync("icacls", [dir, "/deny", `${user}:(RD)`], { stdio: "ignore" });
@@ -130,6 +130,43 @@ test("usher code and usher code --continue in a directory that cannot be read pr
     assert.equal(run.stderr, `usher: the directory ${dir} cannot be read.\n`, args.join(" "));
     assert.deepEqual(run.loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
   }
+});
+
+test("the start-up failure line shows a bidi control in the directory's name as a visible escape", async (t) => {
+  const dir = unreadableDir(t, "unreadable\u202e\u2066\u200f");
+  if (dir === undefined) return;
+  const run = await usher(t, ["code"], "", dir);
+  assert.notEqual(run.code, 0, `exit code; stderr:\n${run.stderr}`);
+  const shown = dir.replace(/[\u202a-\u202e\u2066-\u2069\u200e\u200f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  assert.equal(run.stderr, `usher: the directory ${shown} cannot be read.\n`);
+});
+
+test("usher code in a directory that was deleted prints one clear line, exits non-zero and loads no terminal code", { skip: process.platform === "win32" ? "Windows cannot delete a directory in use" : false }, async (t) => {
+  assert.ok(fs.existsSync(BIN), `${BIN} missing: run npm run build`);
+  const home = tempDir("code-home");
+  const parent = tempDir("code-deleted");
+  const list = path.join(home, "loaded-modules.txt");
+  t.after(() => {
+    for (const dir of [home, parent]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  // The shell enters a directory, deletes it from under itself, then starts usher there.
+  const script = 'mkdir gone && cd gone && rmdir ../gone && exec "$0" --import "$1" "$2" code';
+  const child = spawn("sh", ["-c", script, process.execPath, LOADED_MODULES, BIN], {
+    cwd: parent,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher"), USHER_TEST_LOADED_MODULES: list },
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
+  child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+  t.after(() => child.kill());
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+  assert.notEqual(code, 0, `exit code; stderr:\n${stderr}`);
+  assert.equal(stdout, "");
+  assert.equal(stderr, "usher: the current directory no longer exists. Change to a directory that does, then run usher code again.\n");
+  const loaded = fs.existsSync(list) ? fs.readFileSync(list, "utf8").split("\n").filter(Boolean) : [];
+  assert.deepEqual(loaded.filter((url) => TERMINAL_MODULE.test(url)), []);
 });
 
 test("usher with no arguments serves ACP without loading the terminal interface's code", async (t) => {

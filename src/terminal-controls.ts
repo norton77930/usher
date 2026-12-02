@@ -12,6 +12,7 @@ import {
   type ToolDecision,
 } from "./permission-gate.ts";
 import type { Profile } from "./profile.ts";
+import { visible } from "./visible-text.ts";
 
 /**
  * The menu entry of each answer the gate offers. `allow-for-session` is offered only where the gate
@@ -27,19 +28,15 @@ const CHOICE_LABELS: Readonly<Record<PermissionChoice, string>> = {
 /** The menu entry that ends the turn; always offered, after the gate's choices. */
 export const CANCEL_TURN = "Cancel the turn";
 
-/** The shortcut that moves to the next mode. Pi reserves Shift+Tab. */
+/** The shortcut that moves between ask and auto-edit, never to full auto. Pi reserves Shift+Tab. */
 export const MODE_SHORTCUT = "alt+m";
+
+/** The two modes the shortcut moves between. */
+const ASK_MODE = "ask";
+const AUTO_EDIT_MODE = "auto-edit";
 
 /** The footer status key of the mode. */
 const MODE_STATUS = "usher-mode";
-
-/**
- * `text` with every control character other than a line break shown as an escape, so a command
- * cannot hide part of itself or redraw the screen while it is being asked about.
- */
-function visible(text: string): string {
-  return text.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, (c) => (c === "\t" ? "\\t" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
-}
 
 /**
  * What a tool call would do, as the menu shows it: the whole command of a shell tool, the path of a
@@ -145,10 +142,10 @@ export function terminalControls(profile: Profile, { workingDirectory, alwaysOut
       },
     });
     pi.registerShortcut(MODE_SHORTCUT, {
-      description: "Next permission mode",
+      description: "Switch between ask and auto-edit mode",
       handler: (ctx) => {
-        const index = modes.findIndex((m) => m.id === modeId);
-        setMode(ctx, modes[(index + 1) % modes.length]!.id);
+        // Full auto is reached only by choosing it (/mode); from there the shortcut goes back to ask.
+        setMode(ctx, modeId === ASK_MODE ? AUTO_EDIT_MODE : ASK_MODE);
       },
     });
   };

@@ -17,6 +17,7 @@ import {
   USHER_SIGN_IN_IDENTITY,
 } from "./sign-ins.ts";
 import { statusFailure, usherStatus } from "./status.ts";
+import { visible } from "./visible-text.ts";
 
 export const USAGE = `Usage:
   usher                          serve the Agent Client Protocol on stdio
@@ -59,11 +60,18 @@ async function code(rest: readonly string[]): Promise<number> {
     say(`usher: usher code takes no argument other than ${CONTINUE}.`);
     return 2;
   }
-  const cwd = process.cwd();
+  let cwd: string;
+  try {
+    cwd = process.cwd();
+  } catch {
+    // The directory was deleted under the process (POSIX; Windows cannot delete a directory in use).
+    say("usher: the current directory no longer exists. Change to a directory that does, then run usher code again.");
+    return 1;
+  }
   try {
     fs.opendirSync(cwd).closeSync();
   } catch {
-    say(`usher: the directory ${cwd} cannot be read.`);
+    say(`usher: the directory ${visible(cwd)} cannot be read.`);
     return 1;
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
