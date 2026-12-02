@@ -341,8 +341,30 @@ test("with no model chosen, a key stored as a command is named with how to repla
     assert.match(problem ?? "", /openai \(an API key stored as a command, which Usher does not run\); usher-custom \(an API key stored as a command, which Usher does not run\)/);
     assert.match(problem ?? "", /Replace the stored command with `usher login openai --replace`/);
     assert.doesNotMatch(problem ?? "", /usher login usher-custom/);
-    assert.equal(problem?.match(/--replace/g)?.length, 1);
+    assert.equal(problem?.match(/--replace/g)?.length, 2, "openai's, and Sign in with ChatGPT's (#54)");
     assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("with an openai entry held, the advice names Sign in with ChatGPT with --replace, never the bare command that would fail (#54)", async () => {
+  // `usher login openai-chatgpt` exits 1 ("Usher will not replace it") while Pi's auth file holds a
+  // refused openai entry; only the --replace form succeeds.
+  const piDir = piDirWith({ openai: { type: "api_key", key: "!echo x" } });
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    const { runtime, credentials } = await openUsherModels();
+    const refused = await credentials.refusedSignIns();
+    const model = runtime.getModel("anthropic", "claude-sonnet-5-5");
+    assert.ok(model, "Pi lists anthropic/claude-sonnet-5-5");
+    for (const problem of [await credentialProblem(runtime, undefined, refused), await credentialProblem(runtime, model, refused, { fromInside: true })]) {
+      assert.match(problem ?? "", /Sign in with ChatGPT: `usher login openai-chatgpt --replace`/);
+      assert.doesNotMatch(problem ?? "", /`usher login openai-chatgpt`/);
+    }
   } finally {
     if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = saved;
