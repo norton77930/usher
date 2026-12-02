@@ -1,7 +1,7 @@
 // The terminal interface (`usher code`'s terminal.ts) on a scripted terminal with a scripted model,
 // run as its own process (terminal-fixture.ts) in temporary directories, never the user's.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -31,11 +31,41 @@ test("a session whose file names another directory is opened in the working dire
   // The same directory, written in another letter case: left as it is.
   const same = SessionManager.open(file, store, process.platform === "win32" ? here.toUpperCase() : here);
   assert.equal(inWorkingDirectory(SessionManager, same, here), same);
+  // The same directory through a link (a junction on Windows): left as it is.
+  const link = path.join(base, "link-to-here");
+  fs.symlinkSync(here, link, "junction");
+  const linked = SessionManager.open(file, store, link);
+  assert.equal(inWorkingDirectory(SessionManager, linked, here), linked);
 
   // A file naming a directory that no longer exists runs here too.
   fs.rmSync(there, { recursive: true });
   assert.equal(inWorkingDirectory(SessionManager, SessionManager.open(file, store), here).getCwd(), path.resolve(here));
 });
+
+test("on Windows, a session whose file names the working directory by its long name is left as it is where the 8.3 short name is used", { skip: process.platform !== "win32" && "8.3 short names are Windows'" }, async (t) => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const base = fs.realpathSync.native(tempDir("terminal-cwd"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const here = path.join(base, "long-directory-name");
+  fs.mkdirSync(here);
+  const short = shortPath(here);
+  if (short === here) {
+    t.skip("no 8.3 short name differs from the long name here (8.3 names may be off on this volume)");
+    return;
+  }
+  const store = path.join(base, "store");
+  const made = SessionManager.create(here, store);
+  made.appendMessage({ role: "user", content: "asked here", timestamp: Date.now() });
+
+  const named = SessionManager.open(made.getSessionFile()!, store, here);
+  assert.equal(inWorkingDirectory(SessionManager, named, short), named);
+});
+
+/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
+function shortPath(p: string): string {
+  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
+  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
+}
 
 test("the terminal interface holds an edit at a menu, rejects and allows it, and follows mode changes by /mode and the shortcut", { timeout: 180_000 }, async (t) => {
   const base = tempDir("terminal");

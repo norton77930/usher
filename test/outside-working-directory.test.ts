@@ -419,6 +419,72 @@ test("in auto-edit a new file in a not-yet-existing folder of the working direct
   assert.equal(fs.existsSync(path.join(outside, "new")), false);
 });
 
+/**
+ * The permission requests a coding session in `cwd`, in auto-edit, asks for an edit of `notes.txt`
+ * and a write of a file in a new folder, both named through `dir`, another spelling of `cwd`.
+ * Both are refused if asked; the files show what ran.
+ */
+async function askedInAutoEditThrough(cwd: string, dir: string): Promise<string[]> {
+  fs.writeFileSync(path.join(cwd, "notes.txt"), "hello\n");
+  const harness = await startHarness({ profile: codingProfile, cwd });
+  h = harness;
+  const { sessionId } = await harness.newSession();
+  await harness.agent.request("session/set_mode", { sessionId, modeId: "auto-edit" });
+  harness.answerPermissions("reject", "reject");
+  harness.faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall("edit", { path: path.join(dir, "notes.txt"), edits: [{ oldText: "hello", newText: "edited" }] }, { id: "call_edit" }),
+        fauxToolCall("write", { path: path.join(dir, "new", "file.txt"), content: "new\n" }, { id: "call_write" }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage("Done."),
+  ]);
+
+  assert.equal((await harness.prompt(sessionId, "Edit and write")).stopReason, "end_turn");
+  const asked = harness.permissionRequests.map((r) => r.toolCall.toolCallId).sort();
+  if (asked.length === 0) {
+    assert.equal(fs.readFileSync(path.join(cwd, "notes.txt"), "utf8"), "edited\n");
+    assert.equal(fs.readFileSync(path.join(cwd, "new", "file.txt"), "utf8"), "new\n");
+  }
+  return asked;
+}
+
+/** A fresh, empty working directory, by its real path. */
+function workingDirectory(): string {
+  const cwd = fs.realpathSync.native(tempDir("cwd"));
+  dirs.push(cwd);
+  return cwd;
+}
+
+test("in auto-edit an edit and a write through a link (a junction on Windows) to the working directory ask nothing", async () => {
+  const cwd = workingDirectory();
+  const parent = fs.realpathSync.native(tempDir("link-parent"));
+  dirs.push(parent);
+  const link = path.join(parent, "to-cwd");
+  linkFolder(cwd, link);
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, link), []);
+});
+
+test("on Windows, in auto-edit an edit and a write through the 8.3 short name of the working directory ask nothing", windows, async (t) => {
+  const cwd = workingDirectory();
+  const short = shortPath(cwd);
+  if (short === cwd) {
+    t.skip("no 8.3 short name differs from the long name here (8.3 names may be off on this volume)");
+    return;
+  }
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, short), []);
+});
+
+test("on Windows, in auto-edit an edit and a write through a case-only different spelling of the working directory ask nothing", windows, async () => {
+  const cwd = workingDirectory();
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, cwd.toUpperCase()), []);
+});
+
 test("reading Usher's sign-in file asks, and a rejected read does not show the model the key", async () => {
   const agentDir = tempDir("agent");
   dirs.push(agentDir);
