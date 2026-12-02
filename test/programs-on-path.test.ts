@@ -163,6 +163,31 @@ test("in ACP an MCP server command that is a .cmd file on PATH starts", windows,
   });
 });
 
+test("in ACP an MCP server command is looked for on the PATH of the server's own env", windows, async (t) => {
+  const bin = tempDir("mcp-cmd-on-own-path");
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(bin, "usher-own-path-server.cmd"), `@"${process.execPath}" %*\r\n`);
+
+  await withoutTheSetting(async () => {
+    const pathKey = Object.keys(process.env).find((name) => name.toLowerCase() === "path") ?? "PATH";
+    // Usher's own PATH does not hold bin; only the server's env does, in another spelling than Usher's.
+    assert.ok(!process.env[pathKey]?.split(path.delimiter).includes(bin));
+    h = await startHarness({ profile: codingProfile });
+    const server = fakeMcpServer();
+    const env = [...server.entry.env, { name: "PATH", value: [bin, process.env[pathKey]].join(path.delimiter) }];
+    const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, env, command: "usher-own-path-server" }] });
+    let offered: string[] = [];
+    h.faux.setResponses([
+      (context) => {
+        offered = toolsOffered(context.messages);
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    await h.prompt(sessionId, "What can you do?");
+    assert.ok(offered.includes("mcp__fake__navigate"), "the server found on its own PATH offered its tools");
+  });
+});
+
 test("in ACP a shell tool does not run a `where` found in the process's folder, which Pi starts by name to find the shell", windows, async (t) => {
   const dir = tempDir("where-in-cwd");
   const home = process.cwd();
