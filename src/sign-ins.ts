@@ -60,7 +60,7 @@ export function usherDeviceId(): string {
   return id;
 }
 
-/** What an account sign-in started by Usher presents: Usher's name and Usher's device id. */
+/** What an OAuth sign-in started by Usher presents: Usher's name and Usher's device id. */
 export const USHER_SIGN_IN_IDENTITY: Readonly<LoginOptions> = { agentName: USHER_AGENT_NAME, getDeviceId: usherDeviceId };
 
 /** Providers Usher uses with no credential at all, and why. */
@@ -786,11 +786,11 @@ function guardClaudeTokens(runtime: ModelRuntime, credentials: UsherCredentialSt
 
 /**
  * For an interface that offers sign-ins from inside (the terminal interface's /login, which lists
- * each provider's sign-in methods and starts the one chosen): an account (OAuth) sign-in Usher
+ * each provider's sign-in methods and starts the one chosen): an OAuth sign-in Usher
  * does not use is taken off its provider, so it is not offered and no flow can start; a provider
  * Usher refuses outright keeps its API-key entry, whose sign-in ends at once in Usher's refusal;
  * and the runtime's `login` refuses every sign-in Usher does not use before any flow starts (a
- * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's. An account
+ * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's. An OAuth
  * sign-in it lets through presents what `usher login` presents (USHER_SIGN_IN_IDENTITY), whatever
  * name and device id the caller (Pi's /login: Pi's name, and an id from its in-memory settings) gave.
  */

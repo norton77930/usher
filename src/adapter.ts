@@ -98,7 +98,7 @@ const RETRY = { maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 8000 };
 
 /**
  * Pi's automatic compaction, at Pi's own defaults: once the context comes within `reserveTokens`
- * of the model's context window, the older part of the conversation is replaced in the model's
+ * of the model's context window, the older part of the session is replaced in the model's
  * context by a summary the model writes, keeping about the last `keepRecentTokens`. Pi checks at
  * the end of a turn, before a prompt's first model request, and between the tool rounds of a
  * turn, before the next model request. The session
