@@ -32,11 +32,15 @@ import type {
   LoginOptions,
 } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { samePath } from "./path-rule.ts";
 import { usherHome } from "./paths.ts";
 import { piAuthStorageModule, piConfigModule, piConfigValueModule, piModelRuntimeModule } from "./pi-internals.ts";
 
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
 export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } as const;
+
+/** The option of `usher login` that replaces a stored sign-in Usher does not use. */
+export const REPLACE_OPTION = "--replace";
 
 /** The name Usher introduces itself with in a sign-in (OpenAI's agent name hint). */
 export const USHER_AGENT_NAME = "Usher";
@@ -60,7 +64,7 @@ export function usherDeviceId(): string {
   return id;
 }
 
-/** What an account sign-in started by Usher presents: Usher's name and Usher's device id. */
+/** What Sign in with ChatGPT presents when Usher starts it: Usher's name and Usher's device id. */
 export const USHER_SIGN_IN_IDENTITY: Readonly<LoginOptions> = { agentName: USHER_AGENT_NAME, getDeviceId: usherDeviceId };
 
 /** Providers Usher uses with no credential at all, and why. */
@@ -71,7 +75,7 @@ const REFUSED_PROVIDERS: Readonly<Record<string, string>> = {
 /** Why a provider's subscription (OAuth) sign-in is refused; other providers get the default reason. */
 const REFUSED_OAUTH: Readonly<Record<string, string>> = {
   anthropic: "a Claude Pro/Max sign-in, which Anthropic does not allow in third-party tools",
-  "openai-codex": `a Codex CLI sign-in (openai-codex); use Sign in with ChatGPT (usher login ${CHATGPT_SIGN_IN.name}) or an OpenAI API key`,
+  "openai-codex": `a Codex CLI sign-in (openai-codex); use Sign in with ChatGPT (usher login ${CHATGPT_SIGN_IN.name}; add ${REPLACE_OPTION} when a sign-in Usher does not use is stored for ${CHATGPT_SIGN_IN.providerId}) or an OpenAI API key`,
   xai: "an xAI subscription sign-in, which Usher does not offer (an xAI API key works)",
 };
 
@@ -189,9 +193,6 @@ export function acceptsApiKeyLogin(runtime: ModelRuntime, providerId: string): b
   return !providerRefusal(providerId) && runtime.getProvider(providerId)?.auth.apiKey?.login !== undefined;
 }
 
-/** The option of `usher login` that replaces a stored sign-in Usher does not use. */
-export const REPLACE_OPTION = "--replace";
-
 /**
  * The `usher login … --replace` command (in backticks) that replaces the sign-in stored for
  * `providerId`, or undefined when `usher login` would refuse it (acceptsApiKeyLogin; Sign in with
@@ -206,8 +207,8 @@ export function replaceCommand(runtime: ModelRuntime, providerId: string, name: 
 /** A stored credential Usher does not use: its provider and why, never its value. */
 export interface RefusedSignIn {
   providerId: string;
-  /** `command-key`: an API key stored as a command (COMMAND_KEY_REASON); `not-allowed`: a sign-in or token the sign-in rule refuses. */
-  kind: "command-key" | "not-allowed";
+  /** `command-key`: an API key stored as a command (COMMAND_KEY_REASON); `stored`: a sign-in or token stored in Pi's auth file that the sign-in rule refuses; `not-allowed`: one found elsewhere (an environment variable, or a key handed in) that the rule refuses. */
+  kind: "command-key" | "stored" | "not-allowed";
   /** Why, as a phrase for the user. */
   reason: string;
 }
@@ -216,7 +217,7 @@ export interface RefusedSignIn {
 export class UsherCredentialStore implements CredentialStore {
   private readonly inner: CredentialStore;
   private readonly isCommand: IsCommand;
-  private readonly replaceCommand: (providerId: string) => string | undefined;
+  private readonly replaceCommand: (providerId: string, name: string) => string | undefined;
   /** Credentials refused outside the store (an environment variable), by provider and reason. */
   private readonly refusedElsewhere = new Map<string, RefusedSignIn>();
   /** Providers whose refused stored credential a write may replace (`allowReplacing`). */
@@ -224,10 +225,10 @@ export class UsherCredentialStore implements CredentialStore {
 
   /**
    * `isCommand`: Pi's test of a key stored as a command. `replaceCommand`: the command that
-   * replaces a provider's refused stored sign-in (the function of that name, over the runtime), or
-   * undefined; unset, a refusal to replace names none.
+   * replaces a provider's refused stored sign-in with the sign-in `name` (its `usher login` name)
+   * (the function of that name, over the runtime), or undefined; unset, a refusal to replace names none.
    */
-  constructor(inner: CredentialStore, options: { isCommand: IsCommand; replaceCommand?: (providerId: string) => string | undefined }) {
+  constructor(inner: CredentialStore, options: { isCommand: IsCommand; replaceCommand?: (providerId: string, name: string) => string | undefined }) {
     this.inner = inner;
     this.isCommand = options.isCommand;
     this.replaceCommand = options.replaceCommand ?? (() => undefined);
@@ -240,30 +241,37 @@ export class UsherCredentialStore implements CredentialStore {
   }
 
   /**
-   * Why the stored `entry` is not used, or undefined; an API key is read to look for the token mark
-   * and for a command. A read leaves a command key without a value and notes it
-   * (withoutCommandKeys), so that read's note tells it; the key read is resolved, so it is not
-   * itself tested as a command.
+   * Why the stored `entry` is not used, or undefined; an API key is read (from `reads`, the inner
+   * store unless given) to look for the token mark and for a command. A read leaves a command key
+   * without a value and notes it (withoutCommandKeys), so that read's note tells it; the key read is
+   * resolved, so it is not itself tested as a command.
    */
-  private async refusal(entry: CredentialInfo, options?: AuthOperationOptions): Promise<RefusedSignIn | undefined> {
+  private async refusal(entry: CredentialInfo, options?: AuthOperationOptions, reads: CredentialReads = this.inner): Promise<RefusedSignIn | undefined> {
     const { providerId } = entry;
     const byType = signInRefusal(providerId, entry.type);
-    if (byType) return { providerId, kind: "not-allowed", reason: byType };
+    if (byType) return { providerId, kind: "stored", reason: byType };
     if (entry.type !== "api_key") return undefined;
-    const credential = await this.inner.read(providerId, options);
+    const credential = await reads.read(providerId, options);
     const commandKey = commandKeyRefusal(providerId);
     if (this.refusedElsewhere.has(refusalKey(commandKey))) return commandKey;
     const reason = credential && resolvedCredentialRefusal(providerId, credential);
-    return reason ? { providerId, kind: "not-allowed", reason } : undefined;
+    return reason ? { providerId, kind: "stored", reason } : undefined;
   }
 
   async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
     return this.visible(providerId, await this.inner.read(providerId, options), false);
   }
 
+  /** Reads answered from one load of the file (the inner store's `snapshot`, when it has one). */
+  private async snapshot(options?: AuthOperationOptions): Promise<CredentialReads> {
+    return hasSnapshots(this.inner) ? await this.inner.snapshot(options) : this.inner;
+  }
+
+  /** The entries Usher uses, from one snapshot (one wait on Pi's lock at most). */
   async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
-    const entries = await this.inner.list(options);
-    const refusals = await Promise.all(entries.map((entry) => this.refusal(entry, options)));
+    const reads = await this.snapshot(options);
+    const entries = await reads.list(options);
+    const refusals = await Promise.all(entries.map((entry) => this.refusal(entry, options, reads)));
     return entries.filter((_, index) => refusals[index] === undefined);
   }
 
@@ -275,10 +283,11 @@ export class UsherCredentialStore implements CredentialStore {
     this.replaceable.add(providerId);
   }
 
-  /** Why the credential stored for `providerId` is not used, or undefined (none, or one Usher uses). */
+  /** Why the credential stored for `providerId` is not used, or undefined (none, or one Usher uses); from one snapshot. */
   async storedRefusal(providerId: string, options?: AuthOperationOptions): Promise<string | undefined> {
-    const entry = (await this.inner.list(options)).find((candidate) => candidate.providerId === providerId);
-    return entry ? (await this.refusal(entry, options))?.reason : undefined;
+    const reads = await this.snapshot(options);
+    const entry = (await reads.list(options)).find((candidate) => candidate.providerId === providerId);
+    return entry ? (await this.refusal(entry, options, reads))?.reason : undefined;
   }
 
   /**
@@ -300,7 +309,9 @@ export class UsherCredentialStore implements CredentialStore {
         if (refusal) throw new Error(`Usher does not store ${refusal}.`);
         const held = next && current && !this.replaceable.has(providerId) ? credentialRefusal(providerId, current, this.isCommand) : undefined;
         if (held) {
-          const replace = this.replaceCommand(providerId);
+          // The command of the sign-in being made: Sign in with ChatGPT stores an OAuth credential of its provider.
+          const chatgpt = next?.type === "oauth" && providerId === CHATGPT_SIGN_IN.providerId;
+          const replace = this.replaceCommand(providerId, chatgpt ? CHATGPT_SIGN_IN.name : providerId);
           throw new Error(`Usher does not replace the sign-in stored for ${providerId} (${held}): it belongs to another tool.${replace ? ` To replace it, run ${replace}.` : ""}`);
         }
         return next;
@@ -310,7 +321,29 @@ export class UsherCredentialStore implements CredentialStore {
     return this.visible(providerId, post, true);
   }
 
-  delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
+  /**
+   * Pi's delete (its /logout). A refused credential belongs to another tool and is not removed
+   * unless `allowReplacing` was called, as modify does not replace it. Over Pi's auth file the
+   * entry is checked and deleted under one hold of Pi's lock (deleteChecked), so a refused entry
+   * another tool stores meanwhile is never deleted unchecked. A store with no deleteChecked (one
+   * of this process only, or Pi's read-only one, whose modify refuses it) is checked under its lock
+   * first, then deleted.
+   */
+  async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
+    if (this.replaceable.has(providerId)) return this.inner.delete(providerId, options);
+    const check = (current: Credential | undefined): void => {
+      const held = current && credentialRefusal(providerId, current, this.isCommand);
+      if (held) throw new Error(`Usher does not remove the sign-in stored for ${providerId} (${held}): it belongs to another tool.`);
+    };
+    if (hasCheckedDelete(this.inner)) return this.inner.deleteChecked(providerId, check, options);
+    await this.inner.modify(
+      providerId,
+      async (current) => {
+        check(current);
+        return undefined;
+      },
+      options,
+    );
     return this.inner.delete(providerId, options);
   }
 
@@ -327,20 +360,55 @@ export class UsherCredentialStore implements CredentialStore {
   /**
    * The credentials Usher does not use, by provider and reason: the stored ones, then the others
    * seen. Each provider with a noted refusal is read again first, so a note a read made (a key
-   * stored as a command) ends once that key is replaced or removed.
+   * stored as a command) ends once that key is replaced or removed. Every read of one call is
+   * answered from one load of the file (the inner store's `snapshot`, when it has one), so the call
+   * waits on Pi's lock at most once; a call whose `options.signal` aborts stops waiting.
    */
   async refusedSignIns(options?: AuthOperationOptions): Promise<RefusedSignIn[]> {
-    const entries = await this.inner.list(options);
+    const reads = await this.snapshot(options);
+    const entries = await reads.list(options);
     const noted = new Set([...this.refusedElsewhere.values()].map((refused) => refused.providerId));
     const [reasons] = await Promise.all([
-      Promise.all(entries.map((entry) => this.refusal(entry, options))),
-      Promise.all([...noted].map((providerId) => this.inner.read(providerId, options))),
+      Promise.all(entries.map((entry) => this.refusal(entry, options, reads))),
+      Promise.all([...noted].map((providerId) => reads.read(providerId, options))),
     ]);
     const stored = reasons.filter((refused): refused is RefusedSignIn => refused !== undefined);
     // A stored key noted by a read (a command) is listed once, as stored.
     const listed = new Set(stored.map(refusalKey));
     return [...stored, ...[...this.refusedElsewhere.values()].filter((refused) => !listed.has(refusalKey(refused)))];
   }
+}
+
+/** A store's reads, without its writes. */
+type CredentialReads = Pick<CredentialStore, "read" | "list">;
+
+/**
+ * Under one hold of Pi's auth-file lock: read the entry stored for `providerId` (as stored, not
+ * resolved), run `check` on it, which throws to keep it, then delete it.
+ */
+type CheckedDelete = (providerId: string, check: (stored: Credential | undefined) => void, options?: AuthOperationOptions) => Promise<void>;
+
+/** A store's writes, without its reads; `deleteChecked` where the store can (a writable auth file). */
+type CredentialWrites = Pick<CredentialStore, "modify" | "delete"> & { deleteChecked?: CheckedDelete };
+
+/** A store that can answer several reads from one load of Pi's auth file (`snapshot`). */
+interface SnapshotCredentialStore extends CredentialStore {
+  /** Reads answered from the file as one load finds it: at most one wait on Pi's lock, then none. */
+  snapshot(options?: AuthOperationOptions): Promise<CredentialReads>;
+  deleteChecked?: CheckedDelete;
+}
+
+function hasSnapshots(store: CredentialStore): store is SnapshotCredentialStore {
+  return typeof (store as Partial<SnapshotCredentialStore>).snapshot === "function";
+}
+
+/** A store that can check an entry and delete it under one hold of Pi's lock (`deleteChecked`). */
+interface CheckedDeleteStore extends CredentialStore {
+  deleteChecked: CheckedDelete;
+}
+
+function hasCheckedDelete(store: CredentialStore): store is CheckedDeleteStore {
+  return typeof (store as Partial<CheckedDeleteStore>).deleteChecked === "function";
 }
 
 function refusalKey(refused: RefusedSignIn): string {
@@ -361,7 +429,7 @@ function isDamagedAuthFile(error: unknown): boolean {
 }
 
 /** `store` with a damaged-file error replaced by an AuthFileError, so no message quotes the file. */
-function withoutFileText(store: CredentialStore): CredentialStore {
+function withoutFileText(store: SnapshotCredentialStore): SnapshotCredentialStore {
   const guard = async <T>(run: () => Promise<T>): Promise<T> => {
     try {
       return await run();
@@ -370,11 +438,16 @@ function withoutFileText(store: CredentialStore): CredentialStore {
       throw error;
     }
   };
+  const guardedReads = (reads: CredentialReads): CredentialReads => ({
+    read: (providerId, options) => guard(() => reads.read(providerId, options)),
+    list: (options) => guard(() => reads.list(options)),
+  });
   return {
-    read: (providerId, options) => guard(() => store.read(providerId, options)),
-    list: (options) => guard(() => store.list(options)),
+    ...guardedReads(store),
+    snapshot: async (options) => guardedReads(await guard(() => store.snapshot(options))),
     modify: (providerId, fn, options) => guard(() => store.modify(providerId, fn, options)),
     delete: (providerId, options) => guard(() => store.delete(providerId, options)),
+    ...(store.deleteChecked && { deleteChecked: (providerId, check, options) => guard(() => store.deleteChecked!(providerId, check, options)) }),
   };
 }
 
@@ -385,15 +458,64 @@ export function isAuthFileError(error: unknown): boolean {
 }
 
 /**
+ * Pi's auth file at `file` cannot be stat'ed or read, for a reason other than there being no such
+ * file: `code`, as the system names it (EACCES, EPERM, ...). Never taken for "no Sign-in". The
+ * message names the file and the code only, never anything the file holds.
+ */
+export class AuthFileReadError extends Error {
+  readonly file: string;
+  readonly code: string;
+  constructor(file: string, code: string) {
+    super(`Pi's auth file ${file} cannot be read (${code})`);
+    this.name = "AuthFileReadError";
+    this.file = file;
+    this.code = code;
+  }
+}
+
+/** The AuthFileReadError in `error` or one of its causes, if any. */
+export function authFileReadError(error: unknown): AuthFileReadError | undefined {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) if (cause instanceof AuthFileReadError) return cause;
+  return undefined;
+}
+
+/** `error` as an AuthFileReadError when it is the system's error on `file` itself, other than no such file. */
+function readErrorOn(file: string, error: unknown): AuthFileReadError | undefined {
+  if (error instanceof AuthFileReadError) return error;
+  if (!(error instanceof Error)) return undefined;
+  const { code, path: target } = error as NodeJS.ErrnoException;
+  if (typeof code !== "string" || code === "ENOENT" || typeof target !== "string") return undefined;
+  return samePath(target, file) ? new AuthFileReadError(file, code) : undefined;
+}
+
+/**
+ * Why `file` cannot be opened for reading, or undefined when it can be or does not exist. Pi's
+ * read-only store reports a read error only inside a message that may quote the file, so after it
+ * fails the file is opened (not read) once to tell a read error from a damaged file.
+ */
+function openError(file: string): AuthFileReadError | undefined {
+  try {
+    fs.closeSync(fs.openSync(file, "r"));
+    return undefined;
+  } catch (error) {
+    return readErrorOn(file, error);
+  }
+}
+
+/**
  * Pi's own auth-file store (Pi does not export it): `AuthStorage`, ModelRuntime's default store,
  * whose reads Usher answers itself (withoutCommandKeys, which notes a refusal with `notes`) from
  * the file as loaded under Pi's lock by Pi's `FileAuthStorageBackend` (the backend AuthStorage
- * writes through), or with `readOnly` Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no
+ * writes through). AuthStorage is created at the first write, not before: creating it creates the
+ * file (as `{}`) and its directory, so a sign-in refused before it writes, or a run that only
+ * reads, leaves a machine without the file as it was (a read of no file takes no lock). A delete
+ * goes through that backend itself (deleteChecked), checking the entry under the same hold of the lock.
+ * With `readOnly`, Pi's `ReadOnlyAuthStorage`, which takes no lock, creates no
  * file or directory and cannot write. Its reads are answered the same way, from the credentials it
  * loaded (its `load`, private in its types): its own `read` hands back a command key as stored and
  * any other key resolved, so a resolved `!…` (from Pi's `$!` escape) cannot be told from a command.
  */
-async function piAuthStorage(authPath: string, readOnly: boolean, notes: RefusalNotes, values: ConfigValues): Promise<CredentialStore> {
+async function piAuthStorage(authPath: string, readOnly: boolean, notes: RefusalNotes, values: ConfigValues): Promise<SnapshotCredentialStore> {
   if (readOnly) {
     const storage = new (await piAuthStorageModule("ReadOnlyAuthStorage")).ReadOnlyAuthStorage(authPath);
     const load = (storage as unknown as { load?: () => Record<string, Credential | undefined> }).load;
@@ -401,15 +523,40 @@ async function piAuthStorage(authPath: string, readOnly: boolean, notes: Refusal
     const stored: AuthFileReader = {
       read: async (options) => {
         options?.signal?.throwIfAborted();
-        return load.call(storage);
+        try {
+          return load.call(storage);
+        } catch (error) {
+          throw openError(authPath) ?? error;
+        }
       },
       forget: () => undefined,
     };
-    return withoutFileText(withoutCommandKeys(storage, stored, values, notes));
+    // Pi's read-only store refuses every write and delete; it has no checked delete.
+    const readOnly: CredentialWrites = {
+      modify: (providerId, fn, options) => storage.modify(providerId, fn, options),
+      delete: (providerId, options) => storage.delete(providerId, options),
+    };
+    return withoutFileText(withoutCommandKeys(readOnly, stored, values, notes));
   }
   const [{ AuthStorage }, { FileAuthStorageBackend }] = await Promise.all([piAuthStorageModule("AuthStorage"), piAuthStorageModule("FileAuthStorageBackend")]);
-  const stored = authFileReader(new FileAuthStorageBackend(authPath), authPath);
-  return withoutFileText(withoutCommandKeys(AuthStorage.create(authPath), stored, values, notes));
+  const backend = new FileAuthStorageBackend(authPath);
+  const stored = authFileReader(backend, authPath);
+  let writable: CredentialStore | undefined;
+  const opened = () => (writable ??= AuthStorage.create(authPath));
+  // Only the writes: withoutCommandKeys answers the reads.
+  const store: CredentialWrites = {
+    modify: (providerId, fn, options) => opened().modify(providerId, fn, options),
+    delete: (providerId, options) => opened().delete(providerId, options),
+    // AuthStorage's delete (its parse of the file and its write), with `check` under the same hold of Pi's lock.
+    deleteChecked: (providerId, check, options) =>
+      backend.withLockAsync(async (current) => {
+        const data = parseAuthFile(current);
+        check(data[providerId]);
+        delete data[providerId];
+        return { result: undefined, next: JSON.stringify(data, null, 2) };
+      }, options),
+  };
+  return withoutFileText(withoutCommandKeys(store, stored, values, notes));
 }
 
 /** Pi's tests and resolution of configured values (its core/resolve-config-value.js). */
@@ -425,22 +572,24 @@ interface RefusalNotes {
 }
 
 /**
- * `store`, Pi's writable auth-file store, whose `read` is never called. Pi's read runs an API key
+ * A store over Pi's auth file: the writes of Pi's store (`store`), the reads answered here. Pi's read runs an API key
  * stored as a command (`!…`) to get the key, in a shell it finds then (on Windows possibly one in
  * the working directory), and when the file cannot be read it does so from its last snapshot of it.
  * Usher does not run such a key at all, so `read` is answered here from the credentials as the file
  * holds them (`stored`): a key Pi would take as a command (Pi's own test, isCommandConfigValue) is
  * left unresolved, as Pi leaves a command that fails, and `notes` records why (and drops the note
  * when the provider's key is not one); any other key is resolved by Pi's own resolveConfigValue,
- * given only that very value. Whatever the file holds or held, nothing is run. `list`, `modify` and
- * `delete` resolve no key and stay Pi's; after a write, the next read loads the file again, as Pi's.
+ * given only that very value. Whatever the file holds or held, nothing is run. `list` names the
+ * entries of the same credentials (as Pi's list does, resolving no key), so every read shares the
+ * reader's one load; `snapshot` answers both from a single read of them. `modify` and `delete` stay
+ * Pi's; after a write, the next read loads the file again, as Pi's.
  */
 function withoutCommandKeys(
-  store: CredentialStore,
+  store: CredentialWrites,
   stored: AuthFileReader,
   values: ConfigValues,
   notes: RefusalNotes,
-): CredentialStore {
+): SnapshotCredentialStore {
   const written = async <T>(write: Promise<T>): Promise<T> => {
     try {
       return await write;
@@ -448,27 +597,56 @@ function withoutCommandKeys(
       stored.forget();
     }
   };
-  return {
+  const resolved = (providerId: string, credential: Credential | undefined): Credential | undefined => {
+    const refused = commandKeyRefusal(providerId);
+    if (credential?.type !== "api_key" || credential.key === undefined) {
+      notes.clear(refused);
+      return credential;
+    }
+    if (values.isCommandConfigValue(credential.key)) {
+      notes.note(refused);
+      return { ...credential, key: undefined };
+    }
+    notes.clear(refused);
+    return { ...credential, key: values.resolveConfigValue(credential.key, credential.env) };
+  };
+  /** Reads answered from `credentials`, as the file held them at one load. */
+  const readsOf = (credentials: Record<string, Credential | undefined>): CredentialReads => ({
     read: async (providerId, options) => {
       options?.signal?.throwIfAborted();
-      const credential = (await stored.read(options))[providerId];
-      options?.signal?.throwIfAborted();
-      const refused = commandKeyRefusal(providerId);
-      if (credential?.type !== "api_key" || credential.key === undefined) {
-        notes.clear(refused);
-        return credential;
-      }
-      if (values.isCommandConfigValue(credential.key)) {
-        notes.note(refused);
-        return { ...credential, key: undefined };
-      }
-      notes.clear(refused);
-      return { ...credential, key: values.resolveConfigValue(credential.key, credential.env) };
+      return resolved(providerId, credentials[providerId]);
     },
-    list: (options) => store.list(options),
+    list: async (options) => {
+      options?.signal?.throwIfAborted();
+      return Object.entries(credentials).flatMap(([providerId, credential]) => (credential ? [{ providerId, type: credential.type }] : []));
+    },
+  });
+  const loaded = async (options?: AuthOperationOptions): Promise<CredentialReads> => {
+    options?.signal?.throwIfAborted();
+    const reads = readsOf(await stored.read(options));
+    options?.signal?.throwIfAborted();
+    return reads;
+  };
+  return {
+    read: async (providerId, options) => (await loaded(options)).read(providerId, options),
+    list: async (options) => (await loaded(options)).list(options),
+    snapshot: loaded,
     modify: (providerId, fn, options) => written(store.modify(providerId, fn, options)),
     delete: (providerId, options) => written(store.delete(providerId, options)),
+    ...(store.deleteChecked && { deleteChecked: (providerId, check, options) => written(store.deleteChecked!(providerId, check, options)) }),
   };
+}
+
+/**
+ * The credentials of Pi's auth file, from its text `current` (undefined: no file), as Pi's
+ * AuthStorage parses it: a leading BOM dropped, no text holding none. Throws a SyntaxError (a
+ * damaged file) when the text is not a JSON object.
+ */
+function parseAuthFile(current: string | undefined): Record<string, Credential | undefined> {
+  const text = (current ?? "").replace(/^\uFEFF/, "");
+  const parsed: unknown = text ? JSON.parse(text) : {};
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
+  return parsed as Record<string, Credential | undefined>;
 }
 
 /** The credentials Pi's auth file holds (`read`), and a way to have the next read load it again. */
@@ -499,7 +677,10 @@ function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined)
  * load fails, a read that can be cancelled (one with a signal, as Pi's model runtime makes) fails,
  * for a damaged file with an AuthFileError, and one that cannot gets the last credentials read
  * (Pi's last snapshot). Only a file that cannot be parsed is remembered as damaged until it
- * changes; a load that failed otherwise (the lock, or the file busy) is tried again by the next read.
+ * changes; a load that failed otherwise (the lock, or the file itself) is tried again by the next
+ * read. A stat or read error on the file other than no such file (busy or denied, say) fails every
+ * read, with or without a signal, with an AuthFileReadError: it is never taken for no file, nor
+ * answered from the last read.
  */
 function authFileReader(
   backend: { withLockAsync<T>(fn: (current: string | undefined) => Promise<{ result: T }>, options?: AuthOperationOptions): Promise<T> },
@@ -507,30 +688,34 @@ function authFileReader(
 ): AuthFileReader {
   let last: { revision?: string; credentials: Record<string, Credential | undefined>; damaged: boolean } = { credentials: {}, damaged: false };
   let loading: { promise: Promise<void>; controller: AbortController; readers: number } | undefined;
+  /** The file's revision, or undefined when there is no file. */
   const revisionOf = (): string | undefined => {
+    let stats: fs.BigIntStats | undefined;
     try {
-      const stats = fs.statSync(authPath, { bigint: true, throwIfNoEntry: false });
-      return stats && `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
-    } catch {
-      return undefined;
+      stats = fs.statSync(authPath, { bigint: true, throwIfNoEntry: false });
+    } catch (error) {
+      throw readErrorOn(authPath, error) ?? new AuthFileReadError(authPath, (error as NodeJS.ErrnoException).code ?? "UNKNOWN");
     }
+    return stats && `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
   };
   const load = (signal: AbortSignal) =>
-    backend.withLockAsync(
-      async (current) => {
-        const revision = revisionOf();
-        try {
-          const text = (current ?? "").replace(/^\uFEFF/, "");
-          const parsed: unknown = text ? JSON.parse(text) : {};
-          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
-          last = { revision, credentials: parsed as Record<string, Credential>, damaged: false };
-        } catch {
-          last = { ...last, revision, damaged: true };
-        }
-        return { result: undefined };
-      },
-      { signal },
-    );
+    backend
+      .withLockAsync(
+        async (current) => {
+          const revision = revisionOf();
+          try {
+            last = { revision, credentials: parseAuthFile(current), damaged: false };
+          } catch {
+            last = { ...last, revision, damaged: true };
+          }
+          return { result: undefined };
+        },
+        { signal },
+      )
+      .catch((error: unknown) => {
+        // Pi's read of the file under the lock failed: its error names only the file, never its text.
+        throw readErrorOn(authPath, error) ?? error;
+      });
   return {
     forget: () => {
       last = { ...last, revision: undefined };
@@ -555,7 +740,7 @@ function authFileReader(
         try {
           await raceWithSignal(shared.promise, options?.signal);
         } catch (error) {
-          if (options?.signal) throw error;
+          if (options?.signal || error instanceof AuthFileReadError) throw error;
         } finally {
           shared.readers--;
           if (shared.readers === 0 && loading === shared) {
@@ -651,11 +836,11 @@ function guardClaudeTokens(runtime: ModelRuntime, credentials: UsherCredentialSt
 
 /**
  * For an interface that offers sign-ins from inside (the terminal interface's /login, which lists
- * each provider's sign-in methods and starts the one chosen): an account (OAuth) sign-in Usher
+ * each provider's sign-in methods and starts the one chosen): an OAuth sign-in Usher
  * does not use is taken off its provider, so it is not offered and no flow can start; a provider
  * Usher refuses outright keeps its API-key entry, whose sign-in ends at once in Usher's refusal;
  * and the runtime's `login` refuses every sign-in Usher does not use before any flow starts (a
- * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's. An account
+ * browser opens, a prompt is shown or anything is stored). The rule is signInRefusal's. An OAuth
  * sign-in it lets through presents what `usher login` presents (USHER_SIGN_IN_IDENTITY), whatever
  * name and device id the caller (Pi's /login: Pi's name, and an id from its in-memory settings) gave.
  */
@@ -683,16 +868,16 @@ function offerOnlySignInsUsherUses(runtime: ModelRuntime): void {
 
 /**
  * In every API-key sign-in through `runtime` (`usher login <provider>`, and /login inside `usher
- * code`), refuse a key entered as a command (`!…`) as soon as it is entered: before Pi's write
- * (which takes the auth file's lock and stores the key) starts, so an existing file stays byte for
- * byte as it was, and nothing runs the command. Opening the writable store has already created
- * `auth.json` as `{}` on a machine without one; that is not this refusal's doing. Pi stores what
- * was typed as typed, so only a value that itself starts with `!` is a command: `$!abc`, which Pi
- * resolves to the literal key `!abc`, is stored. The answer is not quoted.
- * (UsherCredentialStore.modify refuses to store such a key as well, for a sign-in that asks for
- * its key another way.)
+ * code`), refuse a key Usher would not store (credentialRefusal: a key entered as a command, `!…`,
+ * or a Claude Pro/Max token) as soon as it is entered: before Pi's write (which opens Pi's writable
+ * store, takes the auth file's lock and stores the key) starts, so an existing file stays byte for
+ * byte as it was, a machine without one gets none (piAuthStorage creates Pi's store at the first
+ * write), and nothing runs the command. Pi stores what was typed as typed, so only a value that
+ * itself starts with `!` is a command: `$!abc`, which Pi resolves to the literal key `!abc`, is
+ * stored. The answer is not quoted. (UsherCredentialStore.modify refuses to store such a key as
+ * well, for a sign-in that asks for its key another way.)
  */
-function refuseCommandKeySignIns(runtime: ModelRuntime, isCommand: IsCommand): void {
+function refuseKeysUsherWouldNotStore(runtime: ModelRuntime, isCommand: IsCommand): void {
   const login = runtime.login.bind(runtime);
   runtime.login = (providerId, type, interaction, options) => {
     if (type !== "api_key") return login(providerId, type, interaction, options);
@@ -701,7 +886,10 @@ function refuseCommandKeySignIns(runtime: ModelRuntime, isCommand: IsCommand): v
       notify: (event) => interaction.notify(event),
       prompt: async (prompt) => {
         const answer = await interaction.prompt(prompt);
-        if (prompt.type === "secret" && typeof answer === "string" && isCommand(answer)) throw new Error(commandKeyRefusalMessage(providerId));
+        if (prompt.type !== "secret" || typeof answer !== "string") return answer;
+        const refusal = credentialRefusal(providerId, { type: "api_key", key: answer }, isCommand);
+        if (refusal === COMMAND_KEY_REASON) throw new Error(commandKeyRefusalMessage(providerId));
+        if (refusal) throw new Error(`Usher does not store ${refusal}.`);
         return answer;
       },
     };
@@ -724,6 +912,24 @@ export async function storedCommandKeys({ runtime, credentials }: UsherModels): 
   return refused.map((entry) => ({ ...entry, replace: replaceCommand(runtime, entry.providerId) }));
 }
 
+/**
+ * Usher's credential store over Pi's auth file at `authPath` (piAuthStorage; `readOnly` as in
+ * openUsherModels), with no model runtime over it: the store openUsherModels builds its runtime on.
+ * `replaceCommand`: as UsherCredentialStore's.
+ */
+export async function authFileCredentials(
+  authPath: string,
+  options: { readOnly?: boolean; replaceCommand?: (providerId: string, name: string) => string | undefined } = {},
+): Promise<UsherCredentialStore> {
+  const values = await piConfigValueModule();
+  const notes: RefusalNotes = { note: (refused) => credentials.noteRefused(refused), clear: (refused) => credentials.clearRefused(refused) };
+  const credentials: UsherCredentialStore = new UsherCredentialStore(await piAuthStorage(authPath, options.readOnly === true, notes, values), {
+    isCommand: (value) => values.isCommandConfigValue(value),
+    replaceCommand: options.replaceCommand,
+  });
+  return credentials;
+}
+
 export interface UsherModels {
   runtime: ModelRuntime;
   credentials: UsherCredentialStore;
@@ -736,7 +942,7 @@ export interface UsherModels {
  * (availability is then checked on first use). `readOnly` (for `usher status`) reads the auth file
  * without writing, locking or running anything (see `piAuthStorage`): a command key is then left
  * unresolved and noted, as in every runtime (withoutCommandKeys); a sign-in is never refreshed. Every other runtime
- * refuses an API-key sign-in that enters a command (refuseCommandKeySignIns).
+ * refuses an API-key sign-in that enters a key Usher would not store (refuseKeysUsherWouldNotStore).
  * `signInsFromInside` (for the terminal interface, whose /login signs in through this runtime)
  * offers and starts only the sign-ins Usher uses (see `offerOnlySignInsUsherUses`).
  */
@@ -758,20 +964,20 @@ export async function openUsherModels(
   // sign-ins are used is still decided by the credential store below, not by what is loadable.
   registerLazyOAuthFlows();
   registerLazyBedrockProvider();
-  const notes: RefusalNotes = { note: (refused) => credentials.noteRefused(refused), clear: (refused) => credentials.clearRefused(refused) };
   // The runtime is created over the store, so the store reaches it once it exists.
   let created: ModelRuntime | undefined;
-  const credentials: UsherCredentialStore = new UsherCredentialStore(await piAuthStorage(path.join(getAgentDir(), "auth.json"), options.readOnly === true, notes, values), {
-    isCommand: (value) => values.isCommandConfigValue(value),
-    replaceCommand: (providerId) => created && replaceCommand(created, providerId),
+  const credentials = await authFileCredentials(path.join(getAgentDir(), "auth.json"), {
+    readOnly: options.readOnly,
+    replaceCommand: (providerId, name) => created && replaceCommand(created, providerId, name),
   });
-  // Read-only, a damaged file fails here with an AuthFileError rather than inside Pi's passes.
+  // Read-only, a damaged file fails here with an AuthFileError (one that cannot be read, with an
+  // AuthFileReadError) rather than inside Pi's passes.
   if (options.readOnly) await credentials.list();
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
   created = runtime;
   blockRefusedProviders(runtime);
   guardClaudeTokens(runtime, credentials);
-  if (!options.readOnly) refuseCommandKeySignIns(runtime, (value) => values.isCommandConfigValue(value));
+  if (!options.readOnly) refuseKeysUsherWouldNotStore(runtime, (value) => values.isCommandConfigValue(value));
   if (options.signInsFromInside) offerOnlySignInsUsherUses(runtime);
   if (options.refreshOnCreate !== false) {
     await runtime.refresh({ allowNetwork: false });

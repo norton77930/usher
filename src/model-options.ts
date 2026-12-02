@@ -29,10 +29,13 @@ export interface ModelOffer {
   models: Map<string, Model<Api>>;
 }
 
-/** The models that can be used right now (those with a credential), as the model option. */
-export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api> | undefined): Promise<ModelOffer> {
+/**
+ * The models that can be used right now (those with a credential), as the model option. `signal`:
+ * stops the credential reads (a wait on Pi's auth-file lock) when it aborts, rejecting.
+ */
+export async function offerModels(runtime: ModelRuntime, sessionModel: Model<Api> | undefined, options: { signal?: AbortSignal } = {}): Promise<ModelOffer> {
   const current = chosenModel(sessionModel);
-  const available = await runtime.getAvailable();
+  const available = await runtime.getAvailable(undefined, { signal: options.signal });
   const models = new Map(available.map((model) => [modelValue(model), model]));
   // Without a usable model, or in a session that has none, there is nothing to choose between.
   if (models.size === 0 || !current) return { configOptions: [], models };
@@ -60,9 +63,9 @@ export const DEFAULT_MODELS: readonly { provider: string; id: string }[] = [
   { provider: "google", id: "gemini-4-argon" },
 ];
 
-/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks). */
-export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | undefined> {
-  const available = await runtime.getAvailable();
+/** The model DEFAULT_MODELS picks among the usable ones, or undefined (Pi picks); `signal` aborts the Sign-in read. */
+export async function defaultModel(runtime: ModelRuntime, options: { signal?: AbortSignal } = {}): Promise<Model<Api> | undefined> {
+  const available = await runtime.getAvailable(undefined, { signal: options.signal });
   for (const entry of DEFAULT_MODELS) {
     const model = available.find((m) => m.provider === entry.provider && m.id === entry.id);
     if (model) return model;
@@ -71,8 +74,18 @@ export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | 
 }
 
 /**
+ * What of `refused` Pi's auth file stores, which `usher login … --replace` replaces: a key stored
+ * as a `command`, another `sign-in`, or undefined for a credential found elsewhere (an environment
+ * variable, or a key handed in).
+ */
+function storedAs(refused: RefusedSignIn): "command" | "sign-in" | undefined {
+  if (refused.kind === "command-key") return "command";
+  return refused.kind === "stored" ? "sign-in" : undefined;
+}
+
+/**
  * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
- * It names the provider and says an API key or login is missing, and names the sign-ins
+ * It names the provider and says a sign-in is missing, and names the sign-ins
  * Usher does not use (`refused`, stored or from the environment) by provider and kind; it never carries a credential.
  * `fromInside`: the prompt was sent inside `usher code`, where /login signs in too.
  */
@@ -82,7 +95,11 @@ export async function credentialProblem(
   refused: readonly RefusedSignIn[] = [],
   { fromInside = false }: { fromInside?: boolean } = {},
 ): Promise<string | undefined> {
-  const login = `with ${fromInside ? "/login or " : ""}\`usher login <provider>\` (or Sign in with ChatGPT: \`usher login ${CHATGPT_SIGN_IN.name}\`)`;
+  // While Pi's auth file holds a refused entry for Sign in with ChatGPT's provider, the plain
+  // command is refused ("Usher will not replace it"): name the one that replaces it, or none.
+  const chatgptHeld = refused.some((r) => r.providerId === CHATGPT_SIGN_IN.providerId && storedAs(r));
+  const chatgpt = chatgptHeld ? replaceCommand(runtime, CHATGPT_SIGN_IN.providerId, CHATGPT_SIGN_IN.name) : `\`usher login ${CHATGPT_SIGN_IN.name}\``;
+  const login = `with ${fromInside ? "/login or " : ""}\`usher login <provider>\`${chatgpt ? ` (or Sign in with ChatGPT: ${chatgpt})` : ""}`;
   const model = chosenModel(sessionModel);
   if (!model) {
     // The providers that have models but no credential, in the runtime's order; not those Usher
@@ -95,23 +112,33 @@ export async function credentialProblem(
       .filter((provider) => provider.auth.apiKey || (provider.auth.oauth && !signInRefusal(provider.id, "oauth")))
       .map((provider) => provider.id);
     const notUsed = refused.length > 0 ? ` Usher does not use these sign-ins: ${refused.map((r) => `${r.providerId} (${r.reason})`).join("; ")}.` : "";
-    const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
-    // `usher login` leaves a key stored as a command in place unless --replace is given.
-    const commands = refused.flatMap((r) => (r.kind === "command-key" ? [replaceCommand(runtime, r.providerId)] : [])).filter((c) => c !== undefined);
-    const replace = commands.length > 0 ? ` Replace the stored command with ${commands.join(" or ")}, or` : "";
-    return `No model is usable: no provider has an API key or login.${notUsed}${replace} ${replace ? "add" : "Add"} an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
+    const named = lacking.length > 0 ? ` Providers without a sign-in: ${lacking.join(", ")}.` : "";
+    // `usher login` (and /login) leave a stored sign-in Usher does not use in place unless --replace is given.
+    const replaceable = refused.flatMap((r) => {
+      const stored = storedAs(r);
+      const command = stored && replaceCommand(runtime, r.providerId);
+      return command ? [{ stored, command }] : [];
+    });
+    const what = replaceable.every((r) => r.stored === "command") ? "command" : "sign-in";
+    const replace = replaceable.length > 0 ? ` Replace the stored ${what} with ${replaceable.map((r) => r.command).join(" or ")}, or` : "";
+    return `No model is usable: no provider has a sign-in.${notUsed}${replace} ${replace ? "add" : "Add"} an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   const own = refused.find((r) => r.providerId === model.provider);
   const notUsed = own ? ` Usher does not use ${own.reason}; an API key is needed.` : "";
-  // `usher login` leaves a key stored as a command in place unless --replace is given; for a
-  // provider it does not accept, the file is the only place to replace the command.
-  const stored = refused.some((r) => r.providerId === model.provider && r.kind === "command-key");
-  const replace = stored ? replaceCommand(runtime, model.provider) : undefined;
-  const advice = !stored
-    ? `Add an API key for ${model.provider} ${login}`
-    : replace
+  // `usher login` (and /login) leave a stored sign-in Usher does not use in place unless --replace
+  // is given. For a key stored as a command of a provider it does not accept, the file is the only
+  // place to replace the command; another stored sign-in no Usher sign-in replaces gets no command.
+  const stored = new Set(refused.filter((r) => r.providerId === model.provider).map(storedAs));
+  const storedCommand = stored.has("command");
+  const storedSignIn = stored.has("sign-in");
+  const replace = storedCommand || storedSignIn ? replaceCommand(runtime, model.provider) : undefined;
+  const advice = storedCommand
+    ? replace
       ? `Replace the stored command with ${replace}`
-      : "Replace the stored command in Pi's auth file (auth.json in Pi's agent directory) with the key itself";
-  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice}, or choose another model.`;
+      : "Replace the stored command in Pi's auth file (auth.json in Pi's agent directory) with the key itself"
+    : storedSignIn
+      ? replace && `Replace it with ${replace}`
+      : `Add an API key for ${model.provider} ${login}`;
+  return `No sign-in found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice ? `${advice}, or choose another model` : "Choose another model"}.`;
 }

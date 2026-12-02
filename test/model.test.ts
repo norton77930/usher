@@ -102,7 +102,7 @@ test("a prompt whose chosen model lost its credential fails naming the provider,
   h.vault.setResponses([fauxAssistantMessage("must not be reached")]);
   await assert.rejects(h.prompt(sessionId, "Hello"), (error: { code: number; message: string; data: { message: string } }) => {
     assert.match(error.message, /\bvault\b/);
-    assert.match(error.message, /No API key or login/);
+    assert.match(error.message, /No sign-in found/);
     assert.equal(error.data.message, error.message);
     assert.ok(!error.message.includes(VAULT_KEY));
     return true;
@@ -119,9 +119,9 @@ test("with no usable model, session/new succeeds without a model option and the 
 
   await assert.rejects(h.prompt(created.sessionId, "Hello"), (error: { code: number; message: string; data: { message: string } }) => {
     assert.match(error.message, /No model is usable/);
-    assert.match(error.message, /API key or login/);
-    const [, named = ""] = /Providers without an API key or login: (.*)\.$/.exec(error.message) ?? [];
-    assert.ok(named.split(", ").includes("vault"), `names the provider that lacks a login: ${named}`);    assert.equal(error.data.message, error.message);
+    assert.match(error.message, /no provider has a sign-in/);
+    const [, named = ""] = /Providers without a sign-in: (.*)\.$/.exec(error.message) ?? [];
+    assert.ok(named.split(", ").includes("vault"), `names the provider that lacks a sign-in: ${named}`);    assert.equal(error.data.message, error.message);
     return true;
   });
   // and a client that sets a model anyway is refused: nothing was offered

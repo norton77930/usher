@@ -4,7 +4,7 @@
 //
 // Environment (passed in the `session/new` entry, merged over the agent's environment):
 // - FAKE_MCP_RECORD: file that receives one JSON line per event: `{"event":"start",...}`
-//   when the process starts (with the values it sees of USHER_TEST_PARENT_MARKER and PI_PACKAGE_DIR), `{"event":"call","tool":...,"arguments":...}` per tool call (written
+//   when the process starts (with the values it sees of USHER_TEST_PARENT_MARKER and PI_PACKAGE_DIR, and the names it has for PATH), `{"event":"call","tool":...,"arguments":...}` per tool call (written
 //   when the call starts), `{"event":"cancelled","requestId":...}` per MCP
 //   `notifications/cancelled` received, and `{"event":"answered","tool":"hold"}` when a `hold`
 //   call has sent its result.
@@ -41,7 +41,13 @@ function record(entry: Record<string, unknown>): void {
 }
 
 const restarted = recordFile !== undefined && fs.existsSync(recordFile) && fs.readFileSync(recordFile, "utf8").includes('"event":"start"');
-record({ event: "start", pid: process.pid, parentMarker: process.env.USHER_TEST_PARENT_MARKER ?? null, piPackageDir: process.env.PI_PACKAGE_DIR ?? null });
+record({
+  event: "start",
+  pid: process.pid,
+  parentMarker: process.env.USHER_TEST_PARENT_MARKER ?? null,
+  piPackageDir: process.env.PI_PACKAGE_DIR ?? null,
+  pathKeys: Object.keys(process.env).filter((name) => name.toLowerCase() === "path"),
+});
 
 if (mode === "exit") {
   process.stderr.write("fake-mcp: cannot reach the browser (scripted startup failure)\n");

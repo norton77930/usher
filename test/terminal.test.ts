@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 import { codingProfile } from "../src/profile.ts";
 import { newSessionDir, workingDirectoryKey } from "../src/session-store.ts";
 import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher, quitAsUsher, settingsWithoutInstallTelemetry } from "../src/terminal.ts";
-import { tempDir } from "./harness.ts";
+import { shortPath, tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
 
-test("a session whose file names another directory is opened in the working directory, its conversation kept", async (t) => {
+test("a session whose file names another directory is opened in the working directory, its messages kept", async (t) => {
   const { SessionManager } = await import("@earendil-works/pi-coding-agent");
   const base = tempDir("terminal-cwd");
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -26,15 +26,39 @@ test("a session whose file names another directory is opened in the working dire
   const moved = inWorkingDirectory(SessionManager, SessionManager.open(file, store), here);
   assert.equal(moved.getCwd(), path.resolve(here));
   assert.equal(moved.getSessionFile(), file);
-  assert.equal(moved.buildSessionContext().messages.length, 1, "the conversation is kept");
+  assert.equal(moved.buildSessionContext().messages.length, 1, "its messages are kept");
 
   // The same directory, written in another letter case: left as it is.
   const same = SessionManager.open(file, store, process.platform === "win32" ? here.toUpperCase() : here);
   assert.equal(inWorkingDirectory(SessionManager, same, here), same);
+  // The same directory through a link (a junction on Windows): left as it is.
+  const link = path.join(base, "link-to-here");
+  fs.symlinkSync(here, link, "junction");
+  const linked = SessionManager.open(file, store, link);
+  assert.equal(inWorkingDirectory(SessionManager, linked, here), linked);
 
   // A file naming a directory that no longer exists runs here too.
   fs.rmSync(there, { recursive: true });
   assert.equal(inWorkingDirectory(SessionManager, SessionManager.open(file, store), here).getCwd(), path.resolve(here));
+});
+
+test("on Windows, a session whose file names the working directory by its long name is left as it is where the 8.3 short name is used", { skip: process.platform !== "win32" && "8.3 short names are Windows'" }, async (t) => {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const base = fs.realpathSync.native(tempDir("terminal-cwd"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const here = path.join(base, "long-directory-name");
+  fs.mkdirSync(here);
+  const short = shortPath(here);
+  if (short === here) {
+    t.skip("no 8.3 short name differs from the long name here (8.3 names may be off on this volume)");
+    return;
+  }
+  const store = path.join(base, "store");
+  const made = SessionManager.create(here, store);
+  made.appendMessage({ role: "user", content: "asked here", timestamp: Date.now() });
+
+  const named = SessionManager.open(made.getSessionFile()!, store, here);
+  assert.equal(inWorkingDirectory(SessionManager, named, short), named);
 });
 
 test("the terminal interface holds an edit at a menu, rejects and allows it, and follows mode changes by /mode and the shortcut", { timeout: 180_000 }, async (t) => {
@@ -44,11 +68,10 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   for (const dir of [home, cwd, path.join(base, "empty-path")]) fs.mkdirSync(dir, { recursive: true });
   const report = path.join(base, "report.json");
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-  const child = spawn(process.execPath, [FIXTURE, report], {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") },
-  });
+  // PI_OFFLINE not set by the user, PI_SKIP_VERSION_CHECK and PI_CODING_AGENT_DIR set.
+  const { PI_OFFLINE: _, ...inherited } = process.env;
+  const env = { ...inherited, HOME: home, USERPROFILE: home, PI_SKIP_VERSION_CHECK: "no", PI_CODING_AGENT_DIR: path.join(home, "pi-agent"), USHER_HOME: path.join(home, "usher") };
+  const child = spawn(process.execPath, [FIXTURE, report], { cwd, stdio: ["ignore", "pipe", "pipe"], env });
   let output = "";
   child.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
@@ -59,6 +82,9 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   assert.equal(seen.failed, undefined, `${seen.failed}\nscreen:\n${seen.screen}`);
   assert.equal(seen.runFailed, undefined);
 
+  // A shell command of `usher code` sees none of the Pi variables Usher set for its own Pi (here
+  // PI_OFFLINE), and the values the user had set for the others.
+  assert.equal(seen.piVariables, `PI_OFFLINE=[] PI_SKIP_VERSION_CHECK=[no] PI_CODING_AGENT_DIR=[${path.join(home, "pi-agent")}]`);
   assert.equal(seen.header, true, "Usher's header");
   assert.equal(seen.piDocsLine, false, "Pi's line about explaining itself is gone");
   assert.equal(seen.notice, true, "the missing rg and fd are named");
@@ -71,8 +97,9 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   assert.deepEqual(seen.fullAuto, { asked: false, outside: "out\n" }, "full auto: a write outside the working directory ran unasked");
   assert.deepEqual(seen.network, [], "no connection left the machine");
   // Pi's own files (here the session) went to Usher's home; the Pi directory the test gave holds
-  // only the auth file, and nothing is under ~/.pi.
-  assert.deepEqual(seen.piDirFiles, ["auth.json"]);
+  // nothing of Pi's own (the auth file is created only on the first write, and nothing here
+  // signs in), and nothing is under ~/.pi.
+  assert.deepEqual(seen.piDirFiles, []);
   // The session is named as Pi names those it starts (<timestamp>_<id>.jsonl), in the working directory's folder.
   assert.ok(seen.usherPiDirFiles.some((file: string) => /^coding-sessions\/work-[0-9a-f]+\/[\dT-]+Z_[0-9a-f-]+\.jsonl$/.test(file)), seen.usherPiDirFiles.join(", "));
   assert.ok(!fs.existsSync(path.join(home, ".pi")), "nothing under ~/.pi");
@@ -299,6 +326,18 @@ test("the terminal tab title names usher code and the folder (and the session's 
   assert.deepEqual(titles, ["usher code - folder", "usher code - my session - folder"]);
 });
 
+test("the tab title shows a bidi control in the folder or the session's name as a visible escape", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  const titles: string[] = [];
+  fakes.mode.ui.terminal.setTitle = (title) => void titles.push(title);
+  fakes.mode.sessionManager.getCwd = () => path.join("some", "fol\u202eder");
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+  fakes.mode.updateTerminalTitle();
+  fakes.mode.sessionManager.getSessionName = () => "na\u2066me\u200f";
+  fakes.mode.updateTerminalTitle();
+  assert.deepEqual(titles, ["usher code - fol\\u202eder", "usher code - na\\u2066me\\u200f - fol\\u202eder"]);
+});
+
 test("the crash header lines name usher code, the rest of Pi's text is kept", () => {
   const fakes = leavingFakes("file.jsonl", "id");
   const shown: string[] = [];
@@ -416,23 +455,36 @@ test("Pi's own texts still hold the words Usher's rewrites look for, each line b
 test("Pi's interactive mode still has every member Usher replaces, and its /quit command", async () => {
   const pi = await import("@earendil-works/pi-coding-agent");
   const prototype = pi.InteractiveMode.prototype as unknown as Record<string, unknown>;
-  for (const name of [...REPLACED_MEMBERS, "showSettingsSelector"]) assert.equal(typeof prototype[name], "function", name);
+  for (const name of [...REPLACED_MEMBERS, "showSettingsSelector", "showSelector"]) assert.equal(typeof prototype[name], "function", name);
+  // settingsWithoutInstallTelemetry reads the selector /settings builds through its list.
+  assert.equal(typeof pi.SettingsSelectorComponent.prototype.getSettingsList, "function", "SettingsSelectorComponent.getSettingsList");
   const { piSlashCommandsModule } = await import("../src/pi-internals.ts");
   const { BUILTIN_SLASH_COMMANDS } = await piSlashCommandsModule();
   assert.ok(BUILTIN_SLASH_COMMANDS.some((command) => command.name === "quit"));
 });
 
-/** A stand-in for Pi 1.5.2's interactive mode as far as settingsWithoutInstallTelemetry reaches it: /settings shows its list. */
+/**
+ * A stand-in for Pi 1.5.2's interactive mode as far as settingsWithoutInstallTelemetry reaches it:
+ * /settings builds its selector, whose list holds `items`, and shows it in the editor's place
+ * (showSelector).
+ */
 function settingsFakes() {
   const items = [
     { id: "collapse-changelog", label: "Collapse changelog" },
     { id: "install-telemetry", label: "Install telemetry" },
     { id: "default-project-trust", label: "Default project trust" },
   ];
+  type Fake = { editorContainer: { children: object[] }; showSelector(create: (done: () => void) => { component: object; focus: object }): void };
   const mode = {
     editorContainer: { children: [] as object[] },
-    showSettingsSelector(this: { editorContainer: { children: object[] } }) {
-      this.editorContainer.children = [{ getSettingsList: () => ({ items, filteredItems: items }) }];
+    showSelector(this: Fake, create: (done: () => void) => { component: object; focus: object }) {
+      this.editorContainer.children = [create(() => undefined).component];
+    },
+    showSettingsSelector(this: Fake) {
+      this.showSelector(() => {
+        const list = { items, filteredItems: items };
+        return { component: { getSettingsList: () => list }, focus: list };
+      });
     },
   };
   return { mode, items };
@@ -441,26 +493,35 @@ function settingsFakes() {
 test("Pi's /settings shows no install telemetry toggle: Usher keeps it off", () => {
   const { mode, items } = settingsFakes();
   settingsWithoutInstallTelemetry(mode as never);
+  assert.deepEqual(mode.editorContainer.children, [], "nothing is shown at start-up");
 
   mode.showSettingsSelector();
   assert.deepEqual(items.map((item) => item.id), ["collapse-changelog", "default-project-trust"]);
+  assert.equal(mode.editorContainer.children.length, 1, "the selector is shown");
 });
 
-test("start-up fails when a member settingsWithoutInstallTelemetry reaches is missing, and /settings fails when the toggle is not found", () => {
-  for (const missing of ["showSettingsSelector", "editorContainer"] as const) {
+test("start-up fails, before anything is shown, when a member settingsWithoutInstallTelemetry reaches is missing or the settings list has no toggle", () => {
+  for (const missing of ["showSettingsSelector", "showSelector", "editorContainer"] as const) {
     const { mode } = settingsFakes();
     delete (mode as Record<string, unknown>)[missing];
     assert.throws(() => settingsWithoutInstallTelemetry(mode as never), new RegExp(`InteractiveMode\\.${missing}.* was not found`), missing);
   }
   const { mode, items } = settingsFakes();
   items.splice(1, 1);
-  settingsWithoutInstallTelemetry(mode as never);
-  assert.throws(() => mode.showSettingsSelector(), /Install telemetry setting was not found/);
+  assert.throws(() => settingsWithoutInstallTelemetry(mode as never), /Install telemetry setting was not found/);
+  assert.deepEqual(mode.editorContainer.children, [], "nothing was shown");
+
+  const noList = settingsFakes().mode;
+  noList.showSettingsSelector = function (this: typeof noList) {
+    this.showSelector(() => ({ component: {}, focus: {} }));
+  };
+  assert.throws(() => settingsWithoutInstallTelemetry(noList as never), /Install telemetry setting was not found/);
+  assert.deepEqual(noList.editorContainer.children, [], "nothing was shown");
 });
 
 const CONTINUE_FIXTURE =fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));
 
-test("usher code --continue shows the latest conversation and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
+test("usher code --continue shows the latest session and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
   const base = tempDir("terminal-continue");
   const home = path.join(base, "home");
   const cwd = path.join(base, "work");
@@ -520,8 +581,8 @@ test("usher code --continue shows the latest conversation and continues it in as
     "Failed to save API key for GitHub Copilot: Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do.",
     "GitHub Copilot's API key entry ends at once in Usher's refusal",
   );
-  assert.deepEqual(next.accountProviders, ["OpenAI"], "the account sign-ins offered are Usher's only");
-  assert.deepEqual(next.flowsStarted, [], "no account sign-in flow ran");
+  assert.deepEqual(next.accountProviders, ["OpenAI"], "the subscription sign-ins offered are Usher's only");
+  assert.deepEqual(next.flowsStarted, [], "no subscription sign-in flow ran");
   assert.deepEqual(next.resume, ["first question", "allowance turn"], "/resume lists this directory's coding sessions only");
   assert.equal(
     next.importBrowser,

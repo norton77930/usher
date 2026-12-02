@@ -42,15 +42,20 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
 import { credentialProblem, defaultModel } from "./model-options.ts";
+import { isInside, sameDirectory } from "./path-rule.ts";
 import { usherHome } from "./paths.ts";
 import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
-import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
+import { findProgramsOnPathOnly, replaceForUsherOnly, userShellExtension } from "./shell-env.ts";
 import { openUsherModels, type RefusedSignIn } from "./sign-ins.ts";
 import { MODE_SHORTCUT, terminalControls, type HeaderFactory } from "./terminal-controls.ts";
 import { missingSearchTools, searchToolsNotice } from "./terminal-search-tools.ts";
 import { usherVersion } from "./version.ts";
+import { visible } from "./visible-text.ts";
+
+// Where it is defined, shell-env.ts, ACP uses it too; the tests of the terminal interface import it from here.
+export { findProgramsOnPathOnly };
 
 export interface TerminalOptions {
   /** The working directory: where `usher code` was started. */
@@ -74,8 +79,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   // Before Pi can start anything: rg, fd, git and where come from PATH, not the working directory.
   findProgramsOnPathOnly();
   // Read by Pi when the model runtime is created (no catalogue requests) and by the interface.
-  process.env.PI_OFFLINE = "1";
-  process.env.PI_SKIP_VERSION_CHECK = "1";
+  setPiStartUpVariables();
   // Pi's auth file is found here, in PI_CODING_AGENT_DIR or ~/.pi/agent as for `usher login`, and
   // its path is kept by the runtime's credential store: the variable can change afterwards. Pi's
   // /login signs in through this runtime, so it offers and starts only the sign-ins Usher uses.
@@ -84,7 +88,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   // Asked about even inside the working directory: Usher's home (which holds Pi's directory from
   // here on) and the sign-in file's directory, read before the variable moves.
   const alwaysOutside = await usherOwnFolders(agentDir);
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  setPiAgentDir(agentDir);
 
   // Where Pi's grep and find tools will look for rg and fd (terminal-search-tools.ts). Pi's own
   // start-up warnings about them stay; this one says how to install them.
@@ -321,9 +325,9 @@ export function leaveAsUsher(
 
   // The tab title, as Pi sets it (its own symbol in place of the program's name).
   pi.updateTerminalTitle = () => {
-    const folder = path.basename(pi.sessionManager.getCwd());
+    const folder = visible(path.basename(pi.sessionManager.getCwd()));
     const name = pi.sessionManager.getSessionName();
-    pi.ui.terminal.setTitle(name ? `${PROGRAM_NAME} - ${name} - ${folder}` : `${PROGRAM_NAME} - ${folder}`);
+    pi.ui.terminal.setTitle(name ? `${PROGRAM_NAME} - ${visible(name)} - ${folder}` : `${PROGRAM_NAME} - ${folder}`);
   };
 
   // The header of a crash report goes to console.error just before Pi ends the process.
@@ -383,30 +387,56 @@ export function leaveAsUsher(
 /** The members of Pi 1.5.2's InteractiveMode (private there) that settingsWithoutInstallTelemetry reaches. */
 interface PiSettings {
   showSettingsSelector(): void;
+  showSelector(create: (done: () => void) => { component: object; dispose?: () => void }): void;
   editorContainer: { children: object[] };
 }
+
+/** The items of the settings list `selector` shows (Pi's list filters a copy only once the user searches). */
+function settingsItems(selector: object | undefined): unknown[] | undefined {
+  const items = typeof (selector as { getSettingsList?: unknown } | undefined)?.getSettingsList === "function"
+    ? (selector as { getSettingsList(): { items?: unknown } }).getSettingsList().items
+    : undefined;
+  return Array.isArray(items) ? items : undefined;
+}
+
+const INSTALL_TELEMETRY_ID = "install-telemetry";
 
 /**
  * Pi's /settings has an "Install telemetry" toggle. Usher keeps install telemetry off whatever the
  * session's settings say (adapter.ts createPiSession; only PI_TELEMETRY changes it), and Pi's
  * version ping is off with PI_OFFLINE, so the toggle would change nothing while its list showed it
- * on: it is taken out of the list each time /settings opens. Throws, at start-up, when a member
- * reached is missing, and when /settings opens without the toggle where Usher expects it.
+ * on: it is taken out of the list each time /settings opens. Throws at start-up, before anything is
+ * shown, when a member reached is missing or Pi's settings list has no toggle where Usher expects
+ * it: the selector /settings would show is built once by Pi's own code and looked at, not shown.
  */
 export function settingsWithoutInstallTelemetry(mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>): void {
   const pi = mode as unknown as PiSettings;
-  if (typeof pi.showSettingsSelector !== "function") throw new Error("Pi's InteractiveMode.showSettingsSelector was not found where Usher expects it.");
+  for (const member of ["showSettingsSelector", "showSelector"] as const) {
+    if (typeof pi[member] !== "function") throw new Error(`Pi's InteractiveMode.${member} was not found where Usher expects it.`);
+  }
   if (!Array.isArray(pi.editorContainer?.children)) throw new Error("Pi's InteractiveMode.editorContainer.children was not found where Usher expects it.");
   const showSettingsSelector = pi.showSettingsSelector.bind(mode);
+  const showSelector = pi.showSelector;
+  let built: object | undefined;
+  pi.showSelector = (create) => {
+    const created = create(() => undefined);
+    built = created.component;
+    created.dispose?.();
+  };
+  try {
+    showSettingsSelector();
+  } finally {
+    pi.showSelector = showSelector;
+  }
+  if (!settingsItems(built)?.some((item) => (item as { id?: unknown } | null)?.id === INSTALL_TELEMETRY_ID)) {
+    throw new Error("Pi's Install telemetry setting was not found where Usher expects it.");
+  }
   pi.showSettingsSelector = () => {
     showSettingsSelector();
-    // The selector is the component shown in the editor's place; its list's items are those shown
-    // (Pi's list filters a copy only once the user searches, which has not happened yet).
-    const selector = pi.editorContainer.children.find((child) => typeof (child as { getSettingsList?: unknown }).getSettingsList === "function");
-    const items = (selector as { getSettingsList(): { items?: unknown } } | undefined)?.getSettingsList().items;
-    const index = Array.isArray(items) ? items.findIndex((item: { id?: unknown }) => item?.id === "install-telemetry") : -1;
-    if (index === -1) throw new Error("Pi's Install telemetry setting was not found where Usher expects it.");
-    (items as unknown[]).splice(index, 1);
+    // The selector is the component shown in the editor's place.
+    const items = settingsItems(pi.editorContainer.children.find((child) => settingsItems(child) !== undefined));
+    const index = items?.findIndex((item) => (item as { id?: unknown } | null)?.id === INSTALL_TELEMETRY_ID) ?? -1;
+    if (index !== -1) items!.splice(index, 1);
   };
 }
 
@@ -416,27 +446,25 @@ function restartUsher(text: string): string {
 }
 
 /**
- * From here on, a program this process starts by name alone is found on PATH only. Pi starts rg,
- * fd and fdfind (at every start and on each grep and find, rg in the folder searched), git and
- * where by name alone, with Usher's whole environment; on Windows, Node would first take a program
- * of that name from the folder it is started in, such as one the working directory holds. Node
- * (libuv) skips that folder while this process's own environment has
- * NoDefaultCurrentDirectoryInExePath, read at each start, and the programs started inherit the
- * variable. A PATH entry that is itself relative (such as `.`) is still searched. Shell commands
- * (the shell tools, `!`) do not get it when Usher set it, so a `cmd /c gradlew` or a batch file's
- * `call setenv.bat` finds its own file as in the user's terminal: the shell itself is started by
- * its full path. One the user had set already stays as it is, for the commands too.
+ * PI_OFFLINE and PI_SKIP_VERSION_CHECK, for Pi in this process. Shell commands do not get Usher's
+ * values: they get the user's own, if the user set any.
  */
-export function findProgramsOnPathOnly(): void {
-  if (process.platform === "win32") setForUsherOnly("NoDefaultCurrentDirectoryInExePath", "1");
+export function setPiStartUpVariables(): void {
+  replaceForUsherOnly("PI_OFFLINE", "1");
+  replaceForUsherOnly("PI_SKIP_VERSION_CHECK", "1");
+}
+
+/** PI_CODING_AGENT_DIR, for Pi in this process: Pi's own files go to `agentDir`. Shell commands get the user's value, if any. */
+export function setPiAgentDir(agentDir: string): void {
+  replaceForUsherOnly("PI_CODING_AGENT_DIR", agentDir);
 }
 
 /**
  * The session `offered` to the interface, run in the working directory `cwd`. Pi offers each
- * session it opens (/resume, /import, /fork of a part of the conversation) in the directory its
- * file's header names, which may be another directory's: such a session, real path to real path
- * (case-insensitive on Windows), is opened again from its file with `cwd` in place of that
- * directory, its file and conversation unchanged. A branch not written yet (it holds no message)
+ * session it opens (/resume, /import, /fork of a part of the session) in the directory its
+ * file's header names, which may be another directory's: such a session, by the path rule
+ * (path-rule.ts sameDirectory), is opened again from its file with `cwd` in place of that
+ * directory, its file and messages unchanged. A branch not written yet (it holds no message)
  * starts empty at its file's place. Pi asks before a session whose header names a directory that
  * no longer exists is opened, offering to continue or fork it in the working directory.
  */
@@ -450,23 +478,13 @@ export function inWorkingDirectory(
   return file ? sessions.open(file, offered.getSessionDir(), cwd) : sessions.create(cwd, offered.getSessionDir());
 }
 
-/** Whether `a` and `b` are the same directory, real path to real path; false when either cannot be resolved. */
-function sameDirectory(a: string, b: string): boolean {
-  const key = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-  try {
-    return key(fs.realpathSync.native(a)) === key(fs.realpathSync.native(b));
-  } catch {
-    return false;
-  }
-}
-
 /** What Pi's /import of a browser session is answered with. */
 export const BROWSER_IMPORT_REFUSAL = "Usher does not import a browser session into the coding profile: each profile opens only its own sessions.";
 
 /**
  * Pi's /import copies a session file into the current session's folder and opens it. A file in the
- * browser profile's store (`browserStore`), compared real path to real path (links, and on Windows
- * 8.3 short names and letter case, resolved), is refused before anything is copied: the interface
+ * browser profile's store (`browserStore`), compared by the path rule (links, and on Windows 8.3
+ * short names and letter case, resolved), is refused before anything is copied: the interface
  * shows BROWSER_IMPORT_REFUSAL and the import ends as cancelled (Pi ends the process on any error
  * it does not know). Pi asks to confirm the import first; it offers no earlier hook that sees the
  * file named. Any other file is imported as Pi does it.
@@ -500,20 +518,11 @@ function importSourcePath(input: string): string {
 }
 
 /**
- * Whether the existing file `file` lies in `folder`, real path to real path, case-insensitive on
- * Windows. False when either cannot be resolved: a missing folder holds nothing, and a file that
- * cannot be found is left to Pi, which reports it.
+ * Whether the existing file `file` lies in `folder`, by the path rule (path-rule.ts isInside).
+ * False when it cannot be resolved: a file that cannot be found is left to Pi, which reports it.
  */
 function isIn(folder: string, file: string): boolean {
-  let real: { folder: string; file: string };
-  try {
-    real = { folder: fs.realpathSync.native(folder), file: fs.realpathSync.native(file) };
-  } catch {
-    return false;
-  }
-  const key = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
-  const root = key(real.folder);
-  return key(real.file).startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+  return fs.existsSync(file) && isInside(folder, file);
 }
 
 /**

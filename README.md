@@ -30,6 +30,8 @@ Usher keeps its Pi state under `USHER_HOME` (default `~/.usher`).
 
 Usher sends no Pi attribution headers (`HTTP-Referer` and `X-OpenRouter-*` to OpenRouter, `X-BILLING-INVOKE-ORIGIN` to NVIDIA NIM, `x-opencode-client` to OpenCode), in `usher code` as on the ACP path. The `User-Agent`, which names Pi's HTTP client, is still sent. Setting the `PI_TELEMETRY` environment variable restores Pi's behaviour for its value: `1`, `true` or `yes` brings the headers back, and any other value keeps them off. Nothing else turns them on: `usher code`'s `/settings` has no install telemetry toggle.
 
+A program started by its name alone is found on your `PATH` only, never in the folder it is started in (which Windows otherwise searches first), in `usher code` as on the ACP path: ripgrep, fd, git, and the command of each MCP server a client names in `session/new` or `session/load`. An MCP server's command is looked for on the `PATH` of that server's own `env`; when it is not there, the request fails with a message naming the command. Give the command's full path to start a program from anywhere else.
+
 ## Credentials
 
 Credentials come from Pi's own handling: Pi's auth file (`auth.json` in Pi's agent directory, `PI_CODING_AGENT_DIR` or `~/.pi/agent`) and each provider's API key environment variable. Usher never prints a credential.
@@ -71,7 +73,7 @@ The key is never taken from the command line. `login` stores it in Pi's auth fil
 
 A model request that fails with a temporary provider error (rate limit, overload, a 5xx status, a dropped stream) is sent again after 2 s, 4 s and 8 s, so a turn waits at most 14 s per model request before the error reaches the client. Other errors fail the turn at once, as before. The retry happens between model requests: a tool call that already ran is not run again and its permission is not asked again, and a tool call in the failed reply never runs. `session/cancel` during the wait ends the turn as `cancelled` at once. If the failed reply had already shown text, a short note follows it before the retried reply; the client cannot take back text it has shown.
 
-When a conversation comes within 16 384 tokens of the model's context window, Usher asks the model for a summary of the older part, and from then on the model sees the summary and about the last 20 000 tokens. This is checked at the end of a turn, before a prompt's first model request, and between the tool rounds of a turn. The prompt response waits for the summary; `session/cancel` stops it, and the next turn compacts first instead. The summary is never sent to the client. A reply cut at a length limit below the model's maximum (the request was clamped to the room left in the context) is compacted for and retried once, with the same note; when there is nothing to compact, the turn ends as `max_tokens`, and the cut reply stays on screen and in `session/load` but is no longer part of what the model sees. The session file keeps every message, and `session/load` replays all of them (text, and a user's pictures), not the summary; a reply that a retry replaced with text is not replayed, and one whose retry failed or was cancelled before any text is.
+When a session comes within 16 384 tokens of the model's context window, Usher asks the model for a summary of the older part, and from then on the model sees the summary and about the last 20 000 tokens. This is checked at the end of a turn, before a prompt's first model request, and between the tool rounds of a turn. The prompt response waits for the summary; `session/cancel` stops it, and the next turn compacts first instead. The summary is never sent to the client. A reply cut at a length limit below the model's maximum (the request was clamped to the room left in the context) is compacted for and retried once, with the same note; when there is nothing to compact, the turn ends as `max_tokens`, and the cut reply stays on screen and in `session/load` but is no longer part of what the model sees. The session file keeps every message, and `session/load` replays all of them (text, and a user's pictures), not the summary; a reply that a retry replaced with text is not replayed, and one whose retry failed or was cancelled before any text is.
 
 ## Pictures in a prompt
 
@@ -91,7 +93,7 @@ TEXT
 
 ## Programming in a terminal: `usher code`
 
-`usher code` opens the terminal interface: a conversation with the coding profile, which can read, search, edit and write files and run shell commands. It uses the same sign-ins and models as the browser profile. Only Windows was verified; macOS and Linux were not.
+`usher code` opens the terminal interface: a session with the coding profile, which can read, search, edit and write files and run shell commands. It uses the same sign-ins and models as the browser profile. Only Windows was verified; macOS and Linux were not.
 
 ### Starting it
 
@@ -123,7 +125,7 @@ Every session starts in ask mode, `usher code --continue` too. There is no flag 
 
 A tool Usher does not know asks in ask and auto-edit. The terminal interface starts no MCP server in this version.
 
-Change the mode from inside: `/mode` shows a menu of the three, `/mode <id>` (for example `/mode auto-edit`) switches directly, and Alt+M moves to the next one. The footer shows the current mode, and the next tool call follows it. A session started from inside (`/new`, `/resume`, `/fork`) starts in ask mode again.
+Change the mode from inside: `/mode` shows a menu of the three, `/mode <id>` (for example `/mode auto-edit`) switches directly, and Alt+M moves between `ask` and `auto-edit` (and from `full-auto` back to `ask`). Alt+M never enters `full-auto`: reach it only by choosing it, with `/mode full-auto` or the `/mode` menu, which ask nothing more. The footer shows the current mode, and the next tool call follows it. A session started from inside (`/new`, `/resume`, `/fork`) starts in ask mode again.
 
 A permission request is a menu headed by the tool and what it will do: the file's path, or the whole command. Its entries:
 
@@ -136,7 +138,7 @@ A permission request is a menu headed by the tool and what it will do: the file'
 
 In ask and auto-edit, every read, search, listing, edit and write of a file outside the working directory asks first, even where the mode would let it run inside. A link or junction inside the project that leads outside counts as outside. Usher's own folders count as outside even when the project contains them: Usher's home (`~/.usher`, or `USHER_HOME`) and the folder of Pi's auth file. In full auto nothing asks.
 
-**An allowed shell command is not confined.** The rule above covers the file tools only. A shell command runs as you: once allowed, it can read and write any file you can, anywhere, and reach the network. That is why shell commands ask in ask and auto-edit. Shell commands, and commands you type yourself with `!`, run without the environment variables that hold model provider keys (and without `PI_PACKAGE_DIR`), so a command cannot print your key. Variables that Usher does not read as provider keys still reach them, for example `GOOGLE_APPLICATION_CREDENTIALS` or `AWS_PROFILE`.
+**An allowed shell command is not confined.** The rule above covers the file tools only. A shell command runs as you: once allowed, it can read and write any file you can, anywhere, and reach the network. That is why shell commands ask in ask and auto-edit. Shell commands, and commands you type yourself with `!`, run without the environment variables that hold model provider keys (and without `PI_PACKAGE_DIR`), so a command cannot print your key. Variables that Usher does not read as provider keys still reach them, for example `GOOGLE_APPLICATION_CREDENTIALS` or `AWS_PROFILE`. They get your own values of `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK` and `PI_CODING_AGENT_DIR` (or none, when you set none), not the ones Usher sets for its own Pi.
 
 The reasons and the known limits of this boundary are in [ADR 0006](docs/adr/0006-coding-profile-permission-boundary-fixed-at-launch.md).
 
@@ -162,14 +164,14 @@ An instruction file cannot change the mode or skip, grant or answer a permission
 
 ### Signing in
 
-The rules of [Credentials](#credentials) apply inside too. `/login` offers the API-key sign-in of each provider and, as the only account sign-in, OpenAI's Sign in with ChatGPT, which identifies itself as Usher, as `usher login openai-chatgpt` does. Other account sign-ins (Claude Pro/Max, the Codex CLI sign-in and the rest) are not offered, and a sign-in to GitHub Copilot ends at once in Usher's refusal. A sign-in from inside is stored in Pi's auth file, where `usher login` stores it. `/logout` removes a sign-in from that file, which other tools share.
+The rules of [Credentials](#credentials) apply inside too. `/login` offers an API key for each provider and, besides those, only OpenAI's Sign in with ChatGPT, which identifies itself as Usher, as `usher login openai-chatgpt` does. The other sign-ins Pi offers (Claude Pro/Max, the Codex CLI sign-in and the rest) are not offered, and a sign-in to GitHub Copilot ends at once in Usher's refusal. A sign-in from inside is stored in Pi's auth file, where `usher login` stores it. `/logout` removes a sign-in from that file, which other tools share.
 
 ### Pi's commands
 
-Pi's own slash commands are available; type `/` to list them. Two of them can send a conversation away:
+Pi's own slash commands are available; type `/` to list them. Two of them can send a session away:
 
-- `/share` uploads the conversation: as a Radius artifact when Pi has a Radius sign-in to use, otherwise as a secret GitHub gist through the GitHub CLI (`gh`), when it is installed and signed in. Anyone with a gist's address can read it. Usher does not stop it.
-- `/bug` offers to send a report, which can include the conversation, to the Pi developers. Under Usher that upload is refused (Pi says it needs online mode); its "Export as Zip" choice writes the report to a local file instead. If you ask it for a summary in place of the transcript, the transcript goes to the current model's provider to write it.
+- `/share` uploads the session: as a Radius artifact when Pi has a Radius sign-in to use, otherwise as a secret GitHub gist through the GitHub CLI (`gh`), when it is installed and signed in. Anyone with a gist's address can read it. Usher does not stop it.
+- `/bug` offers to send a report, which can include the session, to the Pi developers. Under Usher that upload is refused (Pi says it needs online mode); its "Export as Zip" choice writes the report to a local file instead. If you ask it for a summary in place of the transcript, the transcript goes to the current model's provider to write it.
 
 `/resume` lists only the coding sessions of the working directory. `/import` refuses a session of the browser profile.
 

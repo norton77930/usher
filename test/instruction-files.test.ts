@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, test } from "node:test";
 import { browserProfile, codingProfile, type Profile } from "../src/profile.ts";
-import { fauxAssistantMessage, fauxToolCall, startHarness, tempDir, type Harness } from "./harness.ts";
+import { fauxAssistantMessage, fauxToolCall, linkFolder, shortPath, startHarness, tempDir, type Harness } from "./harness.ts";
 
 // Pi's grep and find download ripgrep and fd when they are missing: keep the suite offline.
 process.env.PI_OFFLINE = "1";
@@ -88,6 +88,58 @@ test("a coding session does not give the model the context file in Pi's agent di
   });
 
   const system = await systemPromptSeen(codingProfile, where);
+
+  assert.match(system, /MARKER-CWD-AGENTS/);
+  assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);
+});
+
+test("a working directory reached through a link gives the model its own AGENTS.md and the files of the folders above the link", async () => {
+  const { cwd, agentDir } = layout({ cwd: { "AGENTS.md": "MARKER-CWD-AGENTS" } });
+  const linkParent = fs.realpathSync.native(tempDir("link-parent"));
+  dirs.push(linkParent);
+  fs.writeFileSync(path.join(linkParent, "CLAUDE.md"), "MARKER-LINK-PARENT-CLAUDE");
+  const link = path.join(linkParent, "work-link");
+  linkFolder(cwd, link);
+
+  const system = await systemPromptSeen(codingProfile, { cwd: link, agentDir });
+
+  assert.match(system, /MARKER-CWD-AGENTS/);
+  assert.match(system, /MARKER-LINK-PARENT-CLAUDE/);
+  assert.ok(system.indexOf("MARKER-LINK-PARENT-CLAUDE") < system.indexOf("MARKER-CWD-AGENTS"), "the ancestor's file comes first");
+});
+
+/** A working directory `work` inside an agent directory, each holding an AGENTS.md marker. */
+function workingDirectoryInsideAgentDir() {
+  const agentDir = fs.realpathSync.native(tempDir("agent"));
+  dirs.push(agentDir);
+  const cwd = path.join(agentDir, "work");
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, "AGENTS.md"), "MARKER-CWD-AGENTS");
+  fs.writeFileSync(path.join(agentDir, "AGENTS.md"), "MARKER-AGENT-DIR-AGENTS");
+  return { cwd, agentDir };
+}
+
+test("Pi's agent directory named through a link is still Pi's: its context file stays out when it holds the working directory", async () => {
+  const { cwd, agentDir } = workingDirectoryInsideAgentDir();
+  const link = path.join(fs.realpathSync.native(tempDir("link-parent")), "agent-link");
+  dirs.push(path.dirname(link));
+  linkFolder(agentDir, link);
+
+  const system = await systemPromptSeen(codingProfile, { cwd, agentDir: link });
+
+  assert.match(system, /MARKER-CWD-AGENTS/);
+  assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);
+});
+
+test("on Windows, Pi's agent directory named by its 8.3 short name is still Pi's", { skip: process.platform !== "win32" && "8.3 short names are Windows'" }, async (t) => {
+  const { cwd, agentDir } = workingDirectoryInsideAgentDir();
+  const short = shortPath(agentDir);
+  if (short === agentDir) {
+    t.skip("no 8.3 short name differs from the long name here (8.3 names may be off on this volume)");
+    return;
+  }
+
+  const system = await systemPromptSeen(codingProfile, { cwd, agentDir: short });
 
   assert.match(system, /MARKER-CWD-AGENTS/);
   assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);

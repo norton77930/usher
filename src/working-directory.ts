@@ -4,7 +4,8 @@
 //
 // A call's target is resolved the way Pi 1.5.2's file tools resolve it (resolveToCwd and, for
 // read, resolveReadPathAsync in dist/core/tools/path-utils.js and dist/utils/paths.js), then
-// through links (the real path), and compared with the working directory's real path. A target
+// through links (the real path), and compared with the working directory's real path, by the path
+// rule (path-rule.ts) once what Pi's normaliser rejects has been rejected. A target
 // that does not exist yet is judged by its nearest existing ancestor. Folders the caller names as
 // always outside (Usher's home, the sign-in file's folder) count as outside wherever they are, and
 // so does a search (grep, find) whose root contains one of them.
@@ -13,6 +14,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { realPath as realPathByRule, within } from "./path-rule.ts";
 
 /**
  * Pi's file tools and the input field that names where each reads, searches, lists or writes.
@@ -74,6 +76,7 @@ async function isInside(
   searchesBeneath: boolean,
   alwaysOutside: readonly string[],
 ): Promise<boolean> {
+  // The working directory must exist: one that does not yet would hold any target written under it.
   const root = await fsp.realpath(path.resolve(normalizeAsPi(workingDirectory, false)));
   let resolved = resolveAsPi(target, workingDirectory);
   // Before the file system is touched: read looks its target up first (readPathAsPi).
@@ -181,31 +184,14 @@ async function exists(p: string): Promise<boolean> {
 }
 
 /**
- * The real path of the absolute path `target`: links resolved (and, on Windows, 8.3 short names
- * and letter case), with the part that does not exist yet appended to its nearest existing
- * ancestor. Throws when that cannot be told safely.
+ * The real path of the absolute path `target` by the path rule (path-rule.ts): links resolved
+ * (and, on Windows, 8.3 short names and letter case), with the part that does not exist yet
+ * appended to its nearest existing ancestor. Throws when that cannot be told safely, and for what
+ * Pi's normaliser rejects (checkPath) before anything is looked up.
  */
 async function realPath(target: string): Promise<string> {
   checkPath(target);
-  const missing: string[] = [];
-  let current = target;
-  for (;;) {
-    try {
-      // lstat, not stat: a link whose target is missing exists. realpath below then fails on it,
-      // so writing through it (which would create its target) asks.
-      await fsp.lstat(current);
-      break;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) throw new Error(`no existing ancestor: ${target}`);
-    missing.unshift(path.basename(current));
-    current = parent;
-  }
-  // The promise API's realpath is the native one: on Windows it also expands 8.3 short names.
-  return path.join(await fsp.realpath(current), ...missing);
+  return realPathByRule(target);
 }
 
 /** Throws for an absolute path that cannot be judged safely, before anything looks it up (checkWindowsPath). */
@@ -233,13 +219,4 @@ function checkWindowsPath(target: string): void {
   if (names.some((name) => name.includes(":") || name.endsWith(".") || name.endsWith(" "))) {
     throw new Error(`name Windows may read differently: ${target}`);
   }
-}
-
-/** Whether the path `target` is the path `root` or inside it; case-insensitive on Windows. */
-function within(root: string, target: string): boolean {
-  const key = (p: string) => (IS_WINDOWS ? p.toLowerCase() : p);
-  const rootKey = key(root);
-  const targetKey = key(target);
-  if (targetKey === rootKey) return true;
-  return targetKey.startsWith(rootKey.endsWith(path.sep) ? rootKey : rootKey + path.sep);
 }

@@ -3,14 +3,13 @@
 // working directory asks first; full auto does not ask. First the gate on its own (how a path is
 // judged), then the coding profile end to end through the in-memory harness.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { after, afterEach, test } from "node:test";
 import { createPermissionGate, type AskUser } from "../src/permission-gate.ts";
 import { codingProfile } from "../src/profile.ts";
-import { fauxAssistantMessage, fauxToolCall, startHarness, tempDir, type Harness } from "./harness.ts";
+import { fauxAssistantMessage, fauxToolCall, linkFolder, shortPath, startHarness, tempDir, type Harness } from "./harness.ts";
 
 // Pi's grep and find download ripgrep and fd when they are missing: keep the suite offline.
 process.env.PI_OFFLINE = "1";
@@ -49,19 +48,6 @@ async function decision(toolName: string, input: Record<string, unknown>, workin
   };
   await gate.decide({ id: "call-1", toolName, input }, { modeId, ask, cancelled: new AbortController().signal });
   return asked ? "ask" : "run";
-}
-
-/**
- * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
- * need a privilege the test lacks, a junction (which Windows follows the same way).
- */
-function linkFolder(target: string, link: string): void {
-  try {
-    fs.symlinkSync(target, link, "dir");
-  } catch (error) {
-    if (process.platform !== "win32") throw error;
-    fs.symlinkSync(target, link, "junction");
-  }
 }
 
 /** One call of each of Pi's file tools, at `folder` or at a file in it (`file`, or `editedFile` for edit). */
@@ -180,6 +166,32 @@ test("a path that cannot be resolved asks", async () => {
   assert.equal(await decision("read", { path: "bad\0name.txt" }, project), "ask");
   assert.equal(await decision("read", { path: 42 }, project), "ask");
   assert.equal(await decision("read", { path: "notes.txt" }, path.join(project, "missing-working-directory")), "ask");
+});
+
+test("a path through links that loop asks", async () => {
+  const { project } = layout();
+  linkFolder(path.join(project, "loop-b"), path.join(project, "loop-a"));
+  linkFolder(path.join(project, "loop-a"), path.join(project, "loop-b"));
+
+  assert.equal(await decision("read", { path: path.join("loop-a", "file.txt") }, project), "ask");
+  assert.equal(await decision("write", { path: path.join("loop-a", "file.txt"), content: "x" }, project, "auto-edit"), "ask");
+});
+
+test("a path inside the working directory whose lookup is denied (EACCES) asks, rather than being judged by its ancestor", async (t) => {
+  const { project } = layout();
+  const denied = path.join(project, "denied");
+  fs.mkdirSync(denied);
+  const lstat = fsp.lstat;
+  t.mock.method(fsp, "lstat", async (target: fs.PathLike, ...rest: unknown[]) => {
+    if (path.resolve(String(target)).toLowerCase().startsWith(denied.toLowerCase())) {
+      throw Object.assign(new Error(`EACCES: permission denied, lstat '${target}'`), { code: "EACCES", syscall: "lstat", path: String(target) });
+    }
+    return (lstat as (...args: unknown[]) => Promise<fs.Stats>)(target, ...rest);
+  });
+
+  assert.equal(await decision("read", { path: path.join("denied", "file.txt") }, project), "ask");
+  assert.equal(await decision("write", { path: path.join("denied", "file.txt"), content: "x" }, project, "auto-edit"), "ask");
+  assert.equal(await decision("read", { path: "notes.txt" }, project), "run", "a path elsewhere in the folder still runs");
 });
 
 test("a working directory reached through a link: paths through the link and through its real path are inside", async () => {
@@ -419,6 +431,72 @@ test("in auto-edit a new file in a not-yet-existing folder of the working direct
   assert.equal(fs.existsSync(path.join(outside, "new")), false);
 });
 
+/**
+ * The permission requests a coding session in `cwd`, in auto-edit, asks for an edit of `notes.txt`
+ * and a write of a file in a new folder, both named through `dir`, another spelling of `cwd`.
+ * Both are refused if asked; the files show what ran.
+ */
+async function askedInAutoEditThrough(cwd: string, dir: string): Promise<string[]> {
+  fs.writeFileSync(path.join(cwd, "notes.txt"), "hello\n");
+  const harness = await startHarness({ profile: codingProfile, cwd });
+  h = harness;
+  const { sessionId } = await harness.newSession();
+  await harness.agent.request("session/set_mode", { sessionId, modeId: "auto-edit" });
+  harness.answerPermissions("reject", "reject");
+  harness.faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall("edit", { path: path.join(dir, "notes.txt"), edits: [{ oldText: "hello", newText: "edited" }] }, { id: "call_edit" }),
+        fauxToolCall("write", { path: path.join(dir, "new", "file.txt"), content: "new\n" }, { id: "call_write" }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    fauxAssistantMessage("Done."),
+  ]);
+
+  assert.equal((await harness.prompt(sessionId, "Edit and write")).stopReason, "end_turn");
+  const asked = harness.permissionRequests.map((r) => r.toolCall.toolCallId).sort();
+  if (asked.length === 0) {
+    assert.equal(fs.readFileSync(path.join(cwd, "notes.txt"), "utf8"), "edited\n");
+    assert.equal(fs.readFileSync(path.join(cwd, "new", "file.txt"), "utf8"), "new\n");
+  }
+  return asked;
+}
+
+/** A fresh, empty working directory, by its real path. */
+function workingDirectory(): string {
+  const cwd = fs.realpathSync.native(tempDir("cwd"));
+  dirs.push(cwd);
+  return cwd;
+}
+
+test("in auto-edit an edit and a write through a link (a junction on Windows) to the working directory ask nothing", async () => {
+  const cwd = workingDirectory();
+  const parent = fs.realpathSync.native(tempDir("link-parent"));
+  dirs.push(parent);
+  const link = path.join(parent, "to-cwd");
+  linkFolder(cwd, link);
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, link), []);
+});
+
+test("on Windows, in auto-edit an edit and a write through the 8.3 short name of the working directory ask nothing", windows, async (t) => {
+  const cwd = workingDirectory();
+  const short = shortPath(cwd);
+  if (short === cwd) {
+    t.skip("no 8.3 short name differs from the long name here (8.3 names may be off on this volume)");
+    return;
+  }
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, short), []);
+});
+
+test("on Windows, in auto-edit an edit and a write through a case-only different spelling of the working directory ask nothing", windows, async () => {
+  const cwd = workingDirectory();
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, cwd.toUpperCase()), []);
+});
+
 test("reading Usher's sign-in file asks, and a rejected read does not show the model the key", async () => {
   const agentDir = tempDir("agent");
   dirs.push(agentDir);
@@ -579,9 +657,3 @@ test("a grep or find whose search root contains Usher's home asks in ask and aut
   assert.equal(await decisionGuarding("find", { pattern: "*" }, root, [path.join(root, "later", "usher")]), "ask");
   assert.equal(await decisionGuarding("find", { pattern: "*", path: "src" }, root, [path.join(root, "later", "usher")]), "run");
 });
-
-/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
-function shortPath(p: string): string {
-  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
-  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
-}

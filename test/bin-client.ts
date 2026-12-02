@@ -128,6 +128,10 @@ export function startUsher(t: TestContext, home: string, env: Record<string, str
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
       return reply;
     },
+    /** Send a notification (no reply comes). */
+    notify(method: string, params: unknown): void {
+      if (running) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    },
     /** Kill the process without warning and wait for it to be gone. */
     async kill(): Promise<void> {
       child.kill("SIGKILL");

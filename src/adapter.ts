@@ -28,7 +28,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Api, AssistantMessage, ImageContent, Model } from "@earendil-works/pi-ai";
 import { credentialProblem, defaultModel, MODEL_CONFIG_ID, offerModels, type ModelOffer } from "./model-options.ts";
-import type { RefusedSignIn } from "./sign-ins.ts";
+import { authFileReadError, type RefusedSignIn } from "./sign-ins.ts";
 import type { Profile } from "./profile.ts";
 import {
   createPermissionGate,
@@ -40,10 +40,11 @@ import {
   type ToolDecision,
 } from "./permission-gate.ts";
 import { usherVersion } from "./version.ts";
-import { shellTools } from "./shell-env.ts";
+import { findProgramsOnPathOnly, shellTools } from "./shell-env.ts";
 import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
 import { usherHome } from "./paths.ts";
+import { internalError } from "./request-errors.ts";
 import { piConfigModule } from "./pi-internals.ts";
 import {
   envValueRedactor,
@@ -67,9 +68,10 @@ export interface AdapterOptions {
   modelRuntime: ModelRuntime | (() => Promise<ModelRuntime>);
   /**
    * The stored sign-ins the model runtime does not use (sign-ins.ts), named in the error a prompt
-   * gets for lack of a credential. Unset: none.
+   * gets for lack of a credential. Unset: none. `signal` aborts when the turn is cancelled; the
+   * read then stops waiting and rejects.
    */
-  refusedSignIns?: () => Promise<readonly RefusedSignIn[]>;
+  refusedSignIns?: (options?: { signal?: AbortSignal }) => Promise<readonly RefusedSignIn[]>;
   /**
    * Model for new sessions. Unset: Usher's default table (model-options.ts DEFAULT_MODELS), else
    * Pi picks a default among models with a credential.
@@ -97,7 +99,7 @@ const RETRY = { maxRetries: 3, baseDelayMs: 2000, maxAgentDelayMs: 8000 };
 
 /**
  * Pi's automatic compaction, at Pi's own defaults: once the context comes within `reserveTokens`
- * of the model's context window, the older part of the conversation is replaced in the model's
+ * of the model's context window, the older part of the session is replaced in the model's
  * context by a summary the model writes, keeping about the last `keepRecentTokens`. Pi checks at
  * the end of a turn, before a prompt's first model request, and between the tool rounds of a
  * turn, before the next model request. The session
@@ -564,11 +566,6 @@ function promptContent(prompt: acp.ContentBlock[]): { text: string; images: Imag
 }
 
 
-/** A JSON-RPC internal error whose human-readable reason is also in `data.message`. */
-function internalError(message: string): acp.RequestError {
-  return new acp.RequestError(-32603, message, { message });
-}
-
 /** A model error's text sent to the client, at most (longer text is cut, with a trailing "…"). */
 const MODEL_ERROR_CHARS = 500;
 
@@ -631,13 +628,23 @@ function redactedError(error: unknown, redact: Redact): unknown {
   return error;
 }
 
-/** `handle()`, with any error it throws passed through redactedError. */
+/** `handle()`, with any error it throws passed through namingAuthFile, then redactedError. */
 async function redactingErrors<T>(redact: Redact, handle: () => Promise<T>): Promise<T> {
   try {
     return await handle();
   } catch (error) {
-    throw redactedError(error, redact);
+    throw redactedError(namingAuthFile(error), redact);
   }
+}
+
+/**
+ * `error` as the client may see it when Pi's auth file cannot be read (AuthFileReadError, at any
+ * request that reads sign-ins): an internal error saying which file and why, never anything it
+ * holds. Any other error is returned as it is.
+ */
+function namingAuthFile(error: unknown): unknown {
+  const unreadable = authFileReadError(error);
+  return unreadable ? internalError(unreadable.message) : error;
 }
 
 /**
@@ -666,8 +673,13 @@ function stopReasonOf(last: AssistantMessage | undefined, redact: Redact): acp.S
 /** The ACP connection, plus `stopped`: settles after it closed and every session (and its MCP servers) stopped. */
 export type UsherConnection = acp.AgentConnection & { stopped: Promise<void> };
 
-/** Serve ACP on `stream` until the connection closes. */
+/**
+ * Serve ACP on `stream` until the connection closes. On Windows the process looks for a program it
+ * starts by name on PATH only, not in the folder it is started in (Pi's shell tools find the shell
+ * with `where`, and MCP servers start by their command): see findProgramsOnPathOnly.
+ */
 export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConnection {
+  findProgramsOnPathOnly();
   const { profile } = options;
   const sessions = new Map<string, UsherSession>();
 
@@ -710,25 +722,29 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     // Errors of every handler that acts on a running session go through redactingErrors with that
     // session's redaction. A session's own startup (session/new, and the new servers of a
     // session/load) is redacted where the server's text is read (mcp-servers.ts), which leaves
-    // Usher's wording as it is.
-    .onRequest("session/new", async ({ params }) => {
-      const runtime = await modelRuntime();
-      const model = options.model ?? (await defaultModel(runtime));
-      const store = await newSessionStore(options, params.cwd);
-      let session: UsherSession;
-      try {
-        session = await startSession(params.cwd, params.mcpServers, store, model);
-      } catch (error) {
-        // The client never learns this id: leave no session file behind.
-        fs.rmSync(store.getSessionFile()!, { force: true });
-        throw error;
-      }
-      return {
-        sessionId: session.id,
-        modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
-        configOptions: session.offer.configOptions,
-      };
-    })
+    // Usher's wording as it is: session/new goes through redactingErrors with no redaction, which
+    // still names an auth file that cannot be read.
+    // Cancelling the request (`$/cancel_request`) stops its Sign-in reads (`signal`).
+    .onRequest("session/new", ({ params, signal }) =>
+      redactingErrors(NO_REDACTION, async () => {
+        const runtime = await modelRuntime();
+        const model = options.model ?? (await defaultModel(runtime, { signal }));
+        const store = await newSessionStore(options, params.cwd);
+        let session: UsherSession;
+        try {
+          session = await startSession(params.cwd, params.mcpServers, store, model, signal);
+        } catch (error) {
+          // The client never learns this id: leave no session file behind.
+          fs.rmSync(store.getSessionFile()!, { force: true });
+          throw error;
+        }
+        return {
+          sessionId: session.id,
+          modes: { currentModeId: session.modeId, availableModes: profile.modes.availableModes },
+          configOptions: session.offer.configOptions,
+        };
+      }),
+    )
     // A load stops the open session it replaces: that session's text is redacted.
     .onRequest("session/load", ({ params, client }) => redactingErrors(redactorOf(params.sessionId), () => loadSession(params, client)))
     .onRequest("session/set_mode", ({ params, client }) =>
@@ -813,8 +829,16 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     prompt: acp.ContentBlock[],
     client: acp.AgentContext,
   ): Promise<acp.PromptResponse> {
-    await announceModelChanges(session, client);
-    const problem = await credentialProblem(await modelRuntime(), session.pi.model, (await options.refusedSignIns?.()) ?? []);
+    let refused: readonly RefusedSignIn[];
+    try {
+      await announceModelChanges(session, client, cancelled);
+      refused = (await options.refusedSignIns?.({ signal: cancelled })) ?? [];
+    } catch (error) {
+      // Cancelled while a credential read waited (on Pi's auth-file lock, say).
+      if (cancelled.aborted) return { stopReason: "cancelled" };
+      throw error;
+    }
+    const problem = await credentialProblem(await modelRuntime(), session.pi.model, refused);
     if (problem) throw internalError(problem);
     const { text, images } = promptContent(prompt);
     // Pi does not refuse this itself: it would send the request with the picture replaced by a note.
@@ -935,16 +959,17 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
   /**
    * Run `store` as a live session in `cwd` with the client's MCP servers, and add it to the
    * session table. On failure, or when the connection closes first, nothing is left running:
-   * no Pi session, no MCP server process.
+   * no Pi session, no MCP server process. `signal` aborts the Sign-in read of the model offer.
    */
   function startSession(
     cwd: string,
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
+    signal?: AbortSignal,
   ): Promise<UsherSession> {
     if (connectionClosed) return Promise.reject(internalError("The connection closed before the session could start."));
-    return tracked(buildSession(cwd, mcpServers, store, model));
+    return tracked(buildSession(cwd, mcpServers, store, model, signal));
   }
 
   async function buildSession(
@@ -952,6 +977,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     mcpServers: readonly acp.McpServer[],
     store: SessionManager,
     model: Model<Api> | undefined,
+    signal: AbortSignal | undefined,
   ): Promise<UsherSession> {
     const runtime = await modelRuntime();
     // Before anything is started that would have to be stopped if this failed.
@@ -970,7 +996,7 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
     let offer: ModelOffer;
     try {
       await Promise.race([mcp.ready(), whenConnectionClosed]);
-      offer = await offerModels(runtime, pi.model);
+      offer = await offerModels(runtime, pi.model, { signal });
       if (connectionClosed) await whenConnectionClosed;
     } catch (error) {
       // No half-built session: stop it and its MCP server processes.
@@ -1041,8 +1067,8 @@ export function serveAcp(stream: acp.Stream, options: AdapterOptions): UsherConn
    * own store). Tell the client when the offer differs from the one it last saw; a change the
    * client asked for itself is answered in that response and never announced here.
    */
-  async function announceModelChanges(session: UsherSession, client: acp.AgentContext): Promise<void> {
-    const offer = await offerModels(await modelRuntime(), session.pi.model);
+  async function announceModelChanges(session: UsherSession, client: acp.AgentContext, signal?: AbortSignal): Promise<void> {
+    const offer = await offerModels(await modelRuntime(), session.pi.model, { signal });
     const changed = JSON.stringify(offer.configOptions) !== JSON.stringify(session.offer.configOptions);
     session.offer = offer;
     if (changed) {

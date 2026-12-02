@@ -2,7 +2,7 @@
 
 The terminal interface (`usher code`) has no automated test: it needs a real terminal and a real model. Walk this list once on the bundle with a real model before a release that changes it, and again whenever Pi is upgraded. Note the Usher and Pi versions, the date, and every step whose result differs from what is written here.
 
-Only Windows has been walked. Last walk: 2026-12-01, Usher 0.4.0 with Pi 1.5.2, Windows 11, Anthropic's `claude-haiku-5-5`, every step through Windows' pseudo console (ConPTY) driven by a script, not typed in a terminal window. The commands below are for PowerShell; `!` commands inside the interface run in Pi's bash (Git Bash on Windows).
+Only Windows has been walked. Last walk: 2026-12-01, Usher 0.4.0 with Pi 1.5.2, Windows 11, Anthropic's `claude-haiku-5-5`, every step through Windows' pseudo console (ConPTY) driven by a script, not typed in a terminal window. The walk also included a short walk in a real Windows Terminal window, and a check of the leaving line after the fix (commits 1848292 and fa8b6aa, "leaving and crash hints never fail or name Pi"). The commands below are for PowerShell; `!` commands inside the interface run in Pi's bash (Git Bash on Windows).
 
 ## Before you start
 
@@ -60,14 +60,14 @@ The `Get-Item` line makes `$walk` the long path: in Windows PowerShell 5.1 a `TE
 8. **A read outside the working directory asks.** In ask mode, type `Read the file <TEMP>\usher-walk-outside.txt`, with `<TEMP>` replaced by the long path of `$env:TEMP` (`(Get-Item $env:TEMP).FullName`). Expect a menu headed `Allow read?` and that path. Choose `Reject`; expect the model not to quote `outside`.
    Type `/mode auto-edit` and ask again: expect the same menu. (A model that was just refused may decline to try again: tell it you are asking now.) Choose `Reject`. Type `/mode ask`.
 
-9. **A sign-in from inside to a refused provider is refused.** Type `/login`. Expect no account sign-in for Anthropic (Claude Pro/Max) or the Codex CLI among the choices; OpenAI's Sign in with ChatGPT is the only account sign-in (`Sign in with an account` lists only OpenAI). Escape, choose `Sign in with an API key`, and choose GitHub Copilot (type `copilot` to find it). Expect, before any key is asked for and before any browser opens, an error ending in `Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do.` (Pi puts `Failed to save API key for GitHub Copilot:` in front of it.) Run `usher status --json` in another terminal: `github-copilot` stays `"usable":false`.
+9. **A sign-in from inside to a refused provider is refused.** Type `/login`. Expect no sign-in for Anthropic (Claude Pro/Max) or the Codex CLI among the choices; Sign in with ChatGPT is the only one offered (`Sign in with an account` lists only OpenAI). Escape, choose `Sign in with an API key`, and choose GitHub Copilot (type `copilot` to find it). Expect, before any key is asked for and before any browser opens, an error ending in `Usher does not sign in to github-copilot: GitHub Copilot requests present Visual Studio Code's identity, which Usher does not do.` (Pi puts `Failed to save API key for GitHub Copilot:` in front of it.) Run `usher status --json` in another terminal: `github-copilot` stays `"usable":false`.
 
 10. **`/resume` lists only this directory's sessions.** Type `/resume`. Expect only sessions started in `usher-walk` (this one among them), none from another directory and none of the browser profile. Press Escape.
 
 11. **`!command` runs without provider keys.** Type `!echo "[$GEMINI_API_KEY] [$USHER_WALK_VISIBLE] [$PI_PACKAGE_DIR]"`.
     Expect `[] [yes] []`: the key variable and `PI_PACKAGE_DIR` are gone, the other variable reached the command.
 
-12. **`--continue` shows the earlier conversation.** Leave with Ctrl+D on an empty input line. Expect the line `To resume this session: usher code --continue` and no command naming `pi`. Run `usher code --continue`. Expect the conversation of steps 3 to 11 on screen, `mode: ask` in the footer (also if you left in another mode), and step 6's command asking again: type `Run the shell command: echo usher-walk-two` and expect a menu. Choose `Reject` and leave.
+12. **`--continue` shows the earlier session.** Leave with Ctrl+D on an empty input line. Expect the line `To resume this session: usher code --continue` and no command naming `pi`. Run `usher code --continue`. Expect the session of steps 3 to 11 on screen, `mode: ask` in the footer (also if you left in another mode), and step 6's command asking again: type `Run the shell command: echo usher-walk-two` and expect a menu. Choose `Reject` and leave.
 
 13. **A session imported from another directory runs here.** Make a coding session in another directory:
 
@@ -81,7 +81,7 @@ The `Get-Item` line makes `$walk` the long path: in Windows PowerShell 5.1 a `TE
     ```
 
     Type `Say hello.`, wait for the reply, and leave. Run `Set-Location $walk` and `(Get-ChildItem ~/.usher/pi-agent/coding-sessions/usher-walk-other-*/*.jsonl).FullName`, then `usher code`, and type `/import ` followed by that path. Choose Yes.
-    Expect the `Say hello.` conversation and the footer still naming `usher-walk`. Type `Read the file <TEMP>\usher-walk-other\other.txt`: expect a menu headed `Allow read?`. Choose `Reject`. Type `Read note.txt.`: expect no menu. Leave.
+    Expect the `Say hello.` session and the footer still naming `usher-walk`. Type `Read the file <TEMP>\usher-walk-other\other.txt`: expect a menu headed `Allow read?`. Choose `Reject`. Type `Read note.txt.`: expect no menu. Leave.
 
 ## After the walk
 

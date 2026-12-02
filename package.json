@@ -1,6 +1,6 @@
 {
   "name": "@norton77930/usher",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Usher: a Pi-based agent that speaks the Agent Client Protocol on stdio",
   "license": "Apache-2.0",
   "repository": {

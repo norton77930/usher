@@ -1,6 +1,7 @@
 // Test harness shared by every Usher test: an ACP client from the same SDK, connected
 // in memory to the Usher adapter, with a scripted stand-in model (Pi's faux provider).
 // No network, no credential, and every Pi directory points at a fresh temporary folder.
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,7 +45,7 @@ export interface FakeMcpServer {
   /** Tool calls the server ran, in order, each recorded as it started. */
   calls(): { tool: string; arguments: Record<string, unknown> }[];
   /** Process starts the server recorded, in order. */
-  starts(): { pid: number; parentMarker: string | null; piPackageDir: string | null }[];
+  starts(): { pid: number; parentMarker: string | null; piPackageDir: string | null; pathKeys: string[] }[];
   /** MCP requests the client cancelled (`notifications/cancelled`), in order. */
   cancellations(): { requestId: unknown }[];
   /** How many `hold` calls have sent their result. */
@@ -105,7 +106,7 @@ export function fakeMcpServer(
       env,
     },
     calls: () => read().filter((e) => e.event === "call").map(({ tool, arguments: args }) => ({ tool, arguments: args })),
-    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker, piPackageDir }) => ({ pid, parentMarker, piPackageDir })),
+    starts: () => read().filter((e) => e.event === "start").map(({ pid, parentMarker, piPackageDir, pathKeys }) => ({ pid, parentMarker, piPackageDir, pathKeys })),
     cancellations: () => read().filter((e) => e.event === "cancelled").map(({ requestId }) => ({ requestId })),
     holdsAnswered: () => read().filter((e) => e.event === "answered").length,
     releaseHolds: () => fs.writeFileSync(`${recordFile}.release`, ""),
@@ -173,6 +174,56 @@ export async function within<T>(what: string, promise: Promise<T>, ms = 10_000):
   } finally {
     clearTimeout(timer);
   }
+}
+
+const closedByPid = new Map<number, Promise<void>>();
+let watchingChildren = false;
+
+/**
+ * Start recording every process this test process spawns (the MCP servers Usher starts), so a test
+ * can await a killed one's `close` event instead of polling for its pid. Call it once, before the
+ * first spawn; the test's own timeout is the only limit on the wait.
+ */
+export function watchChildren(): void {
+  if (watchingChildren) return;
+  watchingChildren = true;
+  const spawn = childProcess.spawn;
+  // cross-spawn (MCP clients) looks `spawn` up on the module at each call, so this sees its children.
+  childProcess.spawn = ((...args: Parameters<typeof spawn>) => {
+    const child = spawn(...args);
+    if (child.pid !== undefined) closedByPid.set(child.pid, new Promise<void>((resolve) => child.on("close", () => resolve())));
+    return child;
+  }) as typeof spawn;
+}
+
+/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
+export function shortPath(p: string): string {
+  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
+  return childProcess.spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
+}
+
+/**
+ * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
+ * need a privilege the test lacks, a junction (which Windows follows the same way).
+ */
+export function linkFolder(target: string, link: string): void {
+  try {
+    fs.symlinkSync(target, link, "dir");
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+    fs.symlinkSync(target, link, "junction");
+  }
+}
+
+/** Resolves when every process of `pids` has closed; `watchChildren()` must have seen it start. */
+export async function closed(pids: number[]): Promise<void> {
+  await Promise.all(
+    pids.map((pid) => {
+      const done = closedByPid.get(pid);
+      if (!done) throw new Error(`process ${pid} was not spawned under watchChildren()`);
+      return done;
+    }),
+  );
 }
 
 /** Whether a process with this id is still running. */
@@ -267,6 +318,8 @@ export interface HarnessOptions {
    * or fail it.
    */
   modelRuntime?: (runtime: ModelRuntime) => Promise<ModelRuntime>;
+  /** The stored Sign-ins Usher does not use, as the bin reads them (passed to the adapter). Unset: none. */
+  refusedSignIns?: AdapterOptions["refusedSignIns"];
 }
 
 export interface Harness {
@@ -390,6 +443,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<Harnes
     mcp: options.mcp,
     retry: options.retry,
     compaction: options.compaction,
+    refusedSignIns: options.refusedSignIns,
   });
 
   const updates: acp.SessionNotification[] = [];

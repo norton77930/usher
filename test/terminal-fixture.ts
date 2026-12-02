@@ -40,6 +40,13 @@ const outside = path.join(process.cwd(), "..", "outside.txt");
 fs.writeFileSync(notes, "one\n");
 const edit = (id: string, from: string, to: string) =>
   fauxAssistantMessage([fauxToolCall("edit", { path: "notes.txt", edits: [{ oldText: from, newText: to }] }, { id })], { stopReason: "toolUse" });
+// The Pi variables as a shell command sees them, written to a file of the working directory.
+const piVariables = ["PI_OFFLINE", "PI_SKIP_VERSION_CHECK", "PI_CODING_AGENT_DIR"];
+const shown = (variable: (name: string) => string) => piVariables.map((name) => `${name}=[${variable(name)}]`).join(" ");
+const showPiVariables =
+  process.platform === "win32"
+    ? `Set-Content -Path pi-variables.txt -Value "${shown((name) => "$env:" + name)}"`
+    : `echo "${shown((name) => "$" + name)}" > pi-variables.txt`;
 const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1", name: "Faux One" }] });
 faux.setResponses([
   // Turn 1, ask: an edit rejected, the same edit allowed.
@@ -49,8 +56,15 @@ faux.setResponses([
   // Turn 2, auto-edit: an edit that runs unasked, then a shell command whose turn is cancelled.
   edit("e3", "two", "three"),
   fauxAssistantMessage([fauxToolCall("powershell", { command: "Remove-Item notes.txt" }, { id: "p1" })], { stopReason: "toolUse" }),
-  // Turn 3, full auto: a write outside the working directory, unasked.
-  fauxAssistantMessage([fauxToolCall("write", { path: "../outside.txt", content: "out\n" }, { id: "w1" })], { stopReason: "toolUse" }),
+  // Turn 3, full auto: a write outside the working directory, unasked, and a shell command that
+  // writes the Pi variables it sees to a file.
+  fauxAssistantMessage(
+    [
+      fauxToolCall("write", { path: "../outside.txt", content: "out\n" }, { id: "w1" }),
+      fauxToolCall(process.platform === "win32" ? "powershell" : "bash", { command: showPiVariables }, { id: "s1" }),
+    ],
+    { stopReason: "toolUse" },
+  ),
   fauxAssistantMessage("TURN THREE DONE"),
 ]);
 const create = ModelRuntime.create.bind(ModelRuntime);
@@ -111,11 +125,15 @@ try {
   seen.afterCancel = { file: fs.existsSync(notes) ? read() : "deleted", pendingResponses: faux.getPendingResponseCount() };
 
   since = terminal.mark();
-  await terminal.keys(KEY.altM);
+  await terminal.keys(KEY.altM); // from auto-edit the shortcut goes back to ask, never to full auto
+  await terminal.waitFor("mode: ask", since);
+  since = terminal.mark();
+  await terminal.command("/mode full-auto");
   await terminal.waitFor("mode: full-auto", since);
   since = terminal.mark();
   await terminal.submit("turn three");
   await terminal.waitFor("TURN THREE DONE", since);
+  seen.piVariables = fs.existsSync("pi-variables.txt") ? fs.readFileSync("pi-variables.txt", "utf8").trim() : null;
   seen.fullAuto = { asked: terminal.shows("Allow write?", since), outside: fs.existsSync(outside) ? fs.readFileSync(outside, "utf8") : null };
 } catch (error) {
   seen.failed = String((error as Error)?.stack ?? error);

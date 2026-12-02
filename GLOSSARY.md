@@ -31,7 +31,7 @@ The command an ACP client launches to get Usher, with the browser profile, on st
 _Avoid_: Launcher, CLI (the CLI is `usher login` and `usher status`)
 
 **Terminal interface**:
-The conversation screen that `usher code` opens in the user's terminal, for the coding profile. It asks its permission requests as a menu.
+The screen that `usher code` opens in the user's terminal to hold a Session, for the coding profile. It asks its permission requests as a menu.
 _Avoid_: TUI, console, REPL, CLI (the CLI is `usher login` and `usher status`)
 
 **Working directory**:

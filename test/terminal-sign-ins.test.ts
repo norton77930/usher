@@ -1,6 +1,6 @@
 // Signing in from inside the terminal interface (Pi's /login), at the model runtime the interface
 // uses (terminal.ts: openUsherModels with signInsFromInside). Run in this process with a temporary
-// Pi directory; every account sign-in flow is replaced by a stub that records it was called, so no
+// Pi directory; every subscription sign-in flow is replaced by a stub that records it was called, so no
 // browser opens, nothing leaves the machine and no real credential is used.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -19,7 +19,7 @@ process.env.PI_OFFLINE = "1";
 const IN_A_DAY = Date.now() + 24 * 3600_000;
 const FAKE_KEY = "sk-ant-api03-usher-test-not-a-key";
 
-/** The account sign-in flows that were started, by provider. */
+/** The subscription sign-in flows that were started, by provider. */
 let flowsStarted: string[] = [];
 /** The options each started flow was given, in order. */
 let flowOptions: Array<LoginOptions | undefined> = [];
@@ -35,7 +35,7 @@ beforeEach(() => {
   usherDir = tempDir("inside-usher");
   process.env.PI_CODING_AGENT_DIR = piDir;
   process.env.USHER_HOME = usherDir;
-  // Every provider's account sign-in is a recording stub, put in place before Usher's rules apply.
+  // Every provider's subscription sign-in is a recording stub, put in place before Usher's rules apply.
   ModelRuntime.create = async (...args: Parameters<typeof create>) => {
     const runtime = await create(...args);
     for (const provider of runtime.getProviders()) {
@@ -80,7 +80,7 @@ function stored(): string[] {
   return fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8") || "{}")).sort() : [];
 }
 
-test("the interface offers account sign-in only where Usher uses it, and API keys as before", async () => {
+test("the interface offers subscription sign-in only where Usher uses it, and API keys as before", async () => {
   const { runtime } = await openUsherModels({ signInsFromInside: true });
   const providers = runtime.getProviders();
   const offered = (type: "oauth" | "api_key") =>
@@ -116,7 +116,7 @@ test("a sign-in to a refused provider through the interface's runtime is refused
     { message: /^Usher does not sign in to github-copilot:/ },
   );
   await runtime.settleCredentialWrites();
-  assert.deepEqual(flowsStarted, [], "no account sign-in flow ran");
+  assert.deepEqual(flowsStarted, [], "no subscription sign-in flow ran");
   assert.deepEqual(stored(), [], "the sign-in file holds no entry");
 
   // Sign-ins Usher uses still go through: an API key, and Sign in with ChatGPT (its stub).
@@ -165,6 +165,21 @@ test("/login over a key stored as a command is refused and says to run usher log
   await assert.rejects(runtime.login("anthropic", "api_key", interaction()), (error: Error) => {
     assert.match(error.message, /an API key stored as a command, which Usher does not run/);
     assert.match(error.message, /`usher login anthropic --replace`/);
+    return true;
+  });
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(fs.readFileSync(authFile), before, "the auth file is unchanged");
+});
+
+test("/login → Sign in with ChatGPT over a key stored as a command for openai advises usher login openai-chatgpt --replace", async () => {
+  const authFile = path.join(piDir, "auth.json");
+  fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "!echo usher-test-not-run" } }));
+  const before = fs.readFileSync(authFile);
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  await assert.rejects(runtime.login("openai", "oauth", interaction()), (error: Error) => {
+    assert.match(error.message, /belongs to another tool/);
+    assert.match(error.message, /To replace it, run `usher login openai-chatgpt --replace`\./);
+    assert.doesNotMatch(error.message, /usher login openai --replace/);
     return true;
   });
   await runtime.settleCredentialWrites();
@@ -262,6 +277,65 @@ test("a prompt in a session with no model, whose only key is stored as a command
   });
 });
 
+const CLAUDE_SIGN_IN = { type: "oauth", access: "sk-ant-oat01-usher-test-not-a-token", refresh: "fake-refresh", expires: IN_A_DAY };
+
+test("a prompt to anthropic over a stored Claude Pro/Max sign-in names the command that replaces it, not /login or usher login <provider>", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: CLAUDE_SIGN_IN }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const { session, cwd } = await sessionOn(models);
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /Usher does not use a Claude Pro\/Max sign-in/);
+    assert.match(error.message, /Replace it with `usher login anthropic --replace`/);
+    assert.doesNotMatch(error.message, /\/login or|usher login <provider>/);
+    assert.ok(!error.message.includes(CLAUDE_SIGN_IN.access), "the token is not echoed");
+    return true;
+  });
+});
+
+test("a prompt to a provider whose stored sign-in no Usher sign-in can replace names no command", async (t) => {
+  fs.writeFileSync(
+    path.join(piDir, "auth.json"),
+    JSON.stringify({ "openai-codex": { type: "oauth", access: "fake-codex-access", refresh: "fake-codex-refresh", expires: IN_A_DAY, accountId: "acct" } }),
+  );
+  const models = await openUsherModels({ signInsFromInside: true });
+  const cwd = tempDir("inside-cwd");
+  const model = models.runtime.getModels("openai-codex")[0];
+  assert.ok(model, "openai-codex has a model");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model }, { bind: false });
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /Usher does not use a Codex CLI sign-in/);
+    assert.doesNotMatch(error.message, /\/login or|usher login <provider>|usher login openai-codex/);
+    return true;
+  });
+});
+
+test("a prompt in a session with no model, over a stored Claude Pro/Max sign-in, names the command that replaces it", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: CLAUDE_SIGN_IN }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const cwd = tempDir("inside-cwd");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model: undefined }, { bind: false });
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /^No model is usable/);
+    assert.match(error.message, /Replace the stored sign-in with `usher login anthropic --replace`/);
+    return true;
+  });
+});
+
 test("when Usher cannot work out why a key is missing, the error Pi raised is the one thrown", async (t) => {
   const models = await openUsherModels({ signInsFromInside: true });
   const { session, cwd } = await sessionOn(models);
@@ -293,7 +367,7 @@ test("a missing key with nothing stored keeps the reason Usher gives,and an erro
   });
   explainMissingKey(session, models.runtime, models.credentials);
   await assert.rejects(session.prompt("Hi"), (error: Error) => {
-    assert.match(error.message, /No API key or login found for provider anthropic/);
+    assert.match(error.message, /No sign-in found for provider anthropic/);
     assert.match(error.message, /Add an API key for anthropic with \/login or `usher login <provider>`/, "inside usher code, /login signs in too");
     assert.doesNotMatch(error.message, /--replace/, "nothing stored, nothing to replace");
     return true;
