@@ -643,7 +643,7 @@ function withoutCommandKeys(
  * damaged file) when the text is not a JSON object.
  */
 function parseAuthFile(current: string | undefined): Record<string, Credential | undefined> {
-  const text = (current ?? "").replace(/^﻿/, "");
+  const text = (current ?? "").replace(/^\uFEFF/, "");
   const parsed: unknown = text ? JSON.parse(text) : {};
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new SyntaxError("not an object");
   return parsed as Record<string, Credential | undefined>;

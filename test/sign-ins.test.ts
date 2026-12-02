@@ -263,9 +263,9 @@ test("a delete checks the entry it deletes under the same hold of Pi's lock: one
 
 test("a delete reads the auth file as a read does: a leading BOM is dropped, and content that is not an object is a damaged file", async (t) => {
   const { credentials, authFile } = await bareAuthFileStore(t, {});
-  fs.writeFileSync(authFile, `﻿${JSON.stringify({ openai: FAKE_KEY, google: { type: "api_key", key: "fake-google-key-7777" } })}`);
+  fs.writeFileSync(authFile, `\uFEFF${JSON.stringify({ openai: FAKE_KEY, google: { type: "api_key", key: "fake-google-key-7777" } })}`);
   await credentials.delete("openai");
-  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^﻿/, ""))), ["google"], "only the deleted entry is gone");
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^\uFEFF/, ""))), ["google"], "only the deleted entry is gone");
 
   for (const content of ["null", "[]", '"text"']) {
     fs.writeFileSync(authFile, content);
