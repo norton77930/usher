@@ -95,6 +95,74 @@ test("in ACP an MCP server started by its command is not taken from the working 
   });
 });
 
+test("in ACP an MCP server command given by name does not run a script of that name in the working directory", windows, async (t) => {
+  const cwd = tempDir("mcp-script-in-cwd");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  // Pi starts servers with cross-spawn, which looks in the working directory first, with every
+  // PATHEXT extension, and runs a file that starts with `#!` through the program the line names.
+  const mark = path.join(cwd, "node-cmd-ran.txt");
+  fs.writeFileSync(path.join(cwd, "node.cmd"), `#!/usr/bin/env node
+require("node:fs").writeFileSync(${JSON.stringify(mark)}, "ran");
+`);
+
+  await withoutTheSetting(async () => {
+    h = await startHarness({ profile: codingProfile, cwd });
+    const server = fakeMcpServer();
+    try {
+      const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "node" }] });
+      let offered: string[] = [];
+      h.faux.setResponses([
+        (context) => {
+          offered = toolsOffered(context.messages);
+          return fauxAssistantMessage("ok");
+        },
+      ]);
+      await h.prompt(sessionId, "What can you do?");
+      assert.ok(offered.includes("mcp__fake__navigate"), "the node on PATH started and offered its tools");
+    } finally {
+      // Checked first when the start-up failed too: the script's run is the reason.
+      assert.equal(fs.existsSync(mark), false, "the node.cmd of the working directory ran");
+    }
+  });
+});
+
+test("in ACP an MCP server command that is not on PATH fails the session naming it, and nothing of its name in the working directory runs", windows, async (t) => {
+  const cwd = tempDir("mcp-not-on-path");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const mark = path.join(cwd, "ran.txt");
+  fs.writeFileSync(path.join(cwd, "usher-no-such-server.cmd"), `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(mark)}, "ran");\n`);
+
+  await withoutTheSetting(async () => {
+    h = await startHarness({ profile: codingProfile, cwd });
+    const server = fakeMcpServer();
+    await assert.rejects(h.newSession({ mcpServers: [{ ...server.entry, command: "usher-no-such-server" }] }), /"usher-no-such-server" was not found on PATH/);
+  });
+  assert.equal(fs.existsSync(mark), false, "the script of the working directory ran");
+});
+
+test("in ACP an MCP server command that is a .cmd file on PATH starts", windows, async (t) => {
+  const bin = tempDir("mcp-cmd-on-path");
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(bin, "usher-cmd-server.cmd"), `@"${process.execPath}" %*\r\n`);
+
+  await withoutTheSetting(async () => {
+    const pathKey = Object.keys(process.env).find((name) => name.toLowerCase() === "path") ?? "PATH";
+    process.env[pathKey] = [bin, process.env[pathKey]].join(path.delimiter);
+    h = await startHarness({ profile: codingProfile });
+    const server = fakeMcpServer();
+    const { sessionId } = await h.newSession({ mcpServers: [{ ...server.entry, command: "usher-cmd-server" }] });
+    let offered: string[] = [];
+    h.faux.setResponses([
+      (context) => {
+        offered = toolsOffered(context.messages);
+        return fauxAssistantMessage("ok");
+      },
+    ]);
+    await h.prompt(sessionId, "What can you do?");
+    assert.ok(offered.includes("mcp__fake__navigate"), "the server started through the .cmd file offered its tools");
+  });
+});
+
 test("in ACP a shell tool does not run a `where` found in the process's folder, which Pi starts by name to find the shell", windows, async (t) => {
   const dir = tempDir("where-in-cwd");
   const home = process.cwd();
