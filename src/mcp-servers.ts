@@ -14,6 +14,7 @@ import path from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
 import type { createMcpExtension, ExtensionFactory, McpServerEntry } from "@earendil-works/pi-coding-agent";
 import { StdioTransport, type JsonRpcMessage, type StdioTransportOptions } from "@earendil-works/pi-mcp";
+import { internalError } from "./request-errors.ts";
 
 /** MCP tool calls may wait minutes for the owner's consent in the browser. */
 export const MCP_CALL_TIMEOUT_SECONDS = 600;
@@ -282,8 +283,7 @@ export function sessionMcpServers(servers: readonly acp.McpServer[], options: Mc
     const command = resolveCommand(server.command, serverEnv(server.env));
     if (command === undefined) {
       // The same failure, as the client sees it, as a command that cannot be started.
-      const message = `MCP server "${server.name}" failed to start: the command "${server.command}" was not found on PATH. Give its full path, or put its folder on PATH.`;
-      throw new acp.RequestError(-32603, message, { message });
+      throw internalError(`MCP server "${server.name}" failed to start: the command "${server.command}" was not found on PATH. Give its full path, or put its folder on PATH.`);
     }
     return { ...server, command };
   });

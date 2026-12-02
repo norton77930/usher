@@ -44,6 +44,7 @@ import { findProgramsOnPathOnly, shellTools } from "./shell-env.ts";
 import { projectInstructionFiles } from "./instruction-files.ts";
 import { newSessionDir, storedSessionFile } from "./session-store.ts";
 import { usherHome } from "./paths.ts";
+import { internalError } from "./request-errors.ts";
 import { piConfigModule } from "./pi-internals.ts";
 import {
   envValueRedactor,
@@ -564,11 +565,6 @@ function promptContent(prompt: acp.ContentBlock[]): { text: string; images: Imag
   return { text, images };
 }
 
-
-/** A JSON-RPC internal error whose human-readable reason is also in `data.message`. */
-function internalError(message: string): acp.RequestError {
-  return new acp.RequestError(-32603, message, { message });
-}
 
 /** A model error's text sent to the client, at most (longer text is cut, with a trailing "…"). */
 const MODEL_ERROR_CHARS = 500;
