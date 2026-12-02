@@ -7,6 +7,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { after, afterEach, test } from "node:test";
+import { mayBeSamePath, mayBeWithin, surelySamePath, surelyWithin } from "../src/path-rule.ts";
 import { createPermissionGate, type AskUser } from "../src/permission-gate.ts";
 import { codingProfile } from "../src/profile.ts";
 import { fauxAssistantMessage, fauxToolCall, linkFolder, shortPath, startHarness, tempDir, type Harness } from "./harness.ts";
@@ -258,6 +259,21 @@ test("on Windows, letter case, slashes, trailing separators and the \\\\?\\ pref
   }
 });
 
+test("on Windows, a match that allows ignores the case of ASCII letters only; one that asks, at least what NTFS ignores", windows, () => {
+  // KELVIN SIGN lowercases to "k" in JavaScript, but NTFS keeps it apart from "K" and "k" (#58).
+  assert.equal(surelySamePath("C:\\x\\WORK", "C:\\x\\work"), true);
+  assert.equal(surelyWithin("C:\\x\\work", "C:\\X\\WORK\\new.txt"), true);
+  assert.equal(surelySamePath("C:\\x\\wor\u212A", "C:\\x\\work"), false);
+  assert.equal(surelyWithin("C:\\x\\work", "C:\\x\\wor\u212A\\new.txt"), false);
+  assert.equal(surelySamePath("C:\\x\\CAF\u00C9", "C:\\x\\caf\u00E9"), false);
+  // NTFS ignores the case of \u00C9 too; folding more (KELVIN SIGN, LONG S) only adds asks.
+  assert.equal(mayBeSamePath("C:\\x\\CAF\u00C9", "C:\\x\\caf\u00E9"), true);
+  assert.equal(mayBeWithin("C:\\x\\caf\u00E9", "C:\\X\\CAF\u00C9\\auth.json"), true);
+  assert.equal(mayBeSamePath("C:\\x\\wor\u212A", "C:\\x\\WORK"), true);
+  assert.equal(mayBeSamePath("C:\\x\\\u017Fign-in", "C:\\x\\Sign-in"), true);
+  assert.equal(mayBeWithin("C:\\x\\work", "C:\\x\\work-notes"), false);
+});
+
 test("on Windows, a Git Bash style /c/... path is judged as the drive path Pi turns it into", windows, async () => {
   const { project, outside } = layout();
   const bashStyle = (p: string) => `/${p[0].toLowerCase()}/${p.slice(3).replaceAll("\\", "/")}`;
@@ -497,6 +513,39 @@ test("on Windows, in auto-edit an edit and a write through a case-only different
   assert.deepEqual(await askedInAutoEditThrough(cwd, cwd.toUpperCase()), []);
 });
 
+test("on Windows, in auto-edit an edit and a write through a working directory whose non-ASCII name is in another case ask nothing", windows, async () => {
+  const cwd = path.join(workingDirectory(), "Caf\u00E9");
+  fs.mkdirSync(cwd);
+
+  assert.deepEqual(await askedInAutoEditThrough(cwd, path.join(path.dirname(cwd), "CAF\u00C9")), []);
+});
+
+test("on Windows, in auto-edit a write to a new folder whose name only folds to the working directory's outside ASCII asks", windows, async (t) => {
+  // KELVIN SIGN lowercases to "k" in JavaScript, but NTFS keeps "wor\u212A" apart from "work" (#58).
+  const x = workingDirectory();
+  const cwd = path.join(x, "work");
+  fs.mkdirSync(cwd);
+  const sibling = path.join(x, "wor\u212A");
+  if (fs.existsSync(sibling)) {
+    t.skip("this volume's upcase table joins KELVIN SIGN with k, so that folder is the working directory");
+    return;
+  }
+  const harness = await startHarness({ profile: codingProfile, cwd });
+  h = harness;
+  const { sessionId } = await harness.newSession();
+  await harness.agent.request("session/set_mode", { sessionId, modeId: "auto-edit" });
+  harness.answerPermissions("reject");
+  harness.faux.setResponses([
+    fauxAssistantMessage([fauxToolCall("write", { path: path.join(sibling, "new.txt"), content: "new\n" }, { id: "call_write" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage("Done."),
+  ]);
+
+  assert.equal((await harness.prompt(sessionId, "Write")).stopReason, "end_turn");
+
+  assert.deepEqual(harness.permissionRequests.map((r) => r.toolCall.toolCallId), ["call_write"]);
+  assert.equal(fs.existsSync(sibling), false);
+});
+
 test("reading Usher's sign-in file asks, and a rejected read does not show the model the key", async () => {
   const agentDir = tempDir("agent");
   dirs.push(agentDir);
@@ -574,6 +623,10 @@ test("Usher's home is compared after links are resolved, without letter case on 
   }
   // A home that does not exist yet: what would be written into it is inside it.
   assert.equal(await decisionGuarding("write", { path: path.join(root, "later", "auth.json"), content: "{}" }, root, [path.join(root, "later")], "auto-edit"), "ask");
+  if (process.platform === "win32") {
+    // Nor has it an on-disk case: NTFS ignores the case of \u00C9 as well (#58).
+    assert.equal(await decisionGuarding("write", { path: path.join(root, "CAF\u00C9", "auth.json"), content: "{}" }, root, [path.join(root, "caf\u00E9")], "auto-edit"), "ask");
+  }
   // A folder whose name only begins like Usher's home's is not in it.
   fs.mkdirSync(path.join(root, "usher-notes"));
   fs.writeFileSync(path.join(root, "usher-notes", "a.txt"), "a\n");
@@ -653,7 +706,11 @@ test("a grep or find whose search root contains Usher's home asks in ask and aut
   assert.equal(await decisionGuarding("ls", {}, root, [home]), "run");
   assert.equal(await decisionGuarding("read", { path: "." }, root, [home]), "run");
   // Compared without letter case on Windows, and a home that does not exist yet is judged where it would be.
-  if (process.platform === "win32") assert.equal(await decisionGuarding("grep", { pattern: "key" }, root, [home.toUpperCase()]), "ask");
+  if (process.platform === "win32") {
+    assert.equal(await decisionGuarding("grep", { pattern: "key" }, root, [home.toUpperCase()]), "ask");
+    // Neither exists yet, so neither has an on-disk case; NTFS ignores the case of \u00C9 as well (#58).
+    assert.equal(await decisionGuarding("find", { pattern: "*", path: "caf\u00E9" }, root, [path.join(root, "CAF\u00C9", "usher")]), "ask");
+  }
   assert.equal(await decisionGuarding("find", { pattern: "*" }, root, [path.join(root, "later", "usher")]), "ask");
   assert.equal(await decisionGuarding("find", { pattern: "*", path: "src" }, root, [path.join(root, "later", "usher")]), "run");
 });

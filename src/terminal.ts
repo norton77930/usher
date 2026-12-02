@@ -42,7 +42,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
 import { credentialProblem, defaultModel } from "./model-options.ts";
-import { isInside, sameDirectory } from "./path-rule.ts";
+import { mayBeInside, surelySameDirectory } from "./path-rule.ts";
 import { usherHome } from "./paths.ts";
 import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
@@ -463,7 +463,7 @@ export function setPiAgentDir(agentDir: string): void {
  * The session `offered` to the interface, run in the working directory `cwd`. Pi offers each
  * session it opens (/resume, /import, /fork of a part of the session) in the directory its
  * file's header names, which may be another directory's: such a session, by the path rule
- * (path-rule.ts sameDirectory), is opened again from its file with `cwd` in place of that
+ * (path-rule.ts surelySameDirectory), is opened again from its file with `cwd` in place of that
  * directory, its file and messages unchanged. A branch not written yet (it holds no message)
  * starts empty at its file's place. Pi asks before a session whose header names a directory that
  * no longer exists is opened, offering to continue or fork it in the working directory.
@@ -473,7 +473,7 @@ export function inWorkingDirectory(
   offered: SessionManager,
   cwd: string,
 ): SessionManager {
-  if (sameDirectory(offered.getCwd(), cwd)) return offered;
+  if (surelySameDirectory(offered.getCwd(), cwd)) return offered;
   const file = offered.getSessionFile();
   return file ? sessions.open(file, offered.getSessionDir(), cwd) : sessions.create(cwd, offered.getSessionDir());
 }
@@ -518,11 +518,11 @@ function importSourcePath(input: string): string {
 }
 
 /**
- * Whether the existing file `file` lies in `folder`, by the path rule (path-rule.ts isInside).
+ * Whether the existing file `file` lies in `folder`, by the path rule (path-rule.ts mayBeInside).
  * False when it cannot be resolved: a file that cannot be found is left to Pi, which reports it.
  */
 function isIn(folder: string, file: string): boolean {
-  return fs.existsSync(file) && isInside(folder, file);
+  return fs.existsSync(file) && mayBeInside(folder, file);
 }
 
 /**

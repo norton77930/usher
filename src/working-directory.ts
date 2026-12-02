@@ -14,7 +14,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { realPath as realPathByRule, within } from "./path-rule.ts";
+import { mayBeWithin, realPath as realPathByRule, surelyWithin } from "./path-rule.ts";
 
 /**
  * Pi's file tools and the input field that names where each reads, searches, lists or writes.
@@ -83,7 +83,7 @@ async function isInside(
   checkPath(resolved);
   if (isRead) resolved = await readPathAsPi(resolved);
   const real = await realPath(resolved);
-  if (!within(root, real)) return false;
+  if (!surelyWithin(root, real)) return false;
   for (const folder of alwaysOutside) {
     if (await isIn(folder, resolved, real)) return false;
     if (searchesBeneath && (await contains(real, folder))) return false;
@@ -98,7 +98,7 @@ async function isInside(
  */
 async function contains(real: string, folder: string): Promise<boolean> {
   try {
-    return within(real, await realPath(path.resolve(normalizeAsPi(folder, false))));
+    return mayBeWithin(real, await realPath(path.resolve(normalizeAsPi(folder, false))));
   } catch {
     return true;
   }
@@ -113,9 +113,9 @@ async function contains(real: string, folder: string): Promise<boolean> {
 async function isIn(folder: string, resolved: string, real: string): Promise<boolean> {
   const lexical = path.resolve(normalizeAsPi(folder, false));
   try {
-    return within(await realPath(lexical), real);
+    return mayBeWithin(await realPath(lexical), real);
   } catch {
-    return within(lexical, resolved) || within(lexical, real);
+    return mayBeWithin(lexical, resolved) || mayBeWithin(lexical, real);
   }
 }
 
