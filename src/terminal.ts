@@ -260,6 +260,17 @@ export function leaveAsUsher(
   for (const name of members) {
     if (typeof pi[name] !== "function") throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
   }
+  // The fields the replacements read, checked as the members are: a test pins the texts they rewrite.
+  const fields: Array<[string, boolean]> = [
+    ["sessionManager", typeof pi.sessionManager === "object" && pi.sessionManager !== null],
+    ["sessionManager.getCwd", typeof pi.sessionManager?.getCwd === "function"],
+    ["sessionManager.getSessionName", typeof pi.sessionManager?.getSessionName === "function"],
+    ["ui.terminal.setTitle", typeof pi.ui?.terminal?.setTitle === "function"],
+    ["chatContainer.children", Array.isArray(pi.chatContainer?.children)],
+  ];
+  for (const [name, found] of fields) {
+    if (!found) throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
+  }
 
   // Pi ignores every shutdown after the first, so only the first says whether this is a quit.
   let firstShutdown = true;
@@ -340,6 +351,9 @@ export function leaveAsUsher(
         .replace(/ Run \/bug to report it; the crash details are attached automatically\./, ` Report it at ${ISSUES_URL}; paste the crash details into the issue.`),
     );
   // The hint after an error that looks like a bug is built when drawn (as the /trust text below).
+  // A child added without `build` is Pi's spacer, which has no text: it is left as it is. That Pi
+  // still builds each of these lines in a ThemedText (which has `build`) is pinned by a test of
+  // Pi's own source, so a Pi that drew them another way fails that test rather than showing them.
   const suggestBugReport = pi.suggestBugReport.bind(mode);
   pi.suggestBugReport = () => {
     const before = pi.chatContainer.children.length;

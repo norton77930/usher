@@ -372,6 +372,45 @@ test("start-up fails, naming the member, when a member of Pi's interactive mode 
     delete (fakes.mode as Record<string, unknown>)[name];
     assert.throws(() => leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE), new RegExp(`InteractiveMode\\.${name} was not found`), name);
   }
+  // The fields the replacements read.
+  const fieldsMissing: Array<[string, (mode: Record<string, unknown>) => void]> = [
+    ["sessionManager", (mode) => delete mode.sessionManager],
+    ["sessionManager.getSessionName", (mode) => (mode.sessionManager = { getCwd: () => "folder" })],
+    ["ui.terminal.setTitle", (mode) => (mode.ui = { terminal: {} })],
+    ["chatContainer.children", (mode) => (mode.chatContainer = {})],
+  ];
+  for (const [name, remove] of fieldsMissing) {
+    const fakes = leavingFakes("file.jsonl", "id");
+    remove(fakes.mode as unknown as Record<string, unknown>);
+    assert.throws(() => leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE), new RegExp(`InteractiveMode\\.${name.replaceAll(".", "\\.")} was not found`), name);
+  }
+});
+
+test("Pi's own texts still hold the words Usher's rewrites look for, each line built where Usher rebuilds it", async () => {
+  const pi = path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
+  const source = (file: string) => fs.readFileSync(path.join(pi, file), "utf8");
+  const { piConfigModule } = await import("../src/pi-internals.ts");
+  assert.equal((await piConfigModule()).APP_NAME, "pi", "Pi's program name, which the rewrites match as pi");
+
+  const mode = source("modes/interactive/interactive-mode.js");
+  for (const text of [
+    // getCrashExtensionHint: the account is cut where Pi's advice starts.
+    "which may be involved. Try disabling ${pronoun} with",
+    // uncaughtCrash, showWarning (the crash noted at the next start).
+    "console.error(`${APP_NAME} exiting due to uncaughtException:`)",
+    "this.showWarning(`${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`)",
+    // suggestBugReport and renderProjectTrustWarningIfNeeded: a ThemedText, whose build Usher wraps.
+    'new ThemedText(() => theme.fg("muted", `If this looks like a ${APP_NAME} bug, /bug sends a report to the developers.`)',
+    "new ThemedText(() => theme.fg(\"warning\", `This project is not trusted. Project ${CONFIG_DIR_NAME} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`)",
+    // showStatus after /trust.
+    "this.showStatus(`Saved trust decision: ${selection.trusted ? \"trusted\" : \"untrusted\"}. Restart ${APP_NAME} for this to take effect.`)",
+  ]) {
+    assert.ok(mode.includes(text), text);
+  }
+  // settingsWithoutInstallTelemetry: the toggle's id, and a list that shows its items array itself until searched.
+  assert.ok(source("modes/interactive/components/settings-selector.js").includes('id: "install-telemetry",'));
+  const tui = path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-tui")));
+  assert.match(fs.readFileSync(path.join(tui, "components/settings-list.js"), "utf8"), /this\.items = items;\s+this\.filteredItems = items;/);
 });
 
 test("Pi's interactive mode still has every member Usher replaces, and its /quit command", async () => {
