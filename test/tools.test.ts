@@ -383,17 +383,38 @@ test("MCP servers inherit the agent's environment plus the entry's env, and stop
   assert.deepEqual(await waitForExit([start.pid]), [], "MCP server stopped");
 });
 
+/**
+ * A call timeout (`mcp.callTimeoutSeconds`) for a test that holds it with `holdTimer`: a value no
+ * other timer in the process uses. Pi's MCP client gives every request of the server this timeout,
+ * `initialize` and `tools/list` too, so it is also long enough for any machine to start the server.
+ */
+const HELD_MCP_CALL_TIMEOUT_SECONDS = 3_601;
+
 test("an MCP call that outlasts the call timeout fails, and the turn continues", async () => {
-  // Production uses 600 s; a 1 s timeout shows the setting reaches Pi's MCP client.
-  h = await startHarness({ mcp: { callTimeoutSeconds: 1 } });
-  const server = fakeMcpServer();
+  // Production uses 600 s. The call's timeout expires while the server still holds the call, not
+  // after a span of time; that it is the timer of the configured length shows the setting reaches
+  // Pi's MCP client. The server answering initialize late, as on a loaded machine, shows the
+  // handshake does not race the timeout.
+  h = await startHarness({ mcp: { callTimeoutSeconds: HELD_MCP_CALL_TIMEOUT_SECONDS } });
+  const server = fakeMcpServer({ initDelayMs: 1500 });
   const { sessionId } = await h.newSession({ mcpServers: [server.entry] });
   h.faux.setResponses([
-    fauxAssistantMessage([fauxToolCall("mcp__fake__wait", { ms: 3000 }, { id: "call_w" })], { stopReason: "toolUse" }),
+    fauxAssistantMessage([fauxToolCall("mcp__fake__hold", {}, { id: "call_w" })], { stopReason: "toolUse" }),
     fauxAssistantMessage("The page did not respond."),
   ]);
+  // Set once the handshake is over: the first timer of that length is now the call's.
+  const timeout = holdTimer(HELD_MCP_CALL_TIMEOUT_SECONDS * 1000);
+  let turn: Promise<acp.PromptResponse>;
+  try {
+    turn = h.prompt(sessionId, "Wait for the page");
+    await waitUntil("the hold tool to start under the call timeout", () => timeout.armed() && server.calls().length === 1, 60_000);
+    timeout.expire();
+  } finally {
+    timeout.restore();
+  }
 
-  assert.equal((await h.prompt(sessionId, "Wait for the page")).stopReason, "end_turn");
+  assert.equal((await turn).stopReason, "end_turn");
+  assert.equal(server.holdsAnswered(), 0, "the call failed while the server still held it");
 
   const { calls, sequence } = toolUpdates(h.updatesFor(sessionId));
   assert.deepEqual(sequence, ["tool_call:pending", "tool_call_update:in_progress", "tool_call_update:failed"]);
