@@ -9,10 +9,13 @@ import {
   fakeMcpServer,
   fauxAssistantMessage,
   fauxToolCall,
+  HELD_MCP_START_LIMIT_MS,
+  holdTimer,
   isRunning,
   startHarness,
   tempDir,
   toolsOffered,
+  waitUntil,
   type Harness,
 } from "./harness.ts";
 
@@ -355,10 +358,22 @@ test("session/load fails naming an MCP server that cannot start, leaves no proce
   await first.prompt(sessionId, "Keep this");
   await first.close();
 
-  const second = await usher(shared, { mcp: { startupTimeoutMs: 1500 } });
-  const good = fakeMcpServer({ name: "good" });
+  // The start limit expires when "good" has finished its handshake and "silent" has started, not
+  // after a span of time: "good" answering after the limit's length shows the machine's speed
+  // does not decide which server is named.
+  const second = await usher(shared, { mcp: { startupTimeoutMs: HELD_MCP_START_LIMIT_MS } });
+  const good = fakeMcpServer({ name: "good", initDelayMs: 2000, readySignal: true });
   const silent = fakeMcpServer({ name: "silent", mode: "silent" });
-  await assert.rejects(second.loadSession(sessionId, { mcpServers: [good.entry, silent.entry] }), (error: any) => {
+  const limit = holdTimer(HELD_MCP_START_LIMIT_MS);
+  const failed = second.loadSession(sessionId, { mcpServers: [good.entry, silent.entry] });
+  failed.catch(() => undefined);
+  try {
+    await waitUntil("good to finish its handshake and silent to start", () => limit.armed() && good.ready() && silent.starts().length === 1, 60_000);
+    limit.expire();
+  } finally {
+    limit.restore();
+  }
+  await assert.rejects(failed, (error: any) => {
     assert.equal(error.code, -32603);
     assert.match(error.message, /MCP server "silent" did not answer MCP initialize/);
     return true;

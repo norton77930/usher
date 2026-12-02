@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { codingProfile } from "../src/profile.ts";
 import { newSessionDir, workingDirectoryKey } from "../src/session-store.ts";
-import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher } from "../src/terminal.ts";
+import { INSTALL_CHANGED_WARNING, inWorkingDirectory, leaveAsUsher, quitAsUsher, settingsWithoutInstallTelemetry } from "../src/terminal.ts";
 import { tempDir } from "./harness.ts";
 
 const FIXTURE = fileURLToPath(new URL("./terminal-fixture.ts", import.meta.url));
@@ -53,7 +53,7 @@ test("the terminal interface holds an edit at a menu, rejects and allows it, and
   child.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
   t.after(() => child.kill("SIGKILL"));
-  const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   assert.ok(fs.existsSync(report), `no report (exit ${code}); output:\n${output}`);
   const seen = JSON.parse(fs.readFileSync(report, "utf8"));
   assert.equal(seen.failed, undefined, `${seen.failed}\nscreen:\n${seen.screen}`);
@@ -97,7 +97,7 @@ test("leaving the terminal interface names no Pi command: the latest session get
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     t.after(() => child.kill("SIGKILL"));
-    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
     assert.equal(code, 0, `${run}: exit ${code}; stderr:\n${stderr}`);
     return stdout.replace(/\x1b\[[0-9;]*m/g, "");
   };
@@ -139,6 +139,27 @@ function leavingFakes(sessionFile: string | undefined, id: string) {
     showWarning: (_message: string) => {},
     getCrashExtensionHint: (_error: unknown): string | undefined => undefined,
     crashReportInstructions: () => "",
+    // Pi 1.5.2's own texts, as far as leaveAsUsher reaches them.
+    ui: { terminal: { setTitle: (_title: string) => {} } },
+    sessionManager: { getCwd: () => path.join("some", "folder"), getSessionName: (): string | undefined => undefined },
+    chatContainer: { children: [] as Array<{ build?: () => string }> },
+    updateTerminalTitle(this: { ui: { terminal: { setTitle(title: string): void } }; sessionManager: { getCwd(): string; getSessionName(): string | undefined } }) {
+      const folder = path.basename(this.sessionManager.getCwd());
+      const name = this.sessionManager.getSessionName();
+      this.ui.terminal.setTitle(name ? `π - ${name} - ${folder}` : `π - ${folder}`);
+    },
+    uncaughtCrash(error: unknown) {
+      console.error("pi exiting due to uncaughtException:");
+      console.error(error);
+    },
+    renderProjectTrustWarningIfNeeded(this: { chatContainer: { children: Array<{ build?: () => string }> } }) {
+      this.chatContainer.children.push({ build: () => "This project is not trusted. Project .pi resources and packages are ignored. Use /trust to save a trust decision, then restart pi." });
+    },
+    showStatus: (_message: string) => {},
+    // Pi 1.5.2's hint after an error that looks like a bug: a themed line, built when it is drawn.
+    suggestBugReport(this: { chatContainer: { children: Array<{ build?: () => string }> } }) {
+      this.chatContainer.children.push({ build: () => "\x1b[2mIf this looks like a pi bug, /bug sends a report to the developers.\x1b[0m" });
+    },
   };
   const sessionManager = { getSessionFile: () => sessionFile, getSessionId: () => id, isPersisted: () => persisted };
   const host = { dispose: async () => {}, session: { sessionManager, sessionFile } };
@@ -232,6 +253,211 @@ test("Pi's crash messages shown inside Usher name no Pi command", () => {
   assert.doesNotMatch(none.mode.crashReportInstructions(), /\bpi\b/i);
 });
 
+const ISSUES = "https://github.com/norton77930/usher/issues";
+const NO_INSTALL_CHANGE = { agentDir: "unused", cwd: "unused", detectInstallChange: () => undefined };
+
+test("the crash advice points at Usher's issue tracker, not Pi's /bug", () => {
+  for (const sessionFile of ["file.jsonl", undefined]) {
+    const fakes = leavingFakes(sessionFile, "id");
+    fakes.mode.crashReportInstructions = () => "To report this crash: start pi and run /bug. The crash details are attached automatically.";
+    leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+    const advice = fakes.mode.crashReportInstructions();
+    assert.match(advice, new RegExp(`report it at ${ISSUES.replaceAll(".", "\\.")}`), advice);
+    assert.doesNotMatch(advice, /\/bug/, advice);
+    assert.match(advice, /paste the crash details into the issue/i, advice);
+    assert.doesNotMatch(advice, /attached automatically/, advice);
+  }
+});
+
+test("Pi's hint after an error that looks like a bug points at Usher's issue tracker, not /bug, and keeps Pi's styling", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+  fakes.mode.suggestBugReport();
+  const built = fakes.mode.chatContainer.children.map((child) => child.build?.() ?? "");
+  assert.deepEqual(built, [`\x1b[2mIf this looks like a bug in Usher, report it at ${ISSUES}.\x1b[0m`]);
+});
+
+test("the crash hint of an extension is cut only for the word pi, not for a name that holds pi", () => {
+  const hintFor = (name: string) => {
+    const fakes = leavingFakes("file.jsonl", "id");
+    fakes.mode.getCrashExtensionHint = () => `A stack frame came from loaded extension \`${name}\`, which may be involved. Try disabling it with \`pi config\`, or run \`pi -ne\` to confirm.`;
+    leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+    return fakes.mode.getCrashExtensionHint(new Error("x"));
+  };
+  assert.equal(hintFor("epic-pipeline"), "A stack frame came from loaded extension `epic-pipeline`, which may be involved.");
+  assert.equal(hintFor("Pi-tools"), "A loaded extension may be involved.", "the word pi, in any case, falls back to the plain hint");
+});
+
+test("the terminal tab title names usher code and the folder (and the session's name), not Pi's symbol", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  const titles: string[] = [];
+  fakes.mode.ui.terminal.setTitle = (title) => void titles.push(title);
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+  fakes.mode.updateTerminalTitle();
+  fakes.mode.sessionManager.getSessionName = () => "my session";
+  fakes.mode.updateTerminalTitle();
+  assert.deepEqual(titles, ["usher code - folder", "usher code - my session - folder"]);
+});
+
+test("the crash header lines name usher code, the rest of Pi's text is kept", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  const shown: string[] = [];
+  fakes.mode.showWarning = (message) => void shown.push(message);
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+
+  const crash = new Error("boom");
+  const printed: unknown[] = [];
+  const consoleError = console.error;
+  console.error = (...args: unknown[]) => void printed.push(...args);
+  try {
+    fakes.mode.uncaughtCrash(crash);
+  } finally {
+    console.error = consoleError;
+  }
+  assert.deepEqual(printed, ["usher code exiting due to uncaughtException:", crash]);
+
+  // What Pi shows at the next start (1.5.2): its crash line, ending with its advice to run /bug.
+  fakes.mode.showWarning("pi crashed on 1/2/2026, 3:04:05 PM (boom). Run /bug to report it; the crash details are attached automatically.");
+  fakes.mode.showWarning("another warning that says pi crashed on nothing");
+  assert.deepEqual(shown, [
+    `usher code crashed on 1/2/2026, 3:04:05 PM (boom). Report it at ${ISSUES}; paste the crash details into the issue.`,
+    "another warning that says pi crashed on nothing",
+  ]);
+});
+
+test("/trust says to restart usher code, in the warning under a project that is not trusted and in the status after the decision", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  const statuses: string[] = [];
+  fakes.mode.showStatus = (message) => void statuses.push(message);
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+
+  fakes.mode.renderProjectTrustWarningIfNeeded();
+  const built = fakes.mode.chatContainer.children.map((child) => child.build?.() ?? "");
+  assert.deepEqual(built, ["This project is not trusted. Project .pi resources and packages are ignored. Use /trust to save a trust decision, then restart usher code."]);
+
+  fakes.mode.showStatus("Saved trust decision: trusted. Restart pi for this to take effect.");
+  fakes.mode.showStatus("some other status that says Restart pi");
+  assert.deepEqual(statuses, ["Saved trust decision: trusted. Restart usher code for this to take effect.", "some other status that says Restart pi"]);
+});
+
+test("/quit is described as quitting usher code", () => {
+  const commands = [
+    { name: "settings", description: "Open settings menu" },
+    { name: "quit", description: "Quit pi" },
+  ];
+  quitAsUsher(commands);
+  assert.deepEqual(commands, [
+    { name: "settings", description: "Open settings menu" },
+    { name: "quit", description: "Quit usher code" },
+  ]);
+  assert.throws(() => quitAsUsher([{ name: "settings", description: "Open settings menu" }]), /\/quit.*was not found/);
+});
+
+const REPLACED_MEMBERS = [
+  "shutdown",
+  "maybeShowInstallChangeWarning",
+  "showWarning",
+  "getCrashExtensionHint",
+  "crashReportInstructions",
+  "updateTerminalTitle",
+  "uncaughtCrash",
+  "renderProjectTrustWarningIfNeeded",
+  "showStatus",
+  "suggestBugReport",
+] as const;
+
+test("start-up fails, naming the member, when a member of Pi's interactive mode that Usher replaces is missing", () => {
+  for (const name of REPLACED_MEMBERS) {
+    const fakes = leavingFakes("file.jsonl", "id");
+    delete (fakes.mode as Record<string, unknown>)[name];
+    assert.throws(() => leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE), new RegExp(`InteractiveMode\\.${name} was not found`), name);
+  }
+  // The fields the replacements read.
+  const fieldsMissing: Array<[string, (mode: Record<string, unknown>) => void]> = [
+    ["sessionManager", (mode) => delete mode.sessionManager],
+    ["sessionManager.getSessionName", (mode) => (mode.sessionManager = { getCwd: () => "folder" })],
+    ["ui.terminal.setTitle", (mode) => (mode.ui = { terminal: {} })],
+    ["chatContainer.children", (mode) => (mode.chatContainer = {})],
+  ];
+  for (const [name, remove] of fieldsMissing) {
+    const fakes = leavingFakes("file.jsonl", "id");
+    remove(fakes.mode as unknown as Record<string, unknown>);
+    assert.throws(() => leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE), new RegExp(`InteractiveMode\\.${name.replaceAll(".", "\\.")} was not found`), name);
+  }
+});
+
+test("Pi's own texts still hold the words Usher's rewrites look for, each line built where Usher rebuilds it", async () => {
+  const pi = path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
+  const source = (file: string) => fs.readFileSync(path.join(pi, file), "utf8");
+  const { piConfigModule } = await import("../src/pi-internals.ts");
+  assert.equal((await piConfigModule()).APP_NAME, "pi", "Pi's program name, which the rewrites match as pi");
+
+  const mode = source("modes/interactive/interactive-mode.js");
+  for (const text of [
+    // getCrashExtensionHint: the account is cut where Pi's advice starts.
+    "which may be involved. Try disabling ${pronoun} with",
+    // uncaughtCrash, showWarning (the crash noted at the next start).
+    "console.error(`${APP_NAME} exiting due to uncaughtException:`)",
+    "this.showWarning(`${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`)",
+    // suggestBugReport and renderProjectTrustWarningIfNeeded: a ThemedText, whose build Usher wraps.
+    'new ThemedText(() => theme.fg("muted", `If this looks like a ${APP_NAME} bug, /bug sends a report to the developers.`)',
+    "new ThemedText(() => theme.fg(\"warning\", `This project is not trusted. Project ${CONFIG_DIR_NAME} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`)",
+    // showStatus after /trust.
+    "this.showStatus(`Saved trust decision: ${selection.trusted ? \"trusted\" : \"untrusted\"}. Restart ${APP_NAME} for this to take effect.`)",
+  ]) {
+    assert.ok(mode.includes(text), text);
+  }
+  // settingsWithoutInstallTelemetry: the toggle's id, and a list that shows its items array itself until searched.
+  assert.ok(source("modes/interactive/components/settings-selector.js").includes('id: "install-telemetry",'));
+  const tui = path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-tui")));
+  assert.match(fs.readFileSync(path.join(tui, "components/settings-list.js"), "utf8"), /this\.items = items;\s+this\.filteredItems = items;/);
+});
+
+test("Pi's interactive mode still has every member Usher replaces, and its /quit command", async () => {
+  const pi = await import("@earendil-works/pi-coding-agent");
+  const prototype = pi.InteractiveMode.prototype as unknown as Record<string, unknown>;
+  for (const name of [...REPLACED_MEMBERS, "showSettingsSelector"]) assert.equal(typeof prototype[name], "function", name);
+  const { piSlashCommandsModule } = await import("../src/pi-internals.ts");
+  const { BUILTIN_SLASH_COMMANDS } = await piSlashCommandsModule();
+  assert.ok(BUILTIN_SLASH_COMMANDS.some((command) => command.name === "quit"));
+});
+
+/** A stand-in for Pi 1.5.2's interactive mode as far as settingsWithoutInstallTelemetry reaches it: /settings shows its list. */
+function settingsFakes() {
+  const items = [
+    { id: "collapse-changelog", label: "Collapse changelog" },
+    { id: "install-telemetry", label: "Install telemetry" },
+    { id: "default-project-trust", label: "Default project trust" },
+  ];
+  const mode = {
+    editorContainer: { children: [] as object[] },
+    showSettingsSelector(this: { editorContainer: { children: object[] } }) {
+      this.editorContainer.children = [{ getSettingsList: () => ({ items, filteredItems: items }) }];
+    },
+  };
+  return { mode, items };
+}
+
+test("Pi's /settings shows no install telemetry toggle: Usher keeps it off", () => {
+  const { mode, items } = settingsFakes();
+  settingsWithoutInstallTelemetry(mode as never);
+
+  mode.showSettingsSelector();
+  assert.deepEqual(items.map((item) => item.id), ["collapse-changelog", "default-project-trust"]);
+});
+
+test("start-up fails when a member settingsWithoutInstallTelemetry reaches is missing, and /settings fails when the toggle is not found", () => {
+  for (const missing of ["showSettingsSelector", "editorContainer"] as const) {
+    const { mode } = settingsFakes();
+    delete (mode as Record<string, unknown>)[missing];
+    assert.throws(() => settingsWithoutInstallTelemetry(mode as never), new RegExp(`InteractiveMode\\.${missing}.* was not found`), missing);
+  }
+  const { mode, items } = settingsFakes();
+  items.splice(1, 1);
+  settingsWithoutInstallTelemetry(mode as never);
+  assert.throws(() => mode.showSettingsSelector(), /Install telemetry setting was not found/);
+});
+
 const CONTINUE_FIXTURE =fileURLToPath(new URL("./terminal-continue-fixture.ts", import.meta.url));
 
 test("usher code --continue shows the latest conversation and continues it in ask mode with nothing allowed; /model, /login, /resume and /import follow Usher's rules", { timeout: 300_000 }, async (t) => {
@@ -249,7 +475,7 @@ test("usher code --continue shows the latest conversation and continues it in as
     child.stdout.setEncoding("utf8").on("data", (d: string) => (output += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (output += d));
     t.after(() => child.kill("SIGKILL"));
-    const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
     assert.ok(fs.existsSync(report), `no report from the ${run} run (exit ${code}); output:\n${output}`);
     const seen = JSON.parse(fs.readFileSync(report, "utf8"));
     assert.equal(seen.failed, undefined, `${run}: ${seen.failed}\nscreen:\n${seen.screen}`);

@@ -53,6 +53,8 @@ export interface FakeMcpServer {
   releaseHolds(): void;
   /** Whether the server has received MCP `initialize`. */
   initializeReceived(): boolean;
+  /** With `readySignal`: whether the client has finished the server's handshake (initialize, tools/list). */
+  ready(): boolean;
 }
 
 /**
@@ -63,6 +65,8 @@ export interface FakeMcpServer {
  * it arrived. `resources`: the server also declares the `resources` capability. `ignoreEof`: the
  * server keeps running after its stdin closes, until it is killed. `stderrPad`: in the leak modes,
  * this many non-whitespace characters follow `secret` on its stderr line.
+ * `readySignal`: after its handshake the server pings the client, and `ready()` turns true once the
+ * client answered, so a test can wait for the client to have finished the handshake.
  */
 export function fakeMcpServer(
   options: {
@@ -73,6 +77,7 @@ export function fakeMcpServer(
     initDelayMs?: number;
     resources?: boolean;
     ignoreEof?: boolean;
+    readySignal?: boolean;
   } = {},
 ): FakeMcpServer {
   const recordFile = path.join(tempDir("mcp"), "record.jsonl");
@@ -83,6 +88,7 @@ export function fakeMcpServer(
   if (options.initDelayMs) env.push({ name: "FAKE_MCP_INIT_DELAY_MS", value: String(options.initDelayMs) });
   if (options.resources) env.push({ name: "FAKE_MCP_RESOURCES", value: "1" });
   if (options.ignoreEof) env.push({ name: "FAKE_MCP_IGNORE_EOF", value: "1" });
+  if (options.readySignal) env.push({ name: "FAKE_MCP_READY_PING", value: "1" });
   const read = (): Record<string, any>[] =>
     fs.existsSync(recordFile)
       ? fs
@@ -104,6 +110,43 @@ export function fakeMcpServer(
     holdsAnswered: () => read().filter((e) => e.event === "answered").length,
     releaseHolds: () => fs.writeFileSync(`${recordFile}.release`, ""),
     initializeReceived: () => read().some((e) => e.event === "initialize"),
+    ready: () => read().some((e) => e.event === "ready"),
+  };
+}
+
+/**
+ * An MCP start limit (`mcp.startupTimeoutMs`) for a test that holds it with `holdTimer`: a value
+ * no other timer in the process uses. Usher words it as "2 s".
+ */
+export const HELD_MCP_START_LIMIT_MS = 1_501;
+
+/**
+ * Hold the first timer this process sets for exactly `ms`: it fires when the test calls `expire()`,
+ * not when `ms` have passed. A limit set to an unusual `ms` (such as Usher's MCP start limit in a
+ * test) then expires at a point the test chooses, however fast the machine starts processes.
+ * `armed()`: whether that timer has been set. `restore()` puts the real `setTimeout` back.
+ */
+export function holdTimer(ms: number): { armed(): boolean; expire(): void; restore(): void } {
+  const realSetTimeout = globalThis.setTimeout;
+  let held: { callback: (...args: any[]) => void; args: any[]; timer: NodeJS.Timeout } | undefined;
+  globalThis.setTimeout = ((callback: (...args: any[]) => void, delay?: number, ...args: any[]) => {
+    if (held !== undefined || delay !== ms) return realSetTimeout(callback, delay, ...args);
+    // A real timer that never fires on its own, so the code under test can still clear it.
+    const timer = realSetTimeout(() => undefined, 2 ** 31 - 1).unref();
+    held = { callback, args, timer };
+    return timer;
+  }) as typeof setTimeout;
+  return {
+    armed: () => held !== undefined,
+    expire() {
+      if (!held) throw new Error(`no timer of ${ms} ms has been set`);
+      clearTimeout(held.timer);
+      held.callback(...held.args);
+    },
+    restore() {
+      globalThis.setTimeout = realSetTimeout;
+      if (held) clearTimeout(held.timer);
+    },
   };
 }
 

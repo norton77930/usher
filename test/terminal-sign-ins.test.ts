@@ -7,8 +7,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import type { AuthInteraction, LoginOptions, OAuthCredential } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import { createPiSession } from "../src/adapter.ts";
+import { codingProfile } from "../src/profile.ts";
 import { openUsherModels, signInRefusal } from "../src/sign-ins.ts";
+import { explainMissingKey } from "../src/terminal.ts";
 import { tempDir } from "./harness.ts"; // importing the harness also drops credential-like variables from this process's env
 
 process.env.PI_OFFLINE = "1";
@@ -124,6 +127,50 @@ test("a sign-in to a refused provider through the interface's runtime is refused
   assert.deepEqual(stored(), ["anthropic", "openai"]);
 });
 
+test("an API key given as a command (a value starting with !) is refused at /login with the reason; nothing is written or run", async () => {
+  const ran = path.join(piDir, "ran");
+  const probe = path.join(piDir, "probe.cjs");
+  fs.writeFileSync(probe, `require("node:fs").writeFileSync(${JSON.stringify(ran)}, ""); process.stdout.write("probe-ran");\n`);
+  const command = `!node "${probe.replaceAll("\\", "/")}"`;
+  const authFile = path.join(piDir, "auth.json");
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  const refused = (error: Error) => {
+    assert.match(error.message, /an API key stored as a command, which Usher does not run/);
+    assert.match(error.message, /Store the key itself, or set anthropic's API key environment variable/);
+    assert.ok(!error.message.includes(probe.replaceAll("\\", "/")), "the value is not echoed");
+    return true;
+  };
+
+  // The file as opening Pi's store left it (it may create an empty one): the sign-in adds nothing.
+  const snapshot = () => (fs.existsSync(authFile) ? fs.readFileSync(authFile) : undefined);
+  const opened = snapshot();
+  await assert.rejects(runtime.login("anthropic", "api_key", interaction(command)), refused);
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(snapshot(), opened, "nothing was written");
+
+  // An auth file holding another provider's key: read back byte for byte unchanged.
+  fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: "fake-openai-key-1234" } }, null, 2));
+  const before = fs.readFileSync(authFile);
+  await assert.rejects(runtime.login("anthropic", "api_key", interaction(command)), refused);
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(fs.readFileSync(authFile), before, "the auth file is unchanged");
+  assert.equal(fs.existsSync(ran), false, "the command never ran");
+});
+
+test("/login over a key stored as a command is refused and says to run usher login --replace; the stored command is left as it was", async () => {
+  const authFile = path.join(piDir, "auth.json");
+  fs.writeFileSync(authFile, JSON.stringify({ anthropic: { type: "api_key", key: "!echo usher-test-not-run" } }));
+  const before = fs.readFileSync(authFile);
+  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  await assert.rejects(runtime.login("anthropic", "api_key", interaction()), (error: Error) => {
+    assert.match(error.message, /an API key stored as a command, which Usher does not run/);
+    assert.match(error.message, /`usher login anthropic --replace`/);
+    return true;
+  });
+  await runtime.settleCredentialWrites();
+  assert.deepEqual(fs.readFileSync(authFile), before, "the auth file is unchanged");
+});
+
 test("Sign in with ChatGPT from inside the interface presents what usher login presents: Usher's name and Usher's device id", async () => {
   // Usher's device id file, as `usher login openai-chatgpt` left it.
   const usherId = "0f8e5d2c-4b7a-4c1e-9d3f-2a6b8c0e1f47";
@@ -163,4 +210,96 @@ test("the interface's model list holds only the models of usable providers", asy
   const available = runtime.getAvailableSnapshot();
   assert.ok(available.length > 0);
   assert.deepEqual([...new Set(available.map((model) => model.provider))], ["anthropic"]);
+});
+
+/** A real Pi session on anthropic's first model, as the interface builds one, over the interface's runtime. */
+async function sessionOn(models: Awaited<ReturnType<typeof openUsherModels>>) {
+  const cwd = tempDir("inside-cwd");
+  const model = models.runtime.getModels("anthropic")[0];
+  assert.ok(model, "anthropic has a model");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model }, { bind: false });
+  return { session, cwd };
+}
+
+test("a prompt to a model whose only key is stored as a command shows Usher's reason and how to replace it, not Pi's", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "!echo usher-test-not-run" } }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const { session, cwd } = await sessionOn(models);
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+
+  // Pi's own error, which is what the user saw.
+  await assert.rejects(session.prompt("Hi"), { message: /^No API key found for anthropic/ });
+
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /an API key stored as a command, which Usher does not run/);
+    assert.match(error.message, /Replace the stored command with `usher login anthropic --replace`/);
+    assert.equal(error.message.match(/--replace/g)?.length, 1, "the advice is given once, by credentialProblem");
+    assert.doesNotMatch(error.message, /No API key found|\/login|providers\.md|Add an API key/);
+    assert.ok(!error.message.includes("usher-test-not-run"), "the value is not echoed");
+    return true;
+  });
+});
+
+test("a prompt in a session with no model, whose only key is stored as a command, says how to replace it", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "!echo usher-test-not-run" } }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const cwd = tempDir("inside-cwd");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model: undefined }, { bind: false });
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /^No model is usable/);
+    assert.match(error.message, /Replace the stored command with `usher login anthropic --replace`/);
+    assert.ok(!error.message.includes("usher-test-not-run"), "the value is not echoed");
+    return true;
+  });
+});
+
+test("when Usher cannot work out why a key is missing, the error Pi raised is the one thrown", async (t) => {
+  const models = await openUsherModels({ signInsFromInside: true });
+  const { session, cwd } = await sessionOn(models);
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const piError = new Error("No API key found for anthropic: Pi's own words");
+  const failing = { model: session.model, prompt: async () => Promise.reject(piError) };
+  explainMissingKey(failing as never, models.runtime, {
+    refusedSignIns: async () => {
+      throw new Error("the auth file could not be read");
+    },
+  });
+  await assert.rejects(failing.prompt(), (error) => error === piError);
+
+  const credentialsThrow = { model: session.model, prompt: async () => Promise.reject(piError) };
+  // A runtime that fails when asked (here, one with none of Pi's methods).
+  explainMissingKey(credentialsThrow as never, {} as typeof models.runtime, models.credentials);
+  await assert.rejects(credentialsThrow.prompt(), (error) => error === piError);
+});
+
+test("a missing key with nothing stored keeps the reason Usher gives,and an error that is not about a key is left as it is", async (t) => {
+  const models = await openUsherModels({ signInsFromInside: true });
+  const { session, cwd } = await sessionOn(models);
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /No API key or login found for provider anthropic/);
+    assert.match(error.message, /Add an API key for anthropic with \/login or `usher login <provider>`/, "inside usher code, /login signs in too");
+    assert.doesNotMatch(error.message, /--replace/, "nothing stored, nothing to replace");
+    return true;
+  });
+
+  const other = { prompt: async () => Promise.reject(new Error("boom")) };
+  explainMissingKey(other as never, models.runtime, models.credentials);
+  await assert.rejects(other.prompt(), { message: "boom" });
 });

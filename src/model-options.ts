@@ -4,7 +4,7 @@
 import type * as acp from "@agentclientprotocol/sdk";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { CHATGPT_SIGN_IN, providerRefusal, signInRefusal, type RefusedSignIn } from "./sign-ins.ts";
+import { CHATGPT_SIGN_IN, providerRefusal, replaceCommand, signInRefusal, type RefusedSignIn } from "./sign-ins.ts";
 
 /** The `configId` of the model option. */
 export const MODEL_CONFIG_ID = "model";
@@ -74,13 +74,15 @@ export async function defaultModel(runtime: ModelRuntime): Promise<Model<Api> | 
  * The readable reason a prompt cannot run for lack of a credential, or undefined when it can.
  * It names the provider and says an API key or login is missing, and names the sign-ins
  * Usher does not use (`refused`, stored or from the environment) by provider and kind; it never carries a credential.
+ * `fromInside`: the prompt was sent inside `usher code`, where /login signs in too.
  */
 export async function credentialProblem(
   runtime: ModelRuntime,
   sessionModel: Model<Api> | undefined,
   refused: readonly RefusedSignIn[] = [],
+  { fromInside = false }: { fromInside?: boolean } = {},
 ): Promise<string | undefined> {
-  const login = `with \`usher login <provider>\` (or Sign in with ChatGPT: \`usher login ${CHATGPT_SIGN_IN.name}\`)`;
+  const login = `with ${fromInside ? "/login or " : ""}\`usher login <provider>\` (or Sign in with ChatGPT: \`usher login ${CHATGPT_SIGN_IN.name}\`)`;
   const model = chosenModel(sessionModel);
   if (!model) {
     // The providers that have models but no credential, in the runtime's order; not those Usher
@@ -94,10 +96,22 @@ export async function credentialProblem(
       .map((provider) => provider.id);
     const notUsed = refused.length > 0 ? ` Usher does not use these sign-ins: ${refused.map((r) => `${r.providerId} (${r.reason})`).join("; ")}.` : "";
     const named = lacking.length > 0 ? ` Providers without an API key or login: ${lacking.join(", ")}.` : "";
-    return `No model is usable: no provider has an API key or login.${notUsed} Add an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
+    // `usher login` leaves a key stored as a command in place unless --replace is given.
+    const commands = refused.flatMap((r) => (r.kind === "command-key" ? [replaceCommand(runtime, r.providerId)] : [])).filter((c) => c !== undefined);
+    const replace = commands.length > 0 ? ` Replace the stored command with ${commands.join(" or ")}, or` : "";
+    return `No model is usable: no provider has an API key or login.${notUsed}${replace} ${replace ? "add" : "Add"} an API key for a provider ${login}, or set the provider's API key environment variable, then start a new session.${named}`;
   }
   if (runtime.hasConfiguredAuth(model.provider) || (await runtime.checkAuth(model.provider)) !== undefined) return undefined;
   const own = refused.find((r) => r.providerId === model.provider);
   const notUsed = own ? ` Usher does not use ${own.reason}; an API key is needed.` : "";
-  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} Add an API key for ${model.provider} ${login}, or choose another model.`;
+  // `usher login` leaves a key stored as a command in place unless --replace is given; for a
+  // provider it does not accept, the file is the only place to replace the command.
+  const stored = refused.some((r) => r.providerId === model.provider && r.kind === "command-key");
+  const replace = stored ? replaceCommand(runtime, model.provider) : undefined;
+  const advice = !stored
+    ? `Add an API key for ${model.provider} ${login}`
+    : replace
+      ? `Replace the stored command with ${replace}`
+      : "Replace the stored command in Pi's auth file (auth.json in Pi's agent directory) with the key itself";
+  return `No API key or login found for provider ${model.provider} (model ${modelValue(model)}).${notUsed} ${advice}, or choose another model.`;
 }

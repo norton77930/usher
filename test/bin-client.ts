@@ -57,8 +57,9 @@ export function startUsher(t: TestContext, home: string, env: Record<string, str
   let running = true;
   const pending = new Map<number, { resolve: (msg: Message) => void; reject: (error: Error) => void }>();
   let stderr = "";
+  // On `close`, not `exit`: the bin's stdout and stderr can still deliver lines after it exits.
   const exited = new Promise<number | null>((resolve) =>
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       running = false;
       for (const call of pending.values()) call.reject(new Error(`the bin exited (${signal ?? code}) before replying; stderr:\n${stderr}`));
       pending.clear();

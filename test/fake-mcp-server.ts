@@ -22,6 +22,9 @@
 // - FAKE_MCP_INIT_DELAY_MS: answer `initialize` this long after it arrived. The server records
 //   `{"event":"initialize"}` when the request arrives and `{"event":"initialized"}` when it answers.
 // - FAKE_MCP_RESOURCES=1: also declare the `resources` capability (and answer `resources/list`).
+// - FAKE_MCP_READY_PING=1: after answering the first `tools/list`, send the client a `ping` and
+//   record `{"event":"ready"}` when its answer arrives. The client reads the server's lines in
+//   order, so by then it has also read the `tools/list` answer: the handshake is over on its side.
 import fs from "node:fs";
 import readline from "node:readline";
 
@@ -29,6 +32,9 @@ const recordFile = process.env.FAKE_MCP_RECORD;
 const mode = process.env.FAKE_MCP_MODE;
 const initDelayMs = Number(process.env.FAKE_MCP_INIT_DELAY_MS ?? 0);
 const withResources = process.env.FAKE_MCP_RESOURCES === "1";
+const readyPing = process.env.FAKE_MCP_READY_PING === "1";
+const READY_PING_ID = "fake-mcp-ready";
+let readyPingSent = false;
 
 function record(entry: Record<string, unknown>): void {
   if (recordFile) fs.appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
@@ -162,6 +168,12 @@ rl.on("line", (line) => {
     else answer();
   } else if (m.method === "tools/list") {
     send({ jsonrpc: "2.0", id: m.id, result: { tools } });
+    if (readyPing && !readyPingSent) {
+      readyPingSent = true;
+      send({ jsonrpc: "2.0", id: READY_PING_ID, method: "ping" });
+    }
+  } else if (m.id === READY_PING_ID && m.method === undefined) {
+    record({ event: "ready" });
   } else if (m.method === "resources/list" && withResources) {
     send({ jsonrpc: "2.0", id: m.id, result: { resources: [{ uri: "page://current", name: "Current page" }] } });
   } else if (m.method === "tools/call") {

@@ -56,7 +56,7 @@ async function withBin(env: Record<string, string>, run: (call: (method: string,
     return { cwd, stdout, stderr: () => stderr, all: () => stdout + stderr };
   } finally {
     child.stdin.end();
-    await new Promise((resolve) => child.on("exit", resolve));
+    await new Promise((resolve) => child.on("close", resolve));
     for (const dir of [home, cwd]) fs.rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -266,6 +266,85 @@ test("the per-model credential error says what Usher does not use, the same way 
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("with no model chosen, a key stored as a command is named with how to replace it for each provider `usher login` accepts, and nothing is echoed", async () => {
+  // The branch reached when the only credential is a command key (the session has Pi's placeholder
+  // model), in `usher code` and ACP alike. "usher-custom" is no provider of Usher's, so the login
+  // command would fail there: only the reason is named.
+  const piDir = piDirWith({
+    openai: { type: "api_key", key: "!echo usher-test-not-run" },
+    "usher-custom": { type: "api_key", key: "!echo usher-test-not-run-either" },
+  });
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    const { runtime, credentials } = await openUsherModels();
+    const problem = await credentialProblem(runtime, undefined, await credentials.refusedSignIns());
+    assert.match(problem ?? "", /^No model is usable: no provider has an API key or login\./);
+    assert.match(problem ?? "", /openai \(an API key stored as a command, which Usher does not run\); usher-custom \(an API key stored as a command, which Usher does not run\)/);
+    assert.match(problem ?? "", /Replace the stored command with `usher login openai --replace`/);
+    assert.doesNotMatch(problem ?? "", /usher login usher-custom/);
+    assert.equal(problem?.match(/--replace/g)?.length, 1);
+    assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("the per-model credential error for a key stored as a command says to replace it with --replace, not to add a key, and never echoes the command", async () => {
+  // The same text reaches ACP clients (adapter.ts runTurn) and the terminal (explainMissingKey).
+  const piDir = piDirWith({ anthropic: { type: "api_key", key: "!echo usher-test-not-run" } });
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    const { runtime, credentials } = await openUsherModels();
+    const model = runtime.getModel("anthropic", "claude-sonnet-5-5");
+    assert.ok(model, "an Anthropic model is in the catalog");
+    const problem = await credentialProblem(runtime, model, await credentials.refusedSignIns());
+    assert.equal(
+      problem,
+      "No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use an API key stored as a command, which Usher does not run; an API key is needed. " +
+        "Replace the stored command with `usher login anthropic --replace`, or choose another model.",
+    );
+    assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
+    fs.rmSync(piDir, { recursive: true, force: true });
+  }
+});
+
+test("the per-model credential error for a key stored as a command, at a provider `usher login` refuses, names no --replace", async () => {
+  // "usher-custom" is a provider an extension could register: it has no API key sign-in, so
+  // `usher login usher-custom --replace` would fail.
+  const piDir = piDirWith({ "usher-custom": { type: "api_key", key: "!echo usher-test-not-run" } });
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.env.PI_CODING_AGENT_DIR = piDir;
+    const { runtime, credentials } = await openUsherModels();
+    runtime.registerProvider("usher-custom", {
+      baseUrl: "http://127.0.0.1:9/v1",
+      models: [{ id: "stub", name: "Stub", api: "openai-completions", input: ["text"], reasoning: false, contextWindow: 100_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    });
+    const registered = runtime.getProvider("usher-custom")!;
+    const { login: _login, ...apiKey } = registered.auth.apiKey!;
+    runtime.registerNativeProvider({ ...registered, auth: { ...registered.auth, apiKey } });
+    assert.equal(runtime.getProvider("usher-custom")?.auth.apiKey?.login, undefined, "no API key sign-in");
+    const model = runtime.getModel("usher-custom", "stub");
+    assert.ok(model);
+    const problem = await credentialProblem(runtime, model, await credentials.refusedSignIns());
+    assert.match(problem ?? "", /Usher does not use an API key stored as a command/);
+    assert.doesNotMatch(problem ?? "", /--replace|usher login usher-custom/);
+    assert.match(problem ?? "", /Replace the stored command in Pi's auth file \(auth\.json in Pi's agent directory\) with the key itself, or choose another model\.$/);
+    assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
+  } finally {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
     fs.rmSync(piDir, { recursive: true, force: true });
   }
 });

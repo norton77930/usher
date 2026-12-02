@@ -177,9 +177,20 @@ export async function createPiSession(
   const { profile } = options;
   const { createAgentSession, DefaultResourceLoader, SettingsManager } = await loadPi();
   const settingsManager = SettingsManager.inMemory({
+    // Pi adds attribution headers (OpenRouter, NVIDIA NIM, OpenCode) while install telemetry is on;
+    // Usher sends none. Pi reads PI_TELEMETRY before this setting, so a user who sets it keeps Pi's
+    // behaviour. The User-Agent does not depend on it.
+    enableInstallTelemetry: false,
     compaction: { enabled: true, ...COMPACTION, ...options.compaction },
     retry: { enabled: true, ...RETRY, ...options.retry },
   });
+  // Pi reads the setting at each request, and its /settings (usher code) can turn it on: it stays
+  // off whatever the session's settings say (terminal.ts also hides the toggle). PI_TELEMETRY is
+  // still read first.
+  if (typeof settingsManager.getEnableInstallTelemetry !== "function") {
+    throw new Error("Pi's SettingsManager.getEnableInstallTelemetry was not found where Usher expects it.");
+  }
+  settingsManager.getEnableInstallTelemetry = () => false;
   // Pi's generated prompt is used when the loader gives no prompt of its own. An empty string, not
   // undefined, keeps the loader from looking for a prompt file on disk.
   const prompt = profile.systemPrompt;

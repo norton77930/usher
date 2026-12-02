@@ -10,7 +10,9 @@
 // - Pi's start-up network calls (model catalogues, version and package update checks, install
 //   telemetry) are off: PI_OFFLINE is set before the model runtime is created. It also stops Pi
 //   downloading fd and rg, which the user installs: Pi warns when they are not found, and Usher's
-//   notice says how to install them (terminal-search-tools.ts).
+//   notice says how to install them (terminal-search-tools.ts). Pi's attribution headers stay off
+//   whatever the session's settings say, and /settings has no install telemetry toggle
+//   (settingsWithoutInstallTelemetry).
 // - Pi's own directory (its log directory, keybindings and the other files the interface reads or
 //   writes there) is Usher's, never ~/.pi/agent. Pi's auth file stays where `usher login` writes it.
 // - Sessions live in the working directory's folder of the coding store, the first one (a new one,
@@ -20,6 +22,8 @@
 //   directory its file names (inWorkingDirectory).
 // - Pi's /login offers and starts only the sign-ins Usher uses (sign-ins.ts signInsFromInside), as
 //   Usher (sign-ins.ts USHER_SIGN_IN_IDENTITY).
+// - A prompt that Pi refuses for lack of a key fails with Usher's reason, such as an API key stored
+//   as a command, which Usher does not run (explainMissingKey), not Pi's "No API key found".
 // - Nothing names Pi's own program: on leaving, the command shown is Usher's, and only when it
 //   reopens the session left; Pi's crash messages name Usher's too (leaveAsUsher).
 import fs from "node:fs";
@@ -27,21 +31,23 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+  AgentSession,
   AgentSessionRuntime,
   AgentSessionServices,
   CreateAgentSessionRuntimeFactory,
   CreateAgentSessionRuntimeResult,
   InteractiveModeOptions,
+  ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { createPiSession, sessionFileProblem, usherOwnFolders } from "./adapter.ts";
-import { defaultModel } from "./model-options.ts";
+import { credentialProblem, defaultModel } from "./model-options.ts";
 import { usherHome } from "./paths.ts";
-import { piConfigModule } from "./pi-internals.ts";
+import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
 import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
-import { openUsherModels } from "./sign-ins.ts";
+import { openUsherModels, type RefusedSignIn } from "./sign-ins.ts";
 import { MODE_SHORTCUT, terminalControls, type HeaderFactory } from "./terminal-controls.ts";
 import { missingSearchTools, searchToolsNotice } from "./terminal-search-tools.ts";
 import { usherVersion } from "./version.ts";
@@ -73,7 +79,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   // Pi's auth file is found here, in PI_CODING_AGENT_DIR or ~/.pi/agent as for `usher login`, and
   // its path is kept by the runtime's credential store: the variable can change afterwards. Pi's
   // /login signs in through this runtime, so it offers and starts only the sign-ins Usher uses.
-  const { runtime } = await openUsherModels({ signInsFromInside: true });
+  const { runtime, credentials } = await openUsherModels({ signInsFromInside: true });
   const agentDir = path.join(usherHome(), "pi-agent");
   // Asked about even inside the working directory: Usher's home (which holds Pi's directory from
   // here on) and the sign-in file's directory, read before the variable moves.
@@ -110,6 +116,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
     const extensions = [...terminalControls(codingProfile, { workingDirectory: cwd, alwaysOutside, header, notice }), userShell];
     notice = undefined;
     const session = await createPiSession(options, runtime, cwd, extensions, { sessionManager, model }, { bind: false });
+    explainMissingKey(session, runtime, credentials);
     const services: AgentSessionServices = {
       cwd,
       agentDir,
@@ -124,10 +131,47 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   const first = await build({ cwd, agentDir, sessionManager: firstSession(pi.SessionManager, agentDir, cwd, continueLatest) });
   const host = new pi.AgentSessionRuntime(first.session, first.services, build);
   refuseBrowserImports(host, path.join(agentDir, browserProfile.sessionStore.dir));
+  // Pi's built-in command list is read when the interface is created.
+  quitAsUsher((await piSlashCommandsModule()).BUILTIN_SLASH_COMMANDS as unknown as Parameters<typeof quitAsUsher>[0]);
   const mode = new pi.InteractiveMode(host, { terminal });
   const { detectInstallChange } = await piConfigModule("detectInstallChange");
   leaveAsUsher(mode, host, { agentDir, cwd, detectInstallChange });
+  settingsWithoutInstallTelemetry(mode);
   await mode.run();
+}
+
+/**
+ * Pi answers a prompt to a model it finds no key for with "No API key found for <provider>", which
+ * points at its own /login and documentation. When Usher knows why (the only key is stored as a
+ * command, which Usher does not run, or no key exists), `session`'s prompt fails with Usher's
+ * reason (model-options.ts credentialProblem, which also says how to replace a key stored as a
+ * command, and names /login beside `usher login`) instead. Only Pi's own error is replaced, and only after Pi raised it: commands an
+ * extension handles (such as /mode) never reach Pi's key check, so they are never held up. Any
+ * other error is left as it is.
+ */
+export function explainMissingKey(
+  session: AgentSession,
+  runtime: ModelRuntime,
+  credentials: { refusedSignIns(): Promise<readonly RefusedSignIn[]> },
+): void {
+  if (typeof session.prompt !== "function") throw new Error("Pi's AgentSession.prompt was not found where Usher expects it.");
+  const prompt = session.prompt.bind(session);
+  session.prompt = async (...args: Parameters<AgentSession["prompt"]>) => {
+    try {
+      return await prompt(...args);
+    } catch (error) {
+      if (!(error instanceof Error) || !/^No API key found for /.test(error.message)) throw error;
+      // Usher's reason replaces Pi's only when it is worked out; otherwise Pi's error stands.
+      let problem: string | undefined;
+      try {
+        problem = await credentialProblem(runtime, session.model, await credentials.refusedSignIns(), { fromInside: true });
+      } catch {
+        throw error;
+      }
+      if (!problem) throw error;
+      throw new Error(problem);
+    }
+  };
 }
 
 /** What Usher prints when the user leaves the latest session of the working directory. */
@@ -148,6 +192,29 @@ interface PiLeaving {
   showWarning(message: string): void;
   getCrashExtensionHint(error: unknown): string | undefined;
   crashReportInstructions(): string;
+  updateTerminalTitle(): void;
+  uncaughtCrash(error: unknown): void;
+  showStatus(message: string): void;
+  renderProjectTrustWarningIfNeeded(): void;
+  suggestBugReport(): void;
+  sessionManager: { getCwd(): string; getSessionName(): string | undefined };
+  ui: { terminal: { setTitle(title: string): void } };
+  chatContainer: { children: object[] };
+}
+
+/** The program the user is in, in the places Pi names its own. */
+const PROGRAM_NAME = "usher code";
+const ISSUES_URL = "https://github.com/norton77930/usher/issues";
+
+/**
+ * Pi's description of its `/quit` command names Pi (`Quit pi`). `commands` is Pi's list of built-in
+ * slash commands, which the interface reads when it starts: call this before it is created. Throws
+ * when the list has no `/quit`.
+ */
+export function quitAsUsher(commands: ReadonlyArray<{ name: string; description: string }>): void {
+  const quit = commands.find((command) => command.name === "quit");
+  if (!quit) throw new Error("Pi's /quit command was not found where Usher expects it.");
+  quit.description = `Quit ${PROGRAM_NAME}`;
 }
 
 /**
@@ -165,7 +232,12 @@ interface PiLeaving {
  *   finds a change;
  * - the crash messages keep Pi's account of what failed, without the sentence naming Pi's
  *   commands (nothing is loaded from disk, so there is nothing for the user to disable), and
- *   advise starting usher code again.
+ *   advise starting usher code again and reporting at Usher's issue tracker, not Pi's /bug, with
+ *   the crash details pasted into the issue (nothing is attached automatically), as does Pi's
+ *   hint after an error that looks like a bug; the extension hint falls back to a plain sentence
+ *   when it names the word pi;
+ * - the tab title, the first line of a crash report, the crash noted at the next start and the
+ *   /trust texts name usher code where Pi names its own program (quitAsUsher does the same for /quit).
  */
 export function leaveAsUsher(
   mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>,
@@ -173,8 +245,31 @@ export function leaveAsUsher(
   { agentDir, cwd, detectInstallChange }: { agentDir: string; cwd: string; detectInstallChange: () => unknown },
 ): void {
   const pi = mode as unknown as PiLeaving;
-  for (const name of ["shutdown", "maybeShowInstallChangeWarning", "showWarning", "getCrashExtensionHint", "crashReportInstructions"] as const) {
+  const members = [
+    "shutdown",
+    "maybeShowInstallChangeWarning",
+    "showWarning",
+    "getCrashExtensionHint",
+    "crashReportInstructions",
+    "updateTerminalTitle",
+    "uncaughtCrash",
+    "showStatus",
+    "renderProjectTrustWarningIfNeeded",
+    "suggestBugReport",
+  ] as const;
+  for (const name of members) {
     if (typeof pi[name] !== "function") throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
+  }
+  // The fields the replacements read, checked as the members are: a test pins the texts they rewrite.
+  const fields: Array<[string, boolean]> = [
+    ["sessionManager", typeof pi.sessionManager === "object" && pi.sessionManager !== null],
+    ["sessionManager.getCwd", typeof pi.sessionManager?.getCwd === "function"],
+    ["sessionManager.getSessionName", typeof pi.sessionManager?.getSessionName === "function"],
+    ["ui.terminal.setTitle", typeof pi.ui?.terminal?.setTitle === "function"],
+    ["chatContainer.children", Array.isArray(pi.chatContainer?.children)],
+  ];
+  for (const [name, found] of fields) {
+    if (!found) throw new Error(`Pi's InteractiveMode.${name} was not found where Usher expects it.`);
   }
 
   // Pi ignores every shutdown after the first, so only the first says whether this is a quit.
@@ -219,10 +314,105 @@ export function leaveAsUsher(
     if (hint === undefined) return undefined;
     // Pi's hint ends with its advice to disable the extension with its own commands.
     const account = hint.slice(0, Math.max(0, hint.indexOf(" Try disabling")) || hint.length);
-    return /pi/i.test(account) ? "A loaded extension may be involved." : account;
+    return /\bpi\b/i.test(account) ? "A loaded extension may be involved." : account;
   };
   pi.crashReportInstructions = () =>
-    `To report this crash: ${host.session.sessionFile ? `${CRASH_RESUME_SAVED}, then` : `${CRASH_RESUME_UNSAVED} and`} run /bug. The crash details are attached automatically.`;
+    `To report this crash: ${host.session.sessionFile ? `${CRASH_RESUME_SAVED}, then` : `${CRASH_RESUME_UNSAVED} and`} report it at ${ISSUES_URL}. Paste the crash details into the issue; they are printed above.`;
+
+  // The tab title, as Pi sets it (its own symbol in place of the program's name).
+  pi.updateTerminalTitle = () => {
+    const folder = path.basename(pi.sessionManager.getCwd());
+    const name = pi.sessionManager.getSessionName();
+    pi.ui.terminal.setTitle(name ? `${PROGRAM_NAME} - ${name} - ${folder}` : `${PROGRAM_NAME} - ${folder}`);
+  };
+
+  // The header of a crash report goes to console.error just before Pi ends the process.
+  const uncaughtCrash = pi.uncaughtCrash.bind(mode);
+  pi.uncaughtCrash = (error) => {
+    const write = console.error;
+    console.error = (...args: unknown[]) => {
+      const [first, ...rest] = args;
+      write.call(console, typeof first === "string" ? first.replace(/^pi exiting due to uncaughtException:/, `${PROGRAM_NAME} exiting due to uncaughtException:`) : first, ...rest);
+    };
+    try {
+      return uncaughtCrash(error);
+    } finally {
+      console.error = write;
+    }
+  };
+
+  // Pi's own words, which name Pi (as the program) and its /bug. The crash line at the next start
+  // carries the crash's message; Pi sends nothing "automatically" to Usher, so the user pastes it.
+  const showWarning = pi.showWarning.bind(mode);
+  pi.showWarning = (message) =>
+    showWarning(
+      message
+        .replace(/^pi crashed on /, `${PROGRAM_NAME} crashed on `)
+        .replace(/ Run \/bug to report it; the crash details are attached automatically\./, ` Report it at ${ISSUES_URL}; paste the crash details into the issue.`),
+    );
+  // The hint after an error that looks like a bug is built when drawn (as the /trust text below).
+  // A child added without `build` is Pi's spacer, which has no text: it is left as it is. That Pi
+  // still builds each of these lines in a ThemedText (which has `build`) is pinned by a test of
+  // Pi's own source, so a Pi that drew them another way fails that test rather than showing them.
+  const suggestBugReport = pi.suggestBugReport.bind(mode);
+  pi.suggestBugReport = () => {
+    const before = pi.chatContainer.children.length;
+    suggestBugReport();
+    for (const child of pi.chatContainer.children.slice(before)) {
+      const build = (child as { build?: () => string }).build;
+      if (typeof build === "function") {
+        (child as { build: () => string }).build = () =>
+          build().replace(/If this looks like a \S+ bug, \/bug sends a report to the developers\./, `If this looks like a bug in Usher, report it at ${ISSUES_URL}.`);
+      }
+    }
+  };
+  const showStatus = pi.showStatus.bind(mode);
+  pi.showStatus = (message) => showStatus(message.startsWith("Saved trust decision:") ? restartUsher(message) : message);
+  const renderTrustWarning = pi.renderProjectTrustWarningIfNeeded.bind(mode);
+  pi.renderProjectTrustWarningIfNeeded = () => {
+    const before = pi.chatContainer.children.length;
+    renderTrustWarning();
+    // Pi builds the warning's text again at each theme change, so the text is changed where it is built.
+    for (const child of pi.chatContainer.children.slice(before)) {
+      const build = (child as { build?: () => string }).build;
+      if (typeof build === "function") (child as { build: () => string }).build = () => restartUsher(build());
+    }
+  };
+}
+
+/** The members of Pi 1.5.2's InteractiveMode (private there) that settingsWithoutInstallTelemetry reaches. */
+interface PiSettings {
+  showSettingsSelector(): void;
+  editorContainer: { children: object[] };
+}
+
+/**
+ * Pi's /settings has an "Install telemetry" toggle. Usher keeps install telemetry off whatever the
+ * session's settings say (adapter.ts createPiSession; only PI_TELEMETRY changes it), and Pi's
+ * version ping is off with PI_OFFLINE, so the toggle would change nothing while its list showed it
+ * on: it is taken out of the list each time /settings opens. Throws, at start-up, when a member
+ * reached is missing, and when /settings opens without the toggle where Usher expects it.
+ */
+export function settingsWithoutInstallTelemetry(mode: InstanceType<typeof import("@earendil-works/pi-coding-agent").InteractiveMode>): void {
+  const pi = mode as unknown as PiSettings;
+  if (typeof pi.showSettingsSelector !== "function") throw new Error("Pi's InteractiveMode.showSettingsSelector was not found where Usher expects it.");
+  if (!Array.isArray(pi.editorContainer?.children)) throw new Error("Pi's InteractiveMode.editorContainer.children was not found where Usher expects it.");
+  const showSettingsSelector = pi.showSettingsSelector.bind(mode);
+  pi.showSettingsSelector = () => {
+    showSettingsSelector();
+    // The selector is the component shown in the editor's place; its list's items are those shown
+    // (Pi's list filters a copy only once the user searches, which has not happened yet).
+    const selector = pi.editorContainer.children.find((child) => typeof (child as { getSettingsList?: unknown }).getSettingsList === "function");
+    const items = (selector as { getSettingsList(): { items?: unknown } } | undefined)?.getSettingsList().items;
+    const index = Array.isArray(items) ? items.findIndex((item: { id?: unknown }) => item?.id === "install-telemetry") : -1;
+    if (index === -1) throw new Error("Pi's Install telemetry setting was not found where Usher expects it.");
+    (items as unknown[]).splice(index, 1);
+  };
+}
+
+/** Pi's /trust texts end by telling the user to restart its program, `pi`. */
+function restartUsher(text: string): string {
+  return text.replace(/\b(restart )pi\b/i, `$1${PROGRAM_NAME}`);
 }
 
 /**

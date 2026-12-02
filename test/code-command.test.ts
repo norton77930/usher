@@ -52,7 +52,7 @@ async function usher(t: { after: (fn: () => void) => void }, args: string[], std
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
   child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-  const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  const exited = new Promise<number | null>((resolve) => child.on("close", resolve));
   child.stdin.on("error", () => undefined);
   child.stdin.end(stdin);
   const timer = setTimeout(() => child.kill(), 90_000);
