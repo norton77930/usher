@@ -1,6 +1,6 @@
 // Signing in from inside the terminal interface (Pi's /login), at the model runtime the interface
 // uses (terminal.ts: openUsherModels with signInsFromInside). Run in this process with a temporary
-// Pi directory; every account sign-in flow is replaced by a stub that records it was called, so no
+// Pi directory; every subscription sign-in flow is replaced by a stub that records it was called, so no
 // browser opens, nothing leaves the machine and no real credential is used.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -19,7 +19,7 @@ process.env.PI_OFFLINE = "1";
 const IN_A_DAY = Date.now() + 24 * 3600_000;
 const FAKE_KEY = "sk-ant-api03-usher-test-not-a-key";
 
-/** The account sign-in flows that were started, by provider. */
+/** The subscription sign-in flows that were started, by provider. */
 let flowsStarted: string[] = [];
 /** The options each started flow was given, in order. */
 let flowOptions: Array<LoginOptions | undefined> = [];
@@ -35,7 +35,7 @@ beforeEach(() => {
   usherDir = tempDir("inside-usher");
   process.env.PI_CODING_AGENT_DIR = piDir;
   process.env.USHER_HOME = usherDir;
-  // Every provider's account sign-in is a recording stub, put in place before Usher's rules apply.
+  // Every provider's subscription sign-in is a recording stub, put in place before Usher's rules apply.
   ModelRuntime.create = async (...args: Parameters<typeof create>) => {
     const runtime = await create(...args);
     for (const provider of runtime.getProviders()) {
@@ -80,7 +80,7 @@ function stored(): string[] {
   return fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8") || "{}")).sort() : [];
 }
 
-test("the interface offers account sign-in only where Usher uses it, and API keys as before", async () => {
+test("the interface offers subscription sign-in only where Usher uses it, and API keys as before", async () => {
   const { runtime } = await openUsherModels({ signInsFromInside: true });
   const providers = runtime.getProviders();
   const offered = (type: "oauth" | "api_key") =>
@@ -116,7 +116,7 @@ test("a sign-in to a refused provider through the interface's runtime is refused
     { message: /^Usher does not sign in to github-copilot:/ },
   );
   await runtime.settleCredentialWrites();
-  assert.deepEqual(flowsStarted, [], "no account sign-in flow ran");
+  assert.deepEqual(flowsStarted, [], "no subscription sign-in flow ran");
   assert.deepEqual(stored(), [], "the sign-in file holds no entry");
 
   // Sign-ins Usher uses still go through: an API key, and Sign in with ChatGPT (its stub).
