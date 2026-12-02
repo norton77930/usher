@@ -39,6 +39,9 @@ import { piAuthStorageModule, piConfigModule, piConfigValueModule, piModelRuntim
 /** The `usher login` name of OpenAI's Sign in with ChatGPT, and the Pi provider it signs in to. */
 export const CHATGPT_SIGN_IN = { name: "openai-chatgpt", providerId: "openai" } as const;
 
+/** The option of `usher login` that replaces a stored sign-in Usher does not use. */
+export const REPLACE_OPTION = "--replace";
+
 /** The name Usher introduces itself with in a sign-in (OpenAI's agent name hint). */
 export const USHER_AGENT_NAME = "Usher";
 
@@ -72,7 +75,7 @@ const REFUSED_PROVIDERS: Readonly<Record<string, string>> = {
 /** Why a provider's subscription (OAuth) sign-in is refused; other providers get the default reason. */
 const REFUSED_OAUTH: Readonly<Record<string, string>> = {
   anthropic: "a Claude Pro/Max sign-in, which Anthropic does not allow in third-party tools",
-  "openai-codex": `a Codex CLI sign-in (openai-codex); use Sign in with ChatGPT (usher login ${CHATGPT_SIGN_IN.name}) or an OpenAI API key`,
+  "openai-codex": `a Codex CLI sign-in (openai-codex); use Sign in with ChatGPT (usher login ${CHATGPT_SIGN_IN.name}; add ${REPLACE_OPTION} when a sign-in Usher does not use is stored for ${CHATGPT_SIGN_IN.providerId}) or an OpenAI API key`,
   xai: "an xAI subscription sign-in, which Usher does not offer (an xAI API key works)",
 };
 
@@ -189,9 +192,6 @@ export function providerRefusal(providerId: string): string | undefined {
 export function acceptsApiKeyLogin(runtime: ModelRuntime, providerId: string): boolean {
   return !providerRefusal(providerId) && runtime.getProvider(providerId)?.auth.apiKey?.login !== undefined;
 }
-
-/** The option of `usher login` that replaces a stored sign-in Usher does not use. */
-export const REPLACE_OPTION = "--replace";
 
 /**
  * The `usher login … --replace` command (in backticks) that replaces the sign-in stored for

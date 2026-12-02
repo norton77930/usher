@@ -122,7 +122,7 @@ test("a Claude Pro/Max, Codex CLI or GitHub Copilot login in Pi's auth.json is n
       assert.match(refused, /openai-codex \(a Codex CLI sign-in/);
       assert.match(refused, /github-copilot \(GitHub Copilot requests present Visual Studio Code/);
       // Providers Usher cannot use at all are not named as lacking an API key.
-      const [, lacking = ""] = /Providers without an API key or login: (.*)\.$/.exec(failed!.message) ?? [];
+      const [, lacking = ""] = /Providers without a sign-in: (.*)\.$/.exec(failed!.message) ?? [];
       for (const provider of ["github-copilot", "openai-codex"]) assert.ok(!lacking.split(", ").includes(provider), `${provider} in: ${lacking}`);
     });
     output = run.all();
@@ -202,9 +202,9 @@ test("with no credential at all, session/new succeeds with no model option and t
       const failed = (await call("session/prompt", { sessionId: created.sessionId, prompt: [{ type: "text", text: "Hello" }] })).error;
       assert.equal(failed?.code, -32603);
       assert.match(failed!.message, /No model is usable/);
-      assert.match(failed!.message, /API key or login/);
-      // Names the providers that lack a login, among them the common ones.
-      const [, named = ""] = /Providers without an API key or login: (.*)\.$/.exec(failed!.message) ?? [];
+      assert.match(failed!.message, /no provider has a sign-in/);
+      // Names the providers that lack a sign-in, among them the common ones.
+      const [, named = ""] = /Providers without a sign-in: (.*)\.$/.exec(failed!.message) ?? [];
       for (const provider of ["anthropic", "openai", "google"]) assert.ok(named.split(", ").includes(provider), `${provider} in: ${named}`);
       assert.equal(failed!.data?.message, failed!.message);
     });
@@ -227,7 +227,7 @@ test("an auth file that cannot be stat'ed fails session/new with an error naming
         assert.ok(failed, "session/new fails");
         assert.ok(failed.message.includes(authFile), `the file is named: ${failed.message}`);
         assert.match(failed.message, /\bEACCES\b/);
-        assert.doesNotMatch(failed.message, /No model is usable|API key or login/);
+        assert.doesNotMatch(failed.message, /No model is usable|No sign-in found/);
       },
       new URL("./auth-file-denied.ts", import.meta.url).href,
     );
@@ -330,7 +330,7 @@ test("the per-model credential error says what Usher does not use, for a stored 
   // A stored sign-in is left in place by `usher login anthropic` without --replace (#54); a token in
   // the environment is not stored, so adding a key is what succeeds.
   const sentence = (what: string, advice: string) =>
-    `No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use ${what}, ${reason}; an API key is needed. ${advice}, or choose another model.`;
+    `No sign-in found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use ${what}, ${reason}; an API key is needed. ${advice}, or choose another model.`;
   const add = "Add an API key for anthropic with `usher login <provider>` (or Sign in with ChatGPT: `usher login openai-chatgpt`)";
   try {
     process.env.PI_CODING_AGENT_DIR = piDir;
@@ -370,7 +370,7 @@ test("with no model chosen, a key stored as a command is named with how to repla
     process.env.PI_CODING_AGENT_DIR = piDir;
     const { runtime, credentials } = await openUsherModels();
     const problem = await credentialProblem(runtime, undefined, await credentials.refusedSignIns());
-    assert.match(problem ?? "", /^No model is usable: no provider has an API key or login\./);
+    assert.match(problem ?? "", /^No model is usable: no provider has a sign-in\./);
     assert.match(problem ?? "", /openai \(an API key stored as a command, which Usher does not run\); usher-custom \(an API key stored as a command, which Usher does not run\)/);
     assert.match(problem ?? "", /Replace the stored command with `usher login openai --replace`/);
     assert.doesNotMatch(problem ?? "", /usher login usher-custom/);
@@ -417,7 +417,7 @@ test("the per-model credential error for a key stored as a command says to repla
     const problem = await credentialProblem(runtime, model, await credentials.refusedSignIns());
     assert.equal(
       problem,
-      "No API key or login found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use an API key stored as a command, which Usher does not run; an API key is needed. " +
+      "No sign-in found for provider anthropic (model anthropic/claude-sonnet-5-5). Usher does not use an API key stored as a command, which Usher does not run; an API key is needed. " +
         "Replace the stored command with `usher login anthropic --replace`, or choose another model.",
     );
     assert.ok(!problem?.includes("usher-test-not-run"), "the command is not echoed");
