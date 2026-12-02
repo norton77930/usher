@@ -116,6 +116,30 @@ test("status runs no command stored as a key, shows it as not usable, and says w
   assert.ok(!run.stderr.includes(script.replaceAll("\\", "/")), "the value is not printed");
 });
 
+test("status gives the --replace advice only for a provider `usher login` accepts; a custom provider gets the reason alone", async (t) => {
+  const run = await usher(t, ["status", "--json"], {
+    openai: { type: "api_key", key: "!echo usher-test-not-run" },
+    "usher-custom": { type: "api_key", key: "!echo usher-test-not-run-either" },
+  });
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stderr, /sign-in stored for openai: an API key stored as a command, which Usher does not run\. To replace it, run `usher login openai --replace`\./);
+  assert.match(run.stderr, /sign-in stored for usher-custom: an API key stored as a command, which Usher does not run\.\n/);
+  assert.doesNotMatch(run.stderr, /usher login usher-custom/);
+  assert.ok(!run.stderr.includes("usher-test-not-run"), "the value is not printed");
+});
+
+test("a stored key that Pi's $! escape (or an environment variable) makes a literal starting with ! is usable, not a command", async (t) => {
+  const escaped = await usher(t, ["status", "--json"], { openai: { type: "api_key", key: "$!fake-key-1234" } });
+  assert.equal(escaped.code, 0, escaped.stderr);
+  assert.deepEqual(usable(JSON.parse(escaped.stdout)), ["openai"]);
+  assert.equal(escaped.stderr, "", "nothing said about a command");
+
+  const fromEnv = await usher(t, ["status", "--json"], { openai: { type: "api_key", key: "$USHER_STATUS_BANG_KEY" } }, { USHER_STATUS_BANG_KEY: "!fake-key-5678" });
+  assert.equal(fromEnv.code, 0, fromEnv.stderr);
+  assert.deepEqual(usable(JSON.parse(fromEnv.stdout)), ["openai"]);
+  assert.equal(fromEnv.stderr, "", "nothing said about a command");
+});
+
 test("status with no auth file creates none", async (t) => {
   const home = tempDir("status-nofile");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));

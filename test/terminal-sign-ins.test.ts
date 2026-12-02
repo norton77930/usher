@@ -244,7 +244,47 @@ test("a prompt to a model whose only key is stored as a command shows Usher's re
   });
 });
 
-test("a missing key with nothing stored keeps the reason Usher gives, and an error that is not about a key is left as it is", async (t) => {
+test("a prompt in a session with no model, whose only key is stored as a command, says how to replace it", async (t) => {
+  fs.writeFileSync(path.join(piDir, "auth.json"), JSON.stringify({ anthropic: { type: "api_key", key: "!echo usher-test-not-run" } }));
+  const models = await openUsherModels({ signInsFromInside: true });
+  const cwd = tempDir("inside-cwd");
+  const session = await createPiSession({ profile: codingProfile, agentDir: piDir }, models.runtime, cwd, [], { sessionManager: SessionManager.inMemory(), model: undefined }, { bind: false });
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  explainMissingKey(session, models.runtime, models.credentials);
+  await assert.rejects(session.prompt("Hi"), (error: Error) => {
+    assert.match(error.message, /^No model is usable/);
+    assert.match(error.message, /Replace the stored command with `usher login anthropic --replace`/);
+    assert.ok(!error.message.includes("usher-test-not-run"), "the value is not echoed");
+    return true;
+  });
+});
+
+test("when Usher cannot work out why a key is missing, the error Pi raised is the one thrown", async (t) => {
+  const models = await openUsherModels({ signInsFromInside: true });
+  const { session, cwd } = await sessionOn(models);
+  t.after(() => {
+    session.dispose();
+    fs.rmSync(cwd, { recursive: true, force: true });
+  });
+  const piError = new Error("No API key found for anthropic: Pi's own words");
+  const failing = { model: session.model, prompt: async () => Promise.reject(piError) };
+  explainMissingKey(failing as never, models.runtime, {
+    refusedSignIns: async () => {
+      throw new Error("the auth file could not be read");
+    },
+  });
+  await assert.rejects(failing.prompt(), (error) => error === piError);
+
+  const credentialsThrow = { model: session.model, prompt: async () => Promise.reject(piError) };
+  // A runtime that fails when asked (here, one with none of Pi's methods).
+  explainMissingKey(credentialsThrow as never, {} as typeof models.runtime, models.credentials);
+  await assert.rejects(credentialsThrow.prompt(), (error) => error === piError);
+});
+
+test("a missing key with nothing stored keeps the reason Usher gives,and an error that is not about a key is left as it is", async (t) => {
   const models = await openUsherModels({ signInsFromInside: true });
   const { session, cwd } = await sessionOn(models);
   t.after(() => {

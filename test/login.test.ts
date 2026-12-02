@@ -119,6 +119,14 @@ test("usher login refuses an API key given as a command (a value starting with !
   assert.equal(probe.ran(), false, "the command never ran");
 });
 
+test("usher login stores a typed value starting with $! as typed (Pi's escape for a literal !), not as a command", async (t) => {
+  const run = await usher(t, ["login", "openai"], "$!fake-key-1234\n");
+  assert.equal(run.code, 0, run.output);
+  assert.deepEqual(storedAuth(run.piDir).openai, { type: "api_key", key: "$!fake-key-1234" });
+  assert.match(run.output, /signed in to openai/);
+  assert.ok(!run.output.includes("fake-key-1234"), "the key is never printed");
+});
+
 test("usher login leaves an API key stored as a command in place unless --replace is given", async (t) => {
   const probe = probeCommand(t);
   const auth = JSON.stringify({ openai: { type: "api_key", key: probe.command } });

@@ -11,8 +11,8 @@ import {
   isAuthFileError,
   openUsherModels,
   providerRefusal,
-  type RefusedSignIn,
   signInRefusal,
+  type StoredCommandKey,
   storedCommandKeys,
   USHER_SIGN_IN_IDENTITY,
 } from "./sign-ins.ts";
@@ -86,7 +86,7 @@ async function code(rest: readonly string[]): Promise<number> {
 
 async function status(): Promise<number> {
   let answer: string;
-  let commandKeys: RefusedSignIn[];
+  let commandKeys: StoredCommandKey[];
   try {
     answer = JSON.stringify(await usherStatus());
     // Such a key is not usable; why is said on stderr, so the JSON keeps its shape.
@@ -98,7 +98,11 @@ async function status(): Promise<number> {
   }
   // Written directly: the bin sends console output to stderr.
   process.stdout.write(`${answer}\n`);
-  for (const refused of commandKeys) say(`usher: Usher does not use the sign-in stored for ${refused.providerId}: ${refused.reason}. To replace it, run \`usher login ${refused.providerId} ${REPLACE}\`.`);
+  // The advice only where `usher login` would accept the provider; a custom Pi provider gets the reason alone.
+  for (const refused of commandKeys) {
+    const advice = refused.replaceable ? ` To replace it, run \`usher login ${refused.providerId} ${REPLACE}\`.` : "";
+    say(`usher: Usher does not use the sign-in stored for ${refused.providerId}: ${refused.reason}.${advice}`);
+  }
   return 0;
 }
 

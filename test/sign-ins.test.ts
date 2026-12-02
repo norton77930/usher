@@ -99,7 +99,7 @@ const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not
  * Usher's store over a Pi auth file in a temporary agent directory holding `openai` as `key`, and a
  * key stored as a command whose run would leave `ran` behind (a script any shell starts with node).
  */
-async function authFileStore(t: TestContext, key: (probe: string) => string) {
+async function authFileStore(t: TestContext, key: (probe: string) => string, options: { readOnly?: boolean } = {}) {
   const agentDir = tempDir("auth-file");
   const before = process.env.PI_CODING_AGENT_DIR;
   t.after(() => {
@@ -113,7 +113,7 @@ async function authFileStore(t: TestContext, key: (probe: string) => string) {
   const authFile = path.join(agentDir, "auth.json");
   fs.writeFileSync(authFile, JSON.stringify({ openai: { type: "api_key", key: key(`!node "${probe.replaceAll("\\", "/")}"`) } }));
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  const { credentials } = await openUsherModels({ refreshOnCreate: false });
+  const { credentials } = await openUsherModels({ refreshOnCreate: false, readOnly: options.readOnly });
   return { credentials, authFile, ran: () => fs.existsSync(ran) };
 }
 
@@ -188,6 +188,48 @@ test("a value starting with ! is refused as a key stored as a command, and never
     return true;
   });
   assert.equal(await inner.read("openai"), undefined);
+});
+
+for (const readOnly of [false, true]) {
+  const how = readOnly ? "read-only (usher status)" : "writable";
+
+  test(`${how}: a key Pi's $! escape makes a literal starting with ! is a key, not a command`, async (t) => {
+    const { credentials, ran } = await authFileStore(t, () => "$!fake-key-1234", { readOnly });
+    assert.deepEqual(await credentials.read("openai"), { type: "api_key", key: "!fake-key-1234" });
+    assert.deepEqual(await credentials.refusedSignIns(), []);
+    assert.equal(await credentials.storedRefusal("openai"), undefined);
+    assert.deepEqual(await credentials.list(), [{ providerId: "openai", type: "api_key" }]);
+    assert.equal(ran(), false);
+  });
+
+  test(`${how}: an environment variable whose value starts with ! is a key, not a command`, async (t) => {
+    const before = process.env.USHER_TEST_BANG_KEY;
+    t.after(() => {
+      if (before === undefined) delete process.env.USHER_TEST_BANG_KEY;
+      else process.env.USHER_TEST_BANG_KEY = before;
+    });
+    process.env.USHER_TEST_BANG_KEY = "!fake-key-5678";
+    const { credentials } = await authFileStore(t, () => "$USHER_TEST_BANG_KEY", { readOnly });
+    assert.deepEqual(await credentials.read("openai"), { type: "api_key", key: "!fake-key-5678" });
+    assert.deepEqual(await credentials.refusedSignIns(), []);
+    assert.equal(await credentials.storedRefusal("openai"), undefined);
+  });
+
+  test(`${how}: a key stored as a command is left unresolved, refused and never run`, async (t) => {
+    const { credentials, ran } = await authFileStore(t, (command) => command, { readOnly });
+    assert.equal((await credentials.read("openai"))?.key, undefined);
+    assert.deepEqual(await credentials.refusedSignIns(), [{ providerId: "openai", reason: COMMAND_KEY_REASON }]);
+    assert.equal(await credentials.storedRefusal("openai"), COMMAND_KEY_REASON);
+    assert.equal(ran(), false);
+  });
+}
+
+test("Pi's $! escape typed as a key is stored as typed, and read back as the literal key", async (t) => {
+  const { credentials, authFile } = await authFileStore(t, () => "fake-openai-key-1234");
+  assert.deepEqual(await credentials.modify("openai", async () => ({ type: "api_key", key: "$!fake-key-1234" })), { type: "api_key", key: "$!fake-key-1234" });
+  assert.equal(JSON.parse(fs.readFileSync(authFile, "utf8")).openai.key, "$!fake-key-1234", "stored as typed, as Pi stores it");
+  assert.deepEqual(await credentials.read("openai"), { type: "api_key", key: "!fake-key-1234" });
+  assert.deepEqual(await credentials.refusedSignIns(), []);
 });
 
 test("a key stored as a command is not replaced unless allowed, and its refusal ends once it is replaced or removed", async (t) => {

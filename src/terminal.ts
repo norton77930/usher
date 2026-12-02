@@ -158,8 +158,13 @@ export function explainMissingKey(
       return await prompt(...args);
     } catch (error) {
       if (!(error instanceof Error) || !/^No API key found for /.test(error.message)) throw error;
-      const refused = await credentials.refusedSignIns();
-      const problem = await credentialProblem(runtime, session.model, refused);
+      // Usher's reason replaces Pi's only when it is worked out; otherwise Pi's error stands.
+      let problem: string | undefined;
+      try {
+        problem = await credentialProblem(runtime, session.model, await credentials.refusedSignIns());
+      } catch {
+        throw error;
+      }
       if (!problem) throw error;
       throw new Error(problem);
     }
