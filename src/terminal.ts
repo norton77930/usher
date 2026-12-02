@@ -47,12 +47,15 @@ import { usherHome } from "./paths.ts";
 import { piConfigModule, piSlashCommandsModule } from "./pi-internals.ts";
 import { browserProfile, codingProfile } from "./profile.ts";
 import { latestStoredCodingSession, newSessionDir } from "./session-store.ts";
-import { setForUsherOnly, userShellExtension } from "./shell-env.ts";
+import { findProgramsOnPathOnly, replaceForUsherOnly, userShellExtension } from "./shell-env.ts";
 import { openUsherModels, type RefusedSignIn } from "./sign-ins.ts";
 import { MODE_SHORTCUT, terminalControls, type HeaderFactory } from "./terminal-controls.ts";
 import { missingSearchTools, searchToolsNotice } from "./terminal-search-tools.ts";
 import { usherVersion } from "./version.ts";
 import { visible } from "./visible-text.ts";
+
+// Where it is defined, shell-env.ts, ACP uses it too; the tests of the terminal interface import it from here.
+export { findProgramsOnPathOnly };
 
 export interface TerminalOptions {
   /** The working directory: where `usher code` was started. */
@@ -76,8 +79,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   // Before Pi can start anything: rg, fd, git and where come from PATH, not the working directory.
   findProgramsOnPathOnly();
   // Read by Pi when the model runtime is created (no catalogue requests) and by the interface.
-  process.env.PI_OFFLINE = "1";
-  process.env.PI_SKIP_VERSION_CHECK = "1";
+  setPiStartUpVariables();
   // Pi's auth file is found here, in PI_CODING_AGENT_DIR or ~/.pi/agent as for `usher login`, and
   // its path is kept by the runtime's credential store: the variable can change afterwards. Pi's
   // /login signs in through this runtime, so it offers and starts only the sign-ins Usher uses.
@@ -86,7 +88,7 @@ export async function runTerminal({ cwd, continueLatest = false, terminal }: Ter
   // Asked about even inside the working directory: Usher's home (which holds Pi's directory from
   // here on) and the sign-in file's directory, read before the variable moves.
   const alwaysOutside = await usherOwnFolders(agentDir);
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  setPiAgentDir(agentDir);
 
   // Where Pi's grep and find tools will look for rg and fd (terminal-search-tools.ts). Pi's own
   // start-up warnings about them stay; this one says how to install them.
@@ -418,19 +420,17 @@ function restartUsher(text: string): string {
 }
 
 /**
- * From here on, a program this process starts by name alone is found on PATH only. Pi starts rg,
- * fd and fdfind (at every start and on each grep and find, rg in the folder searched), git and
- * where by name alone, with Usher's whole environment; on Windows, Node would first take a program
- * of that name from the folder it is started in, such as one the working directory holds. Node
- * (libuv) skips that folder while this process's own environment has
- * NoDefaultCurrentDirectoryInExePath, read at each start, and the programs started inherit the
- * variable. A PATH entry that is itself relative (such as `.`) is still searched. Shell commands
- * (the shell tools, `!`) do not get it when Usher set it, so a `cmd /c gradlew` or a batch file's
- * `call setenv.bat` finds its own file as in the user's terminal: the shell itself is started by
- * its full path. One the user had set already stays as it is, for the commands too.
+ * PI_OFFLINE and PI_SKIP_VERSION_CHECK, for Pi in this process. Shell commands do not get Usher's
+ * values: they get the user's own, if the user set any.
  */
-export function findProgramsOnPathOnly(): void {
-  if (process.platform === "win32") setForUsherOnly("NoDefaultCurrentDirectoryInExePath", "1");
+export function setPiStartUpVariables(): void {
+  replaceForUsherOnly("PI_OFFLINE", "1");
+  replaceForUsherOnly("PI_SKIP_VERSION_CHECK", "1");
+}
+
+/** PI_CODING_AGENT_DIR, for Pi in this process: Pi's own files go to `agentDir`. Shell commands get the user's value, if any. */
+export function setPiAgentDir(agentDir: string): void {
+  replaceForUsherOnly("PI_CODING_AGENT_DIR", agentDir);
 }
 
 /**

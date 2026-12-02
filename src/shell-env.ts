@@ -34,8 +34,17 @@ export function withoutHidden(env: NodeJS.ProcessEnv, hidden: Iterable<string>):
   return Object.fromEntries(Object.entries(env).filter(([name]) => !names.has(name.toUpperCase())));
 }
 
-/** The variables Usher set in its own environment for the programs it starts itself (setForUsherOnly). */
-const usherOnly = new Set<string>();
+/**
+ * The variables Usher set in its own environment for the programs it starts itself, each with the
+ * value it set and what the user had set before (undefined: nothing). A variable whose value is no
+ * longer the one Usher set was changed since, and is no longer Usher's.
+ */
+const usherOnly = new Map<string, { value: string; before: string | undefined }>();
+
+/** The names in `usherOnly` that still hold the value Usher set. */
+function usherOnlyNames(): string[] {
+  return [...usherOnly].filter(([name, { value }]) => process.env[name] === value).map(([name]) => name);
+}
 
 /**
  * Set `name` to `value` in Usher's environment, for the programs Usher (and Pi in it) starts, and
@@ -45,14 +54,53 @@ const usherOnly = new Set<string>();
 export function setForUsherOnly(name: string, value: string): void {
   if (process.env[name] !== undefined) return;
   process.env[name] = value;
-  usherOnly.add(name);
+  usherOnly.set(name, { value, before: undefined });
+}
+
+/**
+ * Set `name` to `value` in Usher's environment, for the programs Usher (and Pi in it) starts, as
+ * setForUsherOnly does, but over a value the user had set before: Usher's own Pi needs its value,
+ * and the shell commands get the user's (or none, when the user set none).
+ */
+export function replaceForUsherOnly(name: string, value: string): void {
+  const known = usherOnly.get(name);
+  // Called again while the value is still Usher's own: what the user had set is the first value.
+  const before = known && process.env[name] === known.value ? known.before : process.env[name];
+  process.env[name] = value;
+  usherOnly.set(name, { value, before });
+}
+
+/**
+ * `env` as the shell commands get it: without the hidden variables (and the names Usher set for
+ * itself only), and with the user's own value of those Usher replaced (replaceForUsherOnly).
+ */
+function commandEnv(env: NodeJS.ProcessEnv, hidden: HiddenNames): NodeJS.ProcessEnv {
+  const users = [...usherOnly].filter(([name, { value, before }]) => before !== undefined && process.env[name] === value).map(([name, { before }]) => [name, before!]);
+  return { ...withoutHidden(env, hidden()), ...Object.fromEntries(users) };
+}
+
+/**
+ * From here on, a program this process starts by name alone is found on PATH only. Pi starts rg,
+ * fd and fdfind (at every start and on each grep and find, rg in the folder searched), git and
+ * where by name alone, with Usher's whole environment; so do MCP servers started by their command.
+ * On Windows, Node would first take a program of that name from the folder it is started in, such
+ * as one the working directory holds. Node (libuv) skips that folder while this process's own
+ * environment has NoDefaultCurrentDirectoryInExePath, read at each start, and the programs started
+ * inherit the variable. A PATH entry that is itself relative (such as `.`) is still searched. Shell
+ * commands (the shell tools, `!`) do not get it when Usher set it, so a `cmd /c gradlew` or a batch
+ * file's `call setenv.bat` finds its own file as in the user's terminal: the shell itself is
+ * started by its full path. One the user had set already stays as it is, for the commands too.
+ * Called where Usher starts serving: the terminal interface (terminal.ts) and ACP (adapter.ts).
+ */
+export function findProgramsOnPathOnly(): void {
+  if (process.platform === "win32") setForUsherOnly("NoDefaultCurrentDirectoryInExePath", "1");
 }
 
 /** The hidden variables of `modelRuntime`'s shell commands (HiddenNames), read when called. */
 async function hiddenNames(modelRuntime: ModelRuntime): Promise<HiddenNames> {
   const { findEnvKeys } = await import("@earendil-works/pi-ai/compat");
   // Read when each command starts, so a variable set later is hidden too.
-  return () => [...modelRuntime.getProviders().flatMap((provider) => findEnvKeys(provider.id) ?? []), ...BEDROCK_CREDENTIALS, ...NOT_INHERITED, ...usherOnly];
+  return () => [...modelRuntime.getProviders().flatMap((provider) => findEnvKeys(provider.id) ?? []), ...BEDROCK_CREDENTIALS, ...NOT_INHERITED, ...usherOnlyNames()];
 }
 
 /**
@@ -66,7 +114,7 @@ export async function userShellExtension(modelRuntime: ModelRuntime, shellOption
     pi.on("user_bash", () => {
       return {
         operations: {
-          exec: (command, cwd, options) => local.exec(command, cwd, { ...options, env: withoutHidden(options.env ?? process.env, hidden()) }),
+          exec: (command, cwd, options) => local.exec(command, cwd, { ...options, env: commandEnv(options.env ?? process.env, hidden) }),
         },
       };
     });
@@ -90,7 +138,7 @@ export async function shellTools(
     powerShellOperations(),
   ]);
   // Pi applies the hook in the tool itself, before it hands the command to the operations.
-  const spawnHook = <T extends { env: NodeJS.ProcessEnv }>(context: T): T => ({ ...context, env: withoutHidden(context.env, hidden()) });
+  const spawnHook = <T extends { env: NodeJS.ProcessEnv }>(context: T): T => ({ ...context, env: commandEnv(context.env, hidden) });
   // Pi's definitions are typed for their own parameters; a session holds them as ToolDefinition.
   return [
     createBashToolDefinition(cwd, { ...shellOptions, spawnHook, operations: bash }) as unknown as ToolDefinition,
