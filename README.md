@@ -71,7 +71,7 @@ The key is never taken from the command line. `login` stores it in Pi's auth fil
 
 A model request that fails with a temporary provider error (rate limit, overload, a 5xx status, a dropped stream) is sent again after 2 s, 4 s and 8 s, so a turn waits at most 14 s per model request before the error reaches the client. Other errors fail the turn at once, as before. The retry happens between model requests: a tool call that already ran is not run again and its permission is not asked again, and a tool call in the failed reply never runs. `session/cancel` during the wait ends the turn as `cancelled` at once. If the failed reply had already shown text, a short note follows it before the retried reply; the client cannot take back text it has shown.
 
-When a conversation comes within 16 384 tokens of the model's context window, Usher asks the model for a summary of the older part, and from then on the model sees the summary and about the last 20 000 tokens. This is checked at the end of a turn, before a prompt's first model request, and between the tool rounds of a turn. The prompt response waits for the summary; `session/cancel` stops it, and the next turn compacts first instead. The summary is never sent to the client. A reply cut at a length limit below the model's maximum (the request was clamped to the room left in the context) is compacted for and retried once, with the same note; when there is nothing to compact, the turn ends as `max_tokens`, and the cut reply stays on screen and in `session/load` but is no longer part of what the model sees. The session file keeps every message, and `session/load` replays all of them (text, and a user's pictures), not the summary; a reply that a retry replaced with text is not replayed, and one whose retry failed or was cancelled before any text is.
+When a session comes within 16 384 tokens of the model's context window, Usher asks the model for a summary of the older part, and from then on the model sees the summary and about the last 20 000 tokens. This is checked at the end of a turn, before a prompt's first model request, and between the tool rounds of a turn. The prompt response waits for the summary; `session/cancel` stops it, and the next turn compacts first instead. The summary is never sent to the client. A reply cut at a length limit below the model's maximum (the request was clamped to the room left in the context) is compacted for and retried once, with the same note; when there is nothing to compact, the turn ends as `max_tokens`, and the cut reply stays on screen and in `session/load` but is no longer part of what the model sees. The session file keeps every message, and `session/load` replays all of them (text, and a user's pictures), not the summary; a reply that a retry replaced with text is not replayed, and one whose retry failed or was cancelled before any text is.
 
 ## Pictures in a prompt
 
@@ -91,7 +91,7 @@ TEXT
 
 ## Programming in a terminal: `usher code`
 
-`usher code` opens the terminal interface: a conversation with the coding profile, which can read, search, edit and write files and run shell commands. It uses the same sign-ins and models as the browser profile. Only Windows was verified; macOS and Linux were not.
+`usher code` opens the terminal interface: a session with the coding profile, which can read, search, edit and write files and run shell commands. It uses the same sign-ins and models as the browser profile. Only Windows was verified; macOS and Linux were not.
 
 ### Starting it
 
@@ -162,14 +162,14 @@ An instruction file cannot change the mode or skip, grant or answer a permission
 
 ### Signing in
 
-The rules of [Credentials](#credentials) apply inside too. `/login` offers the API-key sign-in of each provider and, as the only account sign-in, OpenAI's Sign in with ChatGPT, which identifies itself as Usher, as `usher login openai-chatgpt` does. Other account sign-ins (Claude Pro/Max, the Codex CLI sign-in and the rest) are not offered, and a sign-in to GitHub Copilot ends at once in Usher's refusal. A sign-in from inside is stored in Pi's auth file, where `usher login` stores it. `/logout` removes a sign-in from that file, which other tools share.
+The rules of [Credentials](#credentials) apply inside too. `/login` offers the API-key sign-in of each provider and, as the only OAuth sign-in, OpenAI's Sign in with ChatGPT, which identifies itself as Usher, as `usher login openai-chatgpt` does. Other OAuth sign-ins (Claude Pro/Max, the Codex CLI sign-in and the rest) are not offered, and a sign-in to GitHub Copilot ends at once in Usher's refusal. A sign-in from inside is stored in Pi's auth file, where `usher login` stores it. `/logout` removes a sign-in from that file, which other tools share.
 
 ### Pi's commands
 
-Pi's own slash commands are available; type `/` to list them. Two of them can send a conversation away:
+Pi's own slash commands are available; type `/` to list them. Two of them can send a session away:
 
-- `/share` uploads the conversation: as a Radius artifact when Pi has a Radius sign-in to use, otherwise as a secret GitHub gist through the GitHub CLI (`gh`), when it is installed and signed in. Anyone with a gist's address can read it. Usher does not stop it.
-- `/bug` offers to send a report, which can include the conversation, to the Pi developers. Under Usher that upload is refused (Pi says it needs online mode); its "Export as Zip" choice writes the report to a local file instead. If you ask it for a summary in place of the transcript, the transcript goes to the current model's provider to write it.
+- `/share` uploads the session: as a Radius artifact when Pi has a Radius sign-in to use, otherwise as a secret GitHub gist through the GitHub CLI (`gh`), when it is installed and signed in. Anyone with a gist's address can read it. Usher does not stop it.
+- `/bug` offers to send a report, which can include the session, to the Pi developers. Under Usher that upload is refused (Pi says it needs online mode); its "Export as Zip" choice writes the report to a local file instead. If you ask it for a summary in place of the transcript, the transcript goes to the current model's provider to write it.
 
 `/resume` lists only the coding sessions of the working directory. `/import` refuses a session of the browser profile.
 
