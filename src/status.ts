@@ -2,8 +2,9 @@
 // decides whether to offer Usher before starting it. Offline and quick: it reads Pi's auth file
 // and the providers' environment variables through Pi, after the sign-in rule (sign-ins.ts), and
 // makes no network call (no model catalogue fetch, no OAuth refresh). The auth file is read only:
-// no lock, no file created, and a key stored as a command (`!…`) is not run but counts as
-// configured. Provider ids only, never a credential value.
+// no lock, no file created, and a key stored as a command (`!…`) is neither run nor counted: it is
+// a sign-in Usher does not use, so its provider is not usable (cli.ts says why). Provider ids only,
+// never a credential value.
 import { openUsherModels } from "./sign-ins.ts";
 
 /** What `usher status --json` prints. `version` changes only with an incompatible shape. */

@@ -123,7 +123,7 @@ export function signInRefusal(providerId: string, type: string): string | undefi
 }
 
 /** Why Usher does not use an API key stored as a command (`!…`), and leaves it unresolved. */
-const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not run";
+export const COMMAND_KEY_REASON = "an API key stored as a command, which Usher does not run";
 
 /**
  * Whether `value` is an API key Pi would take as a command and run to get the key: a value starting
@@ -235,7 +235,7 @@ export class UsherCredentialStore implements CredentialStore {
         const refusal = next && credentialRefusal(providerId, next);
         if (refusal) throw new Error(`Usher does not store ${refusal}.`);
         const held = next && current && !this.replaceable.has(providerId) ? credentialRefusal(providerId, current) : undefined;
-        if (held) throw new Error(`Usher does not replace the sign-in stored for ${providerId} (${held}): it belongs to another tool.`);
+        if (held) throw new Error(`Usher does not replace the sign-in stored for ${providerId} (${held}): it belongs to another tool. To replace it, run \`usher login ${providerId} --replace\`.`);
         return next;
       },
       options,

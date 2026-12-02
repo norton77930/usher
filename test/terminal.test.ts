@@ -156,6 +156,10 @@ function leavingFakes(sessionFile: string | undefined, id: string) {
       this.chatContainer.children.push({ build: () => "This project is not trusted. Project .pi resources and packages are ignored. Use /trust to save a trust decision, then restart pi." });
     },
     showStatus: (_message: string) => {},
+    // Pi 1.5.2's hint after an error that looks like a bug: a themed line, built when it is drawn.
+    suggestBugReport(this: { chatContainer: { children: Array<{ build?: () => string }> } }) {
+      this.chatContainer.children.push({ build: () => "\x1b[2mIf this looks like a pi bug, /bug sends a report to the developers.\x1b[0m" });
+    },
   };
   const sessionManager = { getSessionFile: () => sessionFile, getSessionId: () => id, isPersisted: () => persisted };
   const host = { dispose: async () => {}, session: { sessionManager, sessionFile } };
@@ -260,7 +264,17 @@ test("the crash advice points at Usher's issue tracker, not Pi's /bug", () => {
     const advice = fakes.mode.crashReportInstructions();
     assert.match(advice, new RegExp(`report it at ${ISSUES.replaceAll(".", "\\.")}`), advice);
     assert.doesNotMatch(advice, /\/bug/, advice);
+    assert.match(advice, /paste the crash details into the issue/i, advice);
+    assert.doesNotMatch(advice, /attached automatically/, advice);
   }
+});
+
+test("Pi's hint after an error that looks like a bug points at Usher's issue tracker, not /bug, and keeps Pi's styling", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+  fakes.mode.suggestBugReport();
+  const built = fakes.mode.chatContainer.children.map((child) => child.build?.() ?? "");
+  assert.deepEqual(built, [`\x1b[2mIf this looks like a bug in Usher, report it at ${ISSUES}.\x1b[0m`]);
 });
 
 test("the crash hint of an extension is cut only for the word pi, not for a name that holds pi", () => {
@@ -306,7 +320,7 @@ test("the crash header lines name usher code, the rest of Pi's text is kept", ()
   fakes.mode.showWarning("pi crashed on 1/2/2026, 3:04:05 PM (boom). Run /bug to report it; the crash details are attached automatically.");
   fakes.mode.showWarning("another warning that says pi crashed on nothing");
   assert.deepEqual(shown, [
-    `usher code crashed on 1/2/2026, 3:04:05 PM (boom). Report it at ${ISSUES}; the crash details are attached automatically.`,
+    `usher code crashed on 1/2/2026, 3:04:05 PM (boom). Report it at ${ISSUES}; paste the crash details into the issue.`,
     "another warning that says pi crashed on nothing",
   ]);
 });
@@ -349,6 +363,7 @@ const REPLACED_MEMBERS = [
   "uncaughtCrash",
   "renderProjectTrustWarningIfNeeded",
   "showStatus",
+  "suggestBugReport",
 ] as const;
 
 test("start-up fails, naming the member, when a member of Pi's interactive mode that Usher replaces is missing", () => {
