@@ -325,8 +325,9 @@ export class UsherCredentialStore implements CredentialStore {
    * Pi's delete (its /logout). A refused credential belongs to another tool and is not removed
    * unless `allowReplacing` was called, as modify does not replace it. Over Pi's auth file the
    * entry is checked and deleted under one hold of Pi's lock (deleteChecked), so a refused entry
-   * another tool stores meanwhile is never deleted unchecked. A store with no deleteChecked (one of
-   * this process only) is checked under its lock first, then deleted.
+   * another tool stores meanwhile is never deleted unchecked. A store with no deleteChecked (one
+   * of this process only, or Pi's read-only one, whose modify refuses it) is checked under its lock
+   * first, then deleted.
    */
   async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
     if (this.replaceable.has(providerId)) return this.inner.delete(providerId, options);
@@ -381,10 +382,20 @@ export class UsherCredentialStore implements CredentialStore {
 /** A store's reads, without its writes. */
 type CredentialReads = Pick<CredentialStore, "read" | "list">;
 
+/**
+ * Under one hold of Pi's auth-file lock: read the entry stored for `providerId` (as stored, not
+ * resolved), run `check` on it, which throws to keep it, then delete it.
+ */
+type CheckedDelete = (providerId: string, check: (stored: Credential | undefined) => void, options?: AuthOperationOptions) => Promise<void>;
+
+/** A store's writes, without its reads; `deleteChecked` where the store can (a writable auth file). */
+type CredentialWrites = Pick<CredentialStore, "modify" | "delete"> & { deleteChecked?: CheckedDelete };
+
 /** A store that can answer several reads from one load of Pi's auth file (`snapshot`). */
-interface SnapshotCredentialStore extends CheckedDeleteStore {
+interface SnapshotCredentialStore extends CredentialStore {
   /** Reads answered from the file as one load finds it: at most one wait on Pi's lock, then none. */
   snapshot(options?: AuthOperationOptions): Promise<CredentialReads>;
+  deleteChecked?: CheckedDelete;
 }
 
 function hasSnapshots(store: CredentialStore): store is SnapshotCredentialStore {
@@ -393,11 +404,7 @@ function hasSnapshots(store: CredentialStore): store is SnapshotCredentialStore 
 
 /** A store that can check an entry and delete it under one hold of Pi's lock (`deleteChecked`). */
 interface CheckedDeleteStore extends CredentialStore {
-  /**
-   * Under one hold of Pi's auth-file lock: read the entry stored for `providerId` (as stored, not
-   * resolved), run `check` on it, which throws to keep it, then delete it.
-   */
-  deleteChecked(providerId: string, check: (stored: Credential | undefined) => void, options?: AuthOperationOptions): Promise<void>;
+  deleteChecked: CheckedDelete;
 }
 
 function hasCheckedDelete(store: CredentialStore): store is CheckedDeleteStore {
@@ -440,7 +447,7 @@ function withoutFileText(store: SnapshotCredentialStore): SnapshotCredentialStor
     snapshot: async (options) => guardedReads(await guard(() => store.snapshot(options))),
     modify: (providerId, fn, options) => guard(() => store.modify(providerId, fn, options)),
     delete: (providerId, options) => guard(() => store.delete(providerId, options)),
-    deleteChecked: (providerId, check, options) => guard(() => store.deleteChecked(providerId, check, options)),
+    ...(store.deleteChecked && { deleteChecked: (providerId, check, options) => guard(() => store.deleteChecked!(providerId, check, options)) }),
   };
 }
 
@@ -524,13 +531,10 @@ async function piAuthStorage(authPath: string, readOnly: boolean, notes: Refusal
       },
       forget: () => undefined,
     };
-    // Pi's read-only store refuses every delete, so its checked delete is its delete.
-    const readOnly: CheckedDeleteStore = {
-      read: (providerId, options) => storage.read(providerId, options),
-      list: (options) => storage.list(options),
+    // Pi's read-only store refuses every write and delete; it has no checked delete.
+    const readOnly: CredentialWrites = {
       modify: (providerId, fn, options) => storage.modify(providerId, fn, options),
       delete: (providerId, options) => storage.delete(providerId, options),
-      deleteChecked: (providerId, _check, options) => storage.delete(providerId, options),
     };
     return withoutFileText(withoutCommandKeys(readOnly, stored, values, notes));
   }
@@ -539,10 +543,8 @@ async function piAuthStorage(authPath: string, readOnly: boolean, notes: Refusal
   const stored = authFileReader(backend, authPath);
   let writable: CredentialStore | undefined;
   const opened = () => (writable ??= AuthStorage.create(authPath));
-  // Only modify and delete reach it (withoutCommandKeys answers the reads).
-  const store: CheckedDeleteStore = {
-    read: (providerId, options) => opened().read(providerId, options),
-    list: (options) => opened().list(options),
+  // Only the writes: withoutCommandKeys answers the reads.
+  const store: CredentialWrites = {
     modify: (providerId, fn, options) => opened().modify(providerId, fn, options),
     delete: (providerId, options) => opened().delete(providerId, options),
     // AuthStorage's delete (its parse of the file and its write), with `check` under the same hold of Pi's lock.
@@ -570,7 +572,7 @@ interface RefusalNotes {
 }
 
 /**
- * `store`, Pi's writable auth-file store, whose `read` is never called. Pi's read runs an API key
+ * A store over Pi's auth file: the writes of Pi's store (`store`), the reads answered here. Pi's read runs an API key
  * stored as a command (`!…`) to get the key, in a shell it finds then (on Windows possibly one in
  * the working directory), and when the file cannot be read it does so from its last snapshot of it.
  * Usher does not run such a key at all, so `read` is answered here from the credentials as the file
@@ -583,7 +585,7 @@ interface RefusalNotes {
  * Pi's; after a write, the next read loads the file again, as Pi's.
  */
 function withoutCommandKeys(
-  store: CheckedDeleteStore,
+  store: CredentialWrites,
   stored: AuthFileReader,
   values: ConfigValues,
   notes: RefusalNotes,
@@ -631,7 +633,7 @@ function withoutCommandKeys(
     snapshot: loaded,
     modify: (providerId, fn, options) => written(store.modify(providerId, fn, options)),
     delete: (providerId, options) => written(store.delete(providerId, options)),
-    deleteChecked: (providerId, check, options) => written(store.deleteChecked(providerId, check, options)),
+    ...(store.deleteChecked && { deleteChecked: (providerId, check, options) => written(store.deleteChecked!(providerId, check, options)) }),
   };
 }
 
