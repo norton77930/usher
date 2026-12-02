@@ -3,6 +3,7 @@
 // directory, and a temporary Pi agent directory, and asserts on marker texts only: the temporary
 // folder's own real ancestors may hold instruction files on this machine.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -88,6 +89,62 @@ test("a coding session does not give the model the context file in Pi's agent di
   });
 
   const system = await systemPromptSeen(codingProfile, where);
+
+  assert.match(system, /MARKER-CWD-AGENTS/);
+  assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);
+});
+
+/**
+ * A link at `link` to the folder `target`: a symbolic link, or on Windows, where creating one may
+ * need a privilege the test lacks, a junction (which Windows follows the same way).
+ */
+function linkFolder(target: string, link: string): void {
+  try {
+    fs.symlinkSync(target, link, "dir");
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+    fs.symlinkSync(target, link, "junction");
+  }
+}
+
+/** The 8.3 short form of the existing path `p`, as cmd.exe reports it (the long form where a part has no short name). */
+function shortPath(p: string): string {
+  const command = `"for %I in ("${fs.realpathSync.native(p)}") do @echo %~sI"`;
+  return spawnSync("cmd.exe", ["/d", "/s", "/c", command], { encoding: "utf8", windowsVerbatimArguments: true }).stdout.trim();
+}
+
+/** A working directory `work` inside an agent directory, each holding an AGENTS.md marker. */
+function workingDirectoryInsideAgentDir() {
+  const agentDir = fs.realpathSync.native(tempDir("agent"));
+  dirs.push(agentDir);
+  const cwd = path.join(agentDir, "work");
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(cwd, "AGENTS.md"), "MARKER-CWD-AGENTS");
+  fs.writeFileSync(path.join(agentDir, "AGENTS.md"), "MARKER-AGENT-DIR-AGENTS");
+  return { cwd, agentDir };
+}
+
+test("Pi's agent directory named through a link is still Pi's: its context file stays out when it holds the working directory", async () => {
+  const { cwd, agentDir } = workingDirectoryInsideAgentDir();
+  const link = path.join(fs.realpathSync.native(tempDir("link-parent")), "agent-link");
+  dirs.push(path.dirname(link));
+  linkFolder(agentDir, link);
+
+  const system = await systemPromptSeen(codingProfile, { cwd, agentDir: link });
+
+  assert.match(system, /MARKER-CWD-AGENTS/);
+  assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);
+});
+
+test("on Windows, Pi's agent directory named by its 8.3 short name is still Pi's", { skip: process.platform !== "win32" && "8.3 short names are Windows'" }, async (t) => {
+  const { cwd, agentDir } = workingDirectoryInsideAgentDir();
+  const short = shortPath(agentDir);
+  if (short === agentDir) {
+    t.skip("no 8.3 short name differs from the long name here (8.3 names may be off on this volume)");
+    return;
+  }
+
+  const system = await systemPromptSeen(codingProfile, { cwd, agentDir: short });
 
   assert.match(system, /MARKER-CWD-AGENTS/);
   assert.doesNotMatch(system, /MARKER-AGENT-DIR-AGENTS/);
