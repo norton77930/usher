@@ -85,7 +85,11 @@ export async function credentialProblem(
   refused: readonly RefusedSignIn[] = [],
   { fromInside = false }: { fromInside?: boolean } = {},
 ): Promise<string | undefined> {
-  const login = `with ${fromInside ? "/login or " : ""}\`usher login <provider>\` (or Sign in with ChatGPT: \`usher login ${CHATGPT_SIGN_IN.name}\`)`;
+  // While Pi's auth file holds a refused entry for Sign in with ChatGPT's provider, the plain
+  // command is refused ("Usher will not replace it"): name the one that replaces it, or none.
+  const chatgptHeld = refused.some((r) => r.providerId === CHATGPT_SIGN_IN.providerId && r.kind !== "not-allowed");
+  const chatgpt = chatgptHeld ? replaceCommand(runtime, CHATGPT_SIGN_IN.providerId, CHATGPT_SIGN_IN.name) : `\`usher login ${CHATGPT_SIGN_IN.name}\``;
+  const login = `with ${fromInside ? "/login or " : ""}\`usher login <provider>\`${chatgpt ? ` (or Sign in with ChatGPT: ${chatgpt})` : ""}`;
   const model = chosenModel(sessionModel);
   if (!model) {
     // The providers that have models but no credential, in the runtime's order; not those Usher
