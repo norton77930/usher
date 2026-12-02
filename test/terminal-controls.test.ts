@@ -156,7 +156,19 @@ test("the mode starts at ask in the footer, /mode changes it with or without an 
   assert.equal(mode(), "mode: auto-edit", "an unknown mode changes nothing");
   assert.equal(shown.notes.at(-1)?.type, "error");
 
+  // Alt+M moves between ask and auto-edit only: it never reaches full-auto.
   session.shortcuts.get(MODE_SHORTCUT).handler(ctx);
+  assert.equal(mode(), "mode: ask");
+  session.shortcuts.get(MODE_SHORTCUT).handler(ctx);
+  assert.equal(mode(), "mode: auto-edit");
+  session.shortcuts.get(MODE_SHORTCUT).handler(ctx);
+  assert.equal(mode(), "mode: ask");
+  session.shortcuts.get(MODE_SHORTCUT).handler(ctx);
+  session.shortcuts.get(MODE_SHORTCUT).handler(ctx);
+  assert.equal(mode(), "mode: ask", "two more presses come back to ask, never through full-auto");
+
+  // Choosing full-auto still works, by name; Alt+M then leaves it for ask.
+  await session.commands.get("mode").handler("full-auto", ctx);
   assert.equal(mode(), "mode: full-auto");
   session.shortcuts.get(MODE_SHORTCUT).handler(ctx);
   assert.equal(mode(), "mode: ask");
@@ -174,4 +186,22 @@ test("the mode starts at ask in the footer, /mode changes it with or without an 
     ["ask (current)", "auto-edit", "full-auto"],
   );
   assert.equal(mode(), "mode: auto-edit");
+
+  // The menu reaches full-auto too, with no further question.
+  ui.select = async (_title: string, options: string[]) => options.find((option) => option.startsWith("full-auto"));
+  await session.commands.get("mode").handler("", ctx);
+  assert.equal(mode(), "mode: full-auto");
+});
+
+test("a path, command or tool input holding a bidi control is shown with a visible escape in the permission menu", async () => {
+  const bidi = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f";
+  const escaped = "\\u202a\\u202b\\u202c\\u202d\\u202e\\u2066\\u2067\\u2068\\u2069\\u200e\\u200f";
+  const choices = ["allow-once", "reject"] as unknown as PermissionChoice[];
+  for (const input of [{ command: `echo ${bidi}` }, { path: `/tmp/a${bidi}.txt` }, { other: `x${bidi}` }]) {
+    const { ui, shown } = fakeInterface();
+    await terminalAsker(ui)({ call: { id: "c", toolName: "tool", input }, choices }, new AbortController().signal);
+    const title = shown.menus[0].title;
+    assert.ok(title.includes(escaped), title);
+    assert.doesNotMatch(title, /[\u202a-\u202e\u2066-\u2069\u200e\u200f]/);
+  }
 });

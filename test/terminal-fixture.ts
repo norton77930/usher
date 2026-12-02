@@ -111,7 +111,10 @@ try {
   seen.afterCancel = { file: fs.existsSync(notes) ? read() : "deleted", pendingResponses: faux.getPendingResponseCount() };
 
   since = terminal.mark();
-  await terminal.keys(KEY.altM);
+  await terminal.keys(KEY.altM); // from auto-edit the shortcut goes back to ask, never to full auto
+  await terminal.waitFor("mode: ask", since);
+  since = terminal.mark();
+  await terminal.command("/mode full-auto");
   await terminal.waitFor("mode: full-auto", since);
   since = terminal.mark();
   await terminal.submit("turn three");

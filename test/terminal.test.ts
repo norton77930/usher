@@ -329,6 +329,18 @@ test("the terminal tab title names usher code and the folder (and the session's 
   assert.deepEqual(titles, ["usher code - folder", "usher code - my session - folder"]);
 });
 
+test("the tab title shows a bidi control in the folder or the session's name as a visible escape", () => {
+  const fakes = leavingFakes("file.jsonl", "id");
+  const titles: string[] = [];
+  fakes.mode.ui.terminal.setTitle = (title) => void titles.push(title);
+  fakes.mode.sessionManager.getCwd = () => path.join("some", "fol\u202eder");
+  leaveAsUsher(fakes.mode as never, fakes.host as never, NO_INSTALL_CHANGE);
+  fakes.mode.updateTerminalTitle();
+  fakes.mode.sessionManager.getSessionName = () => "na\u2066me\u200f";
+  fakes.mode.updateTerminalTitle();
+  assert.deepEqual(titles, ["usher code - fol\\u202eder", "usher code - na\\u2066me\\u200f - fol\\u202eder"]);
+});
+
 test("the crash header lines name usher code, the rest of Pi's text is kept", () => {
   const fakes = leavingFakes("file.jsonl", "id");
   const shown: string[] = [];

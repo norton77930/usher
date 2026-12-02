@@ -52,6 +52,7 @@ import { openUsherModels, type RefusedSignIn } from "./sign-ins.ts";
 import { MODE_SHORTCUT, terminalControls, type HeaderFactory } from "./terminal-controls.ts";
 import { missingSearchTools, searchToolsNotice } from "./terminal-search-tools.ts";
 import { usherVersion } from "./version.ts";
+import { visible } from "./visible-text.ts";
 
 // Where it is defined, shell-env.ts, ACP uses it too; the tests of the terminal interface import it from here.
 export { findProgramsOnPathOnly };
@@ -324,9 +325,9 @@ export function leaveAsUsher(
 
   // The tab title, as Pi sets it (its own symbol in place of the program's name).
   pi.updateTerminalTitle = () => {
-    const folder = path.basename(pi.sessionManager.getCwd());
+    const folder = visible(path.basename(pi.sessionManager.getCwd()));
     const name = pi.sessionManager.getSessionName();
-    pi.ui.terminal.setTitle(name ? `${PROGRAM_NAME} - ${name} - ${folder}` : `${PROGRAM_NAME} - ${folder}`);
+    pi.ui.terminal.setTitle(name ? `${PROGRAM_NAME} - ${visible(name)} - ${folder}` : `${PROGRAM_NAME} - ${folder}`);
   };
 
   // The header of a crash report goes to console.error just before Pi ends the process.
