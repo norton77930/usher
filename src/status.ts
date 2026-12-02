@@ -5,7 +5,7 @@
 // no lock, no file created, and a key stored as a command (`!…`) is neither run nor counted: it is
 // a sign-in Usher does not use, so its provider is not usable (cli.ts says why). Provider ids only,
 // never a credential value.
-import type { UsherModels } from "./sign-ins.ts";
+import { AuthFileError, authFileReadError, isAuthFileError, type UsherModels } from "./sign-ins.ts";
 
 /** What `usher status --json` prints. `version` changes only with an incompatible shape. */
 export interface UsherStatus {
@@ -25,4 +25,15 @@ export async function usherStatus({ runtime }: UsherModels): Promise<UsherStatus
     .map((provider) => ({ id: provider.id, usable: usable.has(provider.id) }));
   await runtime.settleCredentialWrites();
   return { version: 1, providers };
+}
+
+/**
+ * Why `usher status` printed no status, for `error`, as the line says it after `usher: `. Never the
+ * error's own text, which can quote the auth file: an auth file that cannot be read is named with
+ * the system's error code (AuthFileReadError), a damaged one gets AuthFileError's fixed text.
+ */
+export function statusFailure(error: unknown): string {
+  const unreadable = authFileReadError(error);
+  if (unreadable) return `the status could not be determined: ${unreadable.message}`;
+  return isAuthFileError(error) ? new AuthFileError().message : "the status could not be determined";
 }

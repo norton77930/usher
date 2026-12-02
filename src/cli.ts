@@ -6,9 +6,7 @@ import fs from "node:fs";
 import readline from "node:readline";
 import type { AuthEvent, AuthInteraction, AuthPrompt } from "@earendil-works/pi-ai";
 import {
-  AuthFileError,
   CHATGPT_SIGN_IN,
-  isAuthFileError,
   openUsherModels,
   providerRefusal,
   REPLACE_OPTION,
@@ -18,7 +16,7 @@ import {
   storedCommandKeys,
   USHER_SIGN_IN_IDENTITY,
 } from "./sign-ins.ts";
-import { usherStatus } from "./status.ts";
+import { statusFailure, usherStatus } from "./status.ts";
 import { visible } from "./visible-text.ts";
 
 export const USAGE = `Usage:
@@ -102,8 +100,8 @@ async function status(): Promise<number> {
     // Such a key is not usable; why is said on stderr, so the JSON keeps its shape.
     commandKeys = await storedCommandKeys(models);
   } catch (error) {
-    // One fixed line, never the error's text: Pi's messages can quote the auth file.
-    say(`usher: ${isAuthFileError(error) ? new AuthFileError().message : "the status could not be determined"}; no status was printed.`);
+    // One line, never the error's text: Pi's messages can quote the auth file.
+    say(`usher: ${statusFailure(error)}; no status was printed.`);
     return 1;
   }
   // Written directly: the bin sends console output to stderr.
