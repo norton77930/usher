@@ -116,6 +116,10 @@ action at a time.
 new install starts in. Usher is built on Pi and changes its defaults. Corrections are welcome as an
 issue.</sub>
 
+The whole idea in 30 seconds:
+
+https://github.com/user-attachments/assets/5b44d1d7-30a9-4d6c-bf98-456c46de9224
+
 ## Install
 
 You need **Node.js 22.19 or later** (`node -v`).
