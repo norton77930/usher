@@ -16,7 +16,7 @@
     alt="usher code in a terminal: asked to make greet() trim the name and run the tests, it reads greet.js, shows the edit as a diff and waits at an Allow edit? menu; Allow once is chosen, then it asks again before running npm test">
 </p>
 
-<p align="center"><sub>A real <code>usher code</code> session, recorded in a terminal and replayed: the edit waits for Allow once, and the test command asks again.</sub></p>
+<p align="center"><sub>A real <code>usher code</code> session, recorded in a terminal and replayed with the waits sped up: the edit waits for Allow once, and the test command asks again.</sub></p>
 
 <table align="center">
   <tr>

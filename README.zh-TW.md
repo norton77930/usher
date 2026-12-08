@@ -16,7 +16,7 @@
     alt="終端機裡的 usher code：被要求讓 greet() 去掉名字前後空白並跑測試，它讀了 greet.js，把修改顯示成 diff，停在 Allow edit? 選單；選了 Allow once 之後，執行 npm test 前又再問一次">
 </p>
 
-<p align="center"><sub>真實的 <code>usher code</code> session，在終端機錄下後重播：修改要等 Allow once，跑測試指令時又再問一次。</sub></p>
+<p align="center"><sub>真實的 <code>usher code</code> session，在終端機錄下後重播，等待的段落有加速：修改要等 Allow once，跑測試指令時又再問一次。</sub></p>
 
 <table align="center">
   <tr>
